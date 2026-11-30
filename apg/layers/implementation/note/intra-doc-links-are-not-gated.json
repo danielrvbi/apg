@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "intra-doc-links-are-not-gated",
+  "body": "Intra-doc links in node_cmd (for example the [`feedback_reviewing`] link on Change.warnings) are resolved only by cargo doc, never by the fmt, check, clippy or test gates, so renaming or removing a linked item breaks the link without failing any gate; run cargo doc when renaming an item other docs link to.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.node_cmd.Change",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

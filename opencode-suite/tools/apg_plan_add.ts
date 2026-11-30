@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import { PROJECT_WORKTREE_DIRECTORY_DESCRIPTION, runCli, type ToolContext } from "../lib/apg.ts"
+import { resolveProjectWorktree, runInProject, sessionAncestors, type ToolContext } from "../lib/apg.ts"
 
 const OPERATION_KINDS = ["module", "file", "struct", "function"]
 
@@ -37,7 +37,6 @@ function appendOperations(
 }
 
 type ApgPlanAddInput = {
-  directory?: string
   action?: string
   project: string
   kind?: string
@@ -68,16 +67,15 @@ export default Plugin.define({
         name: "apg_plan_add",
         options: { codemode: false },
         description:
-          "Plan mutations (`apg plan <action> …`) — the strict add/update/rm surface (no implicit upsert). `action` defaults to \"add\". Plan record: `add <project> [--title T] [--strategy S]` creates the plan (refuses when it exists), `update <project> [--title T] [--strategy S]` MERGEs an existing plan, `rm <project> [--force]` removes it (refuses while it has phases unless `force`). Sub-entities via `kind`: `phase` (number), `task` (phaseNumber + taskNumber), `planned` (fqn). `add` authors a new entity (refuses an existing one); `update` edits in place and is edge-preserving (a phase update keeps its tasks, a task update keeps status + Reviews, a planned update repoints the parent Contains) — `update phase` also sets/replaces the phase's Satisfies and Gates sets via satisfies/prereq; `rm` deletes (refuses while dependents exist unless `force`). Phase: deliverable, prereq (phase numbers), satisfies (requirement NAMES from the layers store — `requirements.requirement.<name>`). Task: assignedTo (exactly one Agent FQN `agent.<file-stem>` for the assigned-to edge; it must be in the branch graph's Agent roster), implements (optional Component FQN from the solution layer for the implements edge; on update an empty string clears it), and operations — the per-kind operation edges, each `{kind, verb, target}` adding one `{kind}_{create|modify|delete|move|rename}` edge: `creates` targets a planned or still-absent FQN, `modifies`/`deletes` target live scanned code, and `renames`/`moves` name the live source FQN here with the destination in `target`. A task carries at most one edge per kind and verb; an empty operations array is a target-less activity, and `target` is only valid beside a renames/moves edge. On a task update, omitting assignedTo, implements or operations leaves that edge set untouched while a supplied one replaces it (an empty operations array clears the set). Planned node: plannedKind (module/file/struct/function), fqn (the real code FQN where the code will land), optional name + parent. Mutations run guarded inside a project worktree on the project branch.",
+          "Plan mutations (`apg plan <action> …`) — the strict add/update/rm surface (no implicit upsert). `action` defaults to \"add\". Plan record: `add <project> [--title T] [--strategy S]` creates the plan (refuses when it exists), `update <project> [--title T] [--strategy S]` MERGEs an existing plan, `rm <project> [--force]` removes it (refuses while it has phases unless `force`). Sub-entities via `kind`: `phase` (number), `task` (phaseNumber + taskNumber), `planned` (fqn). `add` authors a new entity (refuses an existing one); `update` edits in place and is edge-preserving (a phase update keeps its tasks, a task update keeps status + Reviews, a planned update repoints the parent Contains) — `update phase` also sets/replaces the phase's Satisfies and Gates sets via satisfies/prereq; `rm` deletes (refuses while dependents exist unless `force`). Phase: deliverable, prereq (phase numbers), satisfies (requirement NAMES from the layers store — `requirements.requirement.<name>`). Task: assignedTo (exactly one Agent FQN `agent.<file-stem>` for the assigned-to edge; it must be in the branch graph's Agent roster), implements (optional Component FQN from the solution layer for the implements edge; on update an empty string clears it), and operations — the per-kind operation edges, each `{kind, verb, target}` adding one `{kind}_{create|modify|delete|move|rename}` edge: `creates` targets a planned or still-absent FQN, `modifies` targets live scanned code or a planned node licensed by an earlier-phase `creates` of the same FQN, `deletes` targets live scanned code only, and `renames`/`moves` name the live source FQN here with the destination in `target`. A task carries at most one edge per kind and verb; an empty operations array is a target-less activity, and `target` is only valid beside a renames/moves edge. On a task update, omitting assignedTo, implements or operations leaves that edge set untouched while a supplied one replaces it (an empty operations array clears the set). Planned node: plannedKind (module/file/struct/function), fqn (the real code FQN where the code will land), optional name + parent. Mutations run guarded inside a project worktree on the project branch.",
         input: {
           type: "object",
           properties: {
-            directory: {
-              type: "string",
-              description: PROJECT_WORKTREE_DIRECTORY_DESCRIPTION,
-            },
             action: { type: "string", description: '"add" (default), "update", or "rm".' },
-            project: { type: "string", description: "Plan project (required)." },
+            project: {
+              type: "string",
+              description: "The registered project name (as recorded by `apg project start` / `apg init`). The tool resolves it to that project's worktree.",
+            },
             kind: {
               type: "string",
               description: 'Optional sub-entity: "phase", "task", or "planned". Omit it for the plan record itself.',
@@ -128,7 +126,7 @@ export default Plugin.define({
                   target: {
                     type: "string",
                     description:
-                      "The FQN the verb applies to: planned or still-absent for creates, live scanned code for modifies/deletes, the live source FQN for renames/moves.",
+                      "The FQN the verb applies to: planned or still-absent for creates, live scanned code or a planned node licensed by an earlier-phase creates of the same FQN for modifies, live scanned code only for deletes, the live source FQN for renames/moves.",
                   },
                 },
                 required: ["kind", "verb", "target"],
@@ -167,7 +165,10 @@ export default Plugin.define({
             messageID: context.messageID,
             id: context.id,
             location: ctx.location,
+            ancestors: await sessionAncestors(ctx.session, context.sessionID),
           }
+          merged.projectName = input.project
+          merged.worktree = await resolveProjectWorktree(merged, input.project)
           const { project, kind } = input
           if (!project) return { content: "Error: project is required" }
           const action = input.action ?? "add"
@@ -193,7 +194,7 @@ export default Plugin.define({
               cli.push("planned", input.fqn)
             }
             if (input.force) cli.push("--force")
-            return { content: await runCli(merged, cli, input.directory) }
+            return { content: await runInProject(merged, cli) }
           }
 
           if (action === "update") {
@@ -223,7 +224,7 @@ export default Plugin.define({
               if (input.title) cli.push("--title", input.title)
               if (input.strategy) cli.push("--strategy", input.strategy)
             }
-            return { content: await runCli(merged, cli, input.directory) }
+            return { content: await runInProject(merged, cli) }
           }
 
           // action === "add"
@@ -254,7 +255,7 @@ export default Plugin.define({
             if (input.title) cli.push("--title", input.title)
             if (input.strategy) cli.push("--strategy", input.strategy)
           }
-          return { content: await runCli(merged, cli, input.directory) }
+          return { content: await runInProject(merged, cli) }
         },
       })
     })

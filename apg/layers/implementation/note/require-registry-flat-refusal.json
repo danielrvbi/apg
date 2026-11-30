@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "require-registry-flat-refusal",
+  "body": "`require_registry` opens the store for reading alone, so a live writer's lock never refuses a read; a lost or unreadable store, or an undecodable row, reports one flat unusable-registry refusal naming the path and `apg project reconstruct`, with no typed cause or retry.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.registry.require_registry",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

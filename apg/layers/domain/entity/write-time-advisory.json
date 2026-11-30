@@ -2,7 +2,7 @@
   "layer": "domain",
   "type": "entity",
   "name": "write-time-advisory",
-  "body": "The write-time advisory event: an advisory raised at a durable mutation's admission — wording guidance on an add or update, or an outstanding-feedback warning on a removal — carried in the reply and leaving the write intact.",
+  "body": "The write-time advisory event: wording guidance on an add or update, printed to the caller on stderr and leaving the write intact.",
   "properties": {
     "kind": "event"
   },

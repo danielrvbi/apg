@@ -7,11 +7,6 @@
   "out": [
     {
       "kind": "driven-by",
-      "target": "requirements.requirement.bookkeeping-tool-directory-names-project-worktree",
-      "properties": {}
-    },
-    {
-      "kind": "driven-by",
       "target": "requirements.requirement.generated-agent-shell-single-command-rule",
       "properties": {}
     },
@@ -28,6 +23,11 @@
     {
       "kind": "driven-by",
       "target": "requirements.requirement.init-reports-suite-file-count",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.merge-recovery-and-freshness-guidance-documented",
       "properties": {}
     },
     {
@@ -112,7 +112,47 @@
     },
     {
       "kind": "driven-by",
+      "target": "requirements.requirement.suite-contract-states-the-project-binding",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.suite-directory-input-removed",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.suite-failure-names-its-worktree",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.suite-project-input-required",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.suite-resolves-worktree-through-the-binary",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
       "target": "requirements.requirement.suite-tool-descriptions-name-live-edge-kinds",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.init-advances-the-layout-version-last",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.init-merges-the-plugin-dependency",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.init-leaves-an-unparseable-manifest-intact",
       "properties": {}
     }
   ],

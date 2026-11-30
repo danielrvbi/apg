@@ -153,11 +153,11 @@ brew install antz29/apg/scanner antz29/apg/apg-go   # Go only
 Verify:
 
 ```sh
-apg --version   # apg 0.29.x
+apg --version   # apg 0.32.x
 apg --help
 ```
 
-The stable install tracks the current `0.29.x` release tag. If you want the
+The stable install tracks the current `0.32.x` release tag. If you want the
 latest unreleased code instead, pass `--HEAD`:
 
 ```sh
@@ -194,7 +194,7 @@ curl -fsSL https://raw.githubusercontent.com/antz29/apg/main/install.sh | sh -s 
 The installer verifies sha256 checksums for each component against `sha256sums.txt`.
 
 Options:
-- `--version 0.29.x`: pin a specific release tag
+- `--version 0.32.x`: pin a specific release tag
 - `--user`: install under `~/.local` (no root required)
 - `--prefix DIR`: choose a custom install location (default `/usr/local`)
 - `--frontends L,L...`: comma-separated list of frontends to install (`go`, `rust`, `cpp`, `csharp`, `java`, `ts`, `py`, `cobol`, `sql`, `ps`)
@@ -207,7 +207,7 @@ The binary links OpenSSL dynamically, so `libssl.so.3` must be present (it is on
 Verify:
 
 ```sh
-apg --version   # apg 0.29.x
+apg --version   # apg 0.32.x
 apg --help
 ```
 
@@ -232,8 +232,10 @@ Sets up the project:
   missing, other lines untouched),
 - installs the **apg tool suite** into `~/.config/opencode/plugins/` (query tools +
   `apg_scan` + the spec/plan/review suite, shared plumbing in
-  `~/.config/opencode/lib/`) and writes `~/.config/opencode/package.json` naming
-  the `@opencode/plugin` dependency + runs `bun install` if needed,
+  `~/.config/opencode/lib/`) and installs `~/.config/opencode/package.json`
+  naming the `@opencode/plugin` dependency — an existing manifest is merged to
+  this binary's embedded plugin version (other entries preserved) — and re-runs
+  `bun install` when the installed plugin version differs,
 - installs the **nine distributed agents** into `~/.config/opencode/agents/` —
   the `codebase-navigator` plus eight, each with a one-line purpose:
   - `codebase-navigator` — navigates the graph and dispatches the other agents.
@@ -286,12 +288,25 @@ comma-separated values: `java`, `go`, `cpp`, `rust`, `ts`, `csharp`, `py`,
 `cobol`, `sql`, `ps`; PowerShell (`ps`) claims `.ps1`/`.psm1`/`.psd1` in any
 letter case.
 
+`--module` restricts the scan to the named directory and its subtree
+(repeatable): a relative value resolves against the scan root, while an
+absolute value passes through unchanged. A value naming a missing directory or
+a non-directory fails the scan with a named error. Every frontend apg ships
+honours the flag — the code languages (`java`, `go`, `cpp`, `rust`, `ts`/`js`,
+`csharp`, `py`, `cobol`, `sql`, `ps`), the agent-definition frontend and every
+bundled structural stream (`md`, `sh`, `yaml`, `json`, `toml`, `xml`,
+`dockerfile`, `makefile`, `ini`, `sln`, `misc`) — so it is not confined to the
+monorepo languages. TypeScript is the one granularity exception: its arm
+selects whole npm packages, so a value at or above a package root selects that
+package's subtree, while a value inside a package (e.g. `packages/app/src`)
+selects nothing.
+
 ```
 apg scan
 apg scan --language go /path/to/project
 apg scan --language go,ts /path/to/project   # mixed repo, one graph
 apg scan --exclude-path "**/*_test.go" --exclude-path "vendor/**"
-apg scan --module dir1 --module dir2     # Go/C++/Rust/TS monorepos
+apg scan --module dir1 --module dir2     # restrict the scan to the dir1 and dir2 subtrees
 apg scan --no-build-scripts              # Rust only: skip build scripts + proc-macro server
 apg scan --language cobol --std ibm --copy-path copybooks --copy-path shared/cpy
                                          # COBOL: --std <dialect> overrides cobol.dialect in apg/config.json for this run
@@ -314,6 +329,11 @@ one count per scanned language:
 
 Progress is on by default when stderr is a terminal and off when it is piped or
 redirected; `--no-progress` turns it off.
+
+A stale index is diagnosed by input, never a bare refusal: a staleness refusal
+and the scan preamble name every differing freshness input as `differing: …`
+(e.g. `sha`, `content key`, `authored digest`; the scan preamble's line also
+prints its `Git state:` verdict).
 
 Outputs (all under the gitignored `apg/.trans/` directory; the committed
 `apg/` dir holds `config.json` plus the durable `apg/layers/` node files —
@@ -378,6 +398,19 @@ agent to explore the graph directly — it will pick the right tool:
 > *"Who calls `ComputeContentHash`?"*
 > *"What functions touch lines 190–240 of `store.go`?"*
 
+Every suite tool takes a required `project` argument — a **registered project
+name** (as recorded by `apg project start` / `apg init`) — and none takes a
+`directory` or any other path selector. For a project-bound call the shared
+plumbing resolves the name through the binary's `apg project resolve <project>`
+and runs the real command with the resolved worktree as its working directory
+(the caller's cwd is never changed), re-basing stored repo-relative identities
+to absolute paths at the tool boundary; `apg_project`'s `start` and `merge` are
+main-checkout operations and run from the resolved main checkout instead. An
+unregistered name is refused naming the registry and the registered projects,
+and an ownerless registered project refuses every project-bound use until a
+session claims it with `apg project claim <name>` (the `apg_project` tool's
+`claim` action).
+
 | Tool | What it returns |
 |---|---|
 | `apg_find_symbol` | symbols whose FQN contains a string |
@@ -392,21 +425,21 @@ agent to explore the graph directly — it will pick the right tool:
 | `apg_hunk` | units overlapping a line range (diff/review join) |
 | `apg_query` | ad-hoc read-only Cypher (power users) |
 | `apg_scan` | rebuild `apg/.trans/db.lbug` |
-| `apg_project` | project lifecycle — `start` (main → worktree + branch + branch DB), `verify`, `merge` |
-| `apg_node` / `apg_edge` | durable spec mutations — node files under `apg/layers/`, paired edges (require a live session) |
-| `apg_session` | start a live session for a worktree — spawns `apg session start` detached, waits for its socket, returns while the session stays live |
+| `apg_project` | project lifecycle — `start` (main → worktree + branch + branch DB), `verify`, `merge`, `claim` (take ownership of an ownerless registered project) |
+| `apg_node` / `apg_edge` | durable spec mutations — node files under `apg/layers/`, paired edges (each write takes the blocking worktree lock inside its own invocation; no started session) |
 | `apg_plan` / `apg_plan_*` | plan phases/tasks/planned nodes, verify gate |
 | `apg_review` / `apg_review_*` | coordinator-mediated writer↔reviewer feedback cycle (transient mirrors) |
-| `apg_rm` | path-scoped remove — resolves its path against the caller's project dir and self-enforces the acting agent's granted globs + the project/worktree boundary |
-| `apg_mv` | path-scoped move/rename — source and destination each resolved against the caller's project dir and scope-checked (agent globs + worktree boundary; both ends) |
-| `apg_cp` | path-scoped copy — source and destination each resolved against the caller's project dir and scope-checked (agent globs + worktree boundary; both ends) |
+| `apg_rm` | path-scoped remove — resolves each path against the required registered project's worktree and self-enforces the acting agent's granted globs + the project/worktree boundary |
+| `apg_mv` | path-scoped move/rename — source and destination each resolved against the required registered project's worktree and scope-checked (agent globs + worktree boundary; both ends) |
+| `apg_cp` | path-scoped copy — source and destination each resolved against the required registered project's worktree and scope-checked (agent globs + worktree boundary; both ends) |
 
 The code-graph tools above return location data; the `apg_project`/`apg_node`/
 `apg_edge`/`apg_plan_*`/`apg_review_*` tools operate on the project's spec/plan
 graph (see [Graph-native specs and plans](#graph-native-specs-and-plans)).
-`apg_session` starts the live session that durable `apg_node`/`apg_edge`
-mutations require — save with `apg session save`, then end with `apg session
-end` (or `apg session abort` to discard).
+Every invocation opens the worktree database read-only; a durable
+`apg_node`/`apg_edge` write upgrades its own invocation under the blocking
+worktree lock and commits inside that critical section — no started session and
+no save step (see [Sessions](#sessions-per-invocation-read-only-by-default)).
 
 Every row carries `fqn`, `path`, and `start_line`/`end_line` where relevant, so
 the agent can jump straight to source. All suite tools accept an optional
@@ -494,11 +527,39 @@ A change-set is a **project**: a git branch + its worktree. `apg project start
 <name>` — run from the main checkout — branches off the default branch, creates
 the worktree at `apg/.worktrees/<name>`, copies the main checkout's current
 scan into it (`apg scan` must be current on main first — start refuses a stale
-or missing scan), and **prints the worktree path**; sessions then operate with
-cwd inside the worktree (walk-up discovery finds the worktree's own `apg/` and
-its branch DB). Main is never a mutation place — `apg node`/`apg edge`/`apg
-plan`/`apg review`/`apg session start` refuse outside a project context (the
-default branch is never a mutation place).
+or missing scan), and **prints the worktree path**; sessions then work in that
+worktree — the suite resolves it from the registered project name, and CLI
+invocations run with cwd inside it (walk-up discovery finds the worktree's own
+`apg/` and its branch DB). Main is never a mutation place —
+`apg node`/`apg edge`/`apg plan`/`apg review` refuse outside
+a project context (the default branch is never a mutation place).
+
+`apg project start <name> --cache-copy auto|clone|copy|skip` (both
+`--flag=value` and `--flag value` are accepted) seeds the new worktree's
+toolchain cache from the main checkout's. `auto` (the default) attempts a
+copy-on-write clone and falls back to a full recursive copy where the
+filesystem cannot clone; `clone` fails there with a named error naming the
+path and the OS error; `copy` always copies; `skip` creates no cache subtree.
+`APG_CACHE_COPY` and the `apg/config.json` key `cache.project-start` supply
+the same choice, resolved `--cache-copy` > `APG_CACHE_COPY` >
+`cache.project-start` > `auto`.
+
+That cache is **per-worktree**: each frontend's native build cache lives under
+the checkout's own `apg/.trans/cache/<language>/` — Go at `<…>/go` (its
+`GOCACHE`), Java at `<…>/java/{classes,surface.tsv}`, TypeScript at
+`<…>/ts/tsconfig.tsbuildinfo`. It is not the shared fact store: it is
+checkout-local, never read from the git common dir, and a fact-store format or
+config change leaves it intact.
+
+The **shared fact store** is one redb database per repository at
+`<git-common-dir>/apg/facts.db`, shared by every worktree and branch. The
+`<git-common-dir>/apg/facts.lock` writer gate serialises writers: a scan that
+finds another process writing the store waits a bounded ~30 s and then **exits
+non-zero** with an error naming the contention. The gate is held for the
+record transaction alone, never while a frontend runs. The legacy
+`<git-common-dir>/apg/facts/` directory is retired on the first successful
+open and deleted best-effort — the bytes reclaimed are reported, and a failure
+is warned and the scan continues.
 
 `apg project delete <name>` — also run from the main checkout — is the abandon
 path for a project that is not merged: it removes the project's worktree and
@@ -507,12 +568,33 @@ deletes its branch, discarding that branch's commits. It refuses unsafe states
 `apg/.worktrees/<name>`, the main checkout's current branch) and never touches
 the default branch.
 
+The main checkout also keeps a **project registry** at
+`<main>/apg/.trans/projects.db` — a binary-owned, local, disposable index
+(outside version control) mapping a project name to its worktree path, branch,
+owning session and creation time; one worktree belongs to at most one name.
+`apg init` registers the built-in `main` row (a re-init refreshes it in place —
+one row, the original creation time preserved), and `apg project start <name>`
+records the new project's row with the calling `APG_CALLER_SESSION` as owner
+(none for a raw CLI call); a name that already has a row is refused, naming the
+worktree it resolves to. `apg project merge <name>` and `apg project delete
+<name>` remove the row on their success paths (an absent row is a no-op). `apg
+project resolve <name>` prints exactly the registered worktree path — the
+name → worktree lookup — and `apg project reconstruct` rebuilds every row from
+`git worktree list` (the main checkout as `main` plus each linked worktree,
+owner cleared, fresh creation time), the repair path for a stale row; nothing
+durable lives only in the registry. Ownership gates use: a project-bound caller
+is authorised only for the project's owning session or a session whose parentID
+chain contains the owner, while the built-in `main` row is readable by every
+session; an ownerless row refuses every project-bound use until a session claims
+it with `apg project claim <name>` — the claim transfers ownership and reports
+the previous owner, and refuses `main` and an unregistered name.
+
 The durable spec is a **node-file store** under `apg/layers/` — one JSON file
 per node, authored with `apg node add|rm <layer> <type> <name>` and
-`apg edge add|rm <kind> <from> <to>` from a live session (see
-[Sessions](#sessions-caller-controlled-durability)); the files are never
-hand-edited — the binary validates schema, pairings, and references, and
-`apg session save` makes the session's pending changes durable.
+`apg edge add|rm <kind> <from> <to>` (see
+[Sessions](#sessions-per-invocation-read-only-by-default)); the files are never
+hand-edited — the binary validates schema, pairings, and references, and each
+write commits its node files inside the same blocking critical section.
 The FQN is **`<layer>.<type>.<name>`** — the file name IS the identity, no
 project prefix. Six layers:
 
@@ -549,52 +631,31 @@ with every tier above it, including each coverage rule whose supplying tier is
 in scope; omitted, it checks all tiers. Change-set delta coverage is not a lint
 rule — that is the `apg plan verify` gate.
 
-### Sessions (caller-controlled durability)
+### Sessions (per-invocation, read-only by default)
 
-Durable `apg node`/`apg edge` mutations require a **live session** — a
-single-writer coordinator that owns the worktree's `db.lbug` exclusively. With
-no live session the mutation refuses and names `apg session start`:
+Every database access goes through a **per-invocation session**: each `apg`
+invocation opens the worktree `apg/.trans/db.lbug` **read-only**, does its work,
+and exits. There is no daemon, no socket and no `apg session` subcommand — the
+invocation itself is the only opener, so a durable write with no started
+session is impossible by construction.
 
-```sh
-apg: a live session is required for durable mutations — run `apg session start` first
-```
-
-`apg session start` launches that coordinator in the foreground: it binds
-`apg/.trans/session.sock`, takes the branch DB and its extended `specs.lock`
-flock for its whole life, and serves routed mutations and reads in receive
-order. One session owns one worktree — a second `start` refuses.
-
-While the session is live, the database is its working state: each
-`apg node`/`apg edge` mutation is applied to the worktree `db.lbug` at
-admission — projected so a routed read sees it, with exactly the node files it
-changes marked dirty and a deleted node's row gone at once — while
-`apg/layers/**` and git history stay at the last saved state. `apg query` also
-routes through the session and sees the unsaved rows; with no live session it
-opens `db.lbug` directly for the last saved state.
-
-`apg session save` is the **single durability point**: it writes exactly the
-marked rows at their node-file paths and removes each pending-deletion file in
-one atomic `apg/layers/**` write and exactly one git commit, then clears the
-marks. A save over a clean session writes nothing and commits nothing.
-
-The two closing verbs:
-
-- `apg session end` — release the database, the flock, and the socket and exit.
-  It **refuses while the database carries pending state** (dirty rows or
-  pending deletions, which it lists; save or abort first), leaving the session
-  live and the unsaved state intact.
-- `apg session abort` — **discard** the pending set and release the session;
-  `apg/layers/**` and git stay at the last saved state.
-
-Because the session owns the branch DB, `apg scan` and `apg project merge`
-refuse while it is live (save and end first). A session socket left behind by a
-crash is treated as an unclean exit and repaired — the derived `db.lbug` is
-rebuilt from `apg/layers/**` and the stale socket reclaimed.
-
-The `apg_session` suite tool wraps the detached start: it spawns `apg session
-start` in the background for a worktree, waits until the socket answers live,
-and returns (with the session's root, socket, and pid) while the coordinator
-keeps running — so the agent can begin routing mutations without blocking.
+- **A durable write upgrades the same invocation.** `apg node add|update|rm` /
+  `apg edge add|update|rm` reopens the database for writing under the
+  **blocking** worktree flock: if another writer holds it the command
+  **waits** (never `EAGAIN`/fail-fast), so concurrent writers queue instead of
+  failing.
+- **One critical section.** Inside the lock the invocation writes the node
+  file(s), makes **exactly one git commit**, then projects into the database,
+  and releases the lock — dropping back to read-only (or exiting). Nothing is
+  written to `apg/layers/**` or the database outside that critical section, and
+  there is no save/pending state to flush later.
+- **No lifecycle.** There is no `apg session start|save|end|abort` and no
+  `apg_session` suite tool; `apg session save` is removed (not a no-op) — the
+  commit is part of the write.
+- **Scan and merge run between writes.** `apg scan` and `apg project merge`
+  need no save+end; they simply run between writes, and freshness is judged
+  against the last commit. `apg plan verify` and `apg project merge` are still
+  run by the installed binary.
 
 ### Planned Implementation nodes (the pre-build bridge)
 
@@ -615,18 +676,26 @@ mirrors (in the tier dir of the attached node). Both die with the branch —
 nothing is committed. A task's own properties are **title** and **status**;
 everything else about it is edges: exactly one **assigned-to** Agent, an
 optional **implements** Component, and its per-kind operation edges —
-`creates` (a planned node), `modifies`/`deletes` (existing code),
-`renames`/`moves` (the live source, plus a `target` edge to the planned
-destination). A target-less activity carries no operation edge.
+`creates` (a planned node), `modifies` (existing code, or a planned node
+licensed at verify by a `creates` of the same FQN in an earlier plan phase),
+`deletes` (existing code only), `renames`/`moves` (the live source, plus a
+`target` edge to the planned destination). A target-less activity carries no
+operation edge.
 
 - `apg plan done` is an **implementer assertion** — no graph verification.
 - `apg plan complete` is a **milestone only** — the plan survives until verify.
 - `apg plan verify <project>` runs the **pre-merge coherence gate** (every
   planned node **realized** — a branch scan found real code at its FQN; all
   feedback resolved; every `implemented-by` claim and added/changed requirement
-  in the change-set delta is covered by a task or phase) and prints the merge
-  handoff. `apg project merge <name>` (from the main checkout) then runs
-  verify → merge → unguarded main rebuild. Push/tag remain human-approved acts.
+  in the change-set delta is covered by a task or phase; every `modifies` of a
+  planned node licensed by a `creates` of the same FQN in an earlier phase) and
+  prints the merge handoff. `apg project merge <name>` (from the main checkout)
+  then runs verify → merge → unguarded main rebuild. A post-merge rebuild that
+  fails — a returned error or a panic — unlands the merge instead of leaving a
+  stale main graph: the default branch is hard-reset to the pre-merge commit,
+  the stale main derived index (`apg/.trans/db.lbug`) is discarded, and the
+  project branch and worktree stay so re-running `apg project merge <name>`
+  retries with no manual main scan. Push/tag remain human-approved acts.
 
 ## Configuration
 
@@ -689,6 +758,24 @@ per file); the first `overrides` entry whose `glob` matches the repo-relative
 path overrides them; lockfiles (`package-lock.json`, `*.lock.json`,
 `composer.lock`) default to depth 1. A JSON file over 50 MB gets its `File`
 node only. `apg_json` lists a file's tree in line order.
+
+### Cache materialisation at project start
+
+`apg/config.json` may carry a `cache` section selecting how `apg project start`
+seeds the new worktree's toolchain cache:
+
+```json
+{
+  "cache": { "project-start": "auto" }
+}
+```
+
+`project-start` is `auto` | `clone` | `copy` | `skip`; the clone fallback
+matrix is described under
+[the project model](#graph-native-specs-and-plans-the-project-model).
+`--cache-copy` and `APG_CACHE_COPY` override it — `--cache-copy` >
+`APG_CACHE_COPY` > config > `auto` — and an unknown value is rejected with
+`invalid cache-copy policy … — accepted values: auto, clone, copy, skip`.
 
 ## Java projects
 
@@ -773,7 +860,7 @@ for a crate root) reached by a `#[cfg(test)] mod tests;` declaration, in inner
 `tests/common/mod.rs`; so the tiers run separately:
 
 ```sh
-cargo test          # fast default gate: unit+int only, seconds, no e2e
+cargo test --lib    # fast default gate: unit+int only, seconds, no e2e
 cargo test-unit     # unit tier only       (cargo test tests::unit::)
 cargo test-int      # int tier only        (cargo test tests::int::)
 cargo test-e2e      # e2e tier only, opt-in (cargo test e2e:: -- --ignored --test-threads=4)
@@ -781,20 +868,32 @@ cargo test-e2e      # e2e tier only, opt-in (cargo test e2e:: -- --ignored --tes
 
 The e2e tier is the opt-in final gate; it exercises a scratch `/tmp` git repo and
 also runs the release-version guard (which reads `Cargo.toml`/`Cargo.lock`/
-`README.md` and is therefore e2e), so a release gate is `scripts/gate.sh --e2e`
-(`cargo build` + `cargo test` + `cargo test-e2e`).
+`README.md` and is therefore e2e), so the release gate is
+`scripts/gate.sh --e2e-full` — the complete e2e selection (`cargo build` +
+`cargo test --lib` + every e2e scenario).
 
 The gate is `scripts/gate.sh` — the single command that runs, stopping at the
 first failure, `actionlint` over `.github/workflows/*.yml` (skipped with a
 warning where the dev-machine tool is absent), a per-file `ruby -c` over
 `Formula/*.rb`, `cargo fmt --check`, `cargo check --all-targets`,
-`cargo clippy --all-targets -- -D warnings`, `cargo build`, `cargo test`
+`cargo clippy --all-targets -- -D warnings`, `cargo build`, `cargo test --lib`
 (the fast unit+int default), the `opencode-suite/node_modules` bootstrap from
 the committed `opencode-suite/bun.lock` (skipped when the directory is
 present), `bun test` (in `opencode-suite/`) and `node --test` (in
-`src/tslib/`). `scripts/gate.sh --e2e` appends the cargo e2e tier and the
-opencode-suite boundary e2e. It is run-only for every agent except
-`build-implementer`, which owns `scripts/**`.
+`src/tslib/`). `scripts/gate.sh --e2e` and `scripts/gate.sh --e2e-full` both
+append the e2e tier through the per-binary runner `bash scripts/test-e2e.sh`,
+and differ only in that runner's selection: `--e2e` is the **hermetic**
+selection — the built `apg` binary alone, so a scenario that spawns a
+per-language frontend (an acceptance scan) or the pinned-scale 50k-file rescan
+is excluded — while `--e2e-full` is the **complete** selection, running every
+e2e scenario (the real-frontend acceptance scans and the pinned-scale rescan
+included). The runner builds every `*_e2e` test binary once and runs each as
+its own process under a bounded pool: `E2E_JOBS` concurrent binaries (default
+`min(8, CPU cores)`) at `E2E_THREADS` libtest threads each (default 4), heavy
+binaries (`splice_e2e`) capped lower, one log per binary under
+`target/e2e-logs/`, and a non-zero exit on any failure — and the opencode-suite
+boundary e2e. It is run-only for every agent except `build-implementer`, which
+owns `scripts/**`.
 
 ## Project layout
 

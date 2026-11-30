@@ -91,7 +91,6 @@ permissions:
   - { action: edit, resource: ".github/**", effect: deny }
   - { action: edit, resource: "AGENTS.md", effect: deny }
   - { action: edit, resource: "README.md", effect: deny }
-  - { action: edit, resource: "SPEC*.md", effect: deny }
   - { action: edit, resource: "plans/**", effect: deny }
   - { action: edit, resource: "scripts/**", effect: deny }
   - { action: edit, resource: "apg/.worktrees/*/build.rs", effect: deny }
@@ -104,7 +103,6 @@ permissions:
   - { action: edit, resource: "apg/.worktrees/*/.github/**", effect: deny }
   - { action: edit, resource: "apg/.worktrees/*/AGENTS.md", effect: deny }
   - { action: edit, resource: "apg/.worktrees/*/README.md", effect: deny }
-  - { action: edit, resource: "apg/.worktrees/*/SPEC*.md", effect: deny }
   - { action: edit, resource: "apg/.worktrees/*/plans/**", effect: deny }
   - { action: edit, resource: "apg/.worktrees/*/scripts/**", effect: deny }
   - { action: edit, resource: ".opencode/**", effect: deny }
@@ -486,13 +484,16 @@ reviewer:    apg_review_reject <f>                               → status = op
   grants are worktree-rooted (`apg/.worktrees/*/…`); main-checkout paths are
   denied. **Main is never a mutation place for you.**
 - The **durable spec tiers** are maintained by the **spec-writer**; durable
-  `node`/`edge` mutations are session acts driven by the spec-writer/
-  coordinator. You hold no `apg_node`/`apg_edge`/`apg_session` grant.
+  `node`/`edge` mutations are the spec-writer's, not yours — each durable write
+  takes the blocking worktree lock inside its one invocation (node file, one
+  commit, projection; no session to start, save or end). You hold no
+  `apg_node`/`apg_edge` grant.
 - The **plan** and all **feedback** live in transient, branch-local stores.
 - **Plan tasks carry a Task→Implementation verb** and target: `creates` (a
   planned node at the target FQN; a branch scan replaces it once your code
-  exists), `modifies` / `deletes` (the target must already resolve),
-  `renames` / `moves` (source target + destination FQN). Read tasks with
+  exists), `modifies` (existing code, or a planned node licensed at verify by
+  an earlier plan phase's `creates` of the same FQN) / `deletes` (existing
+  code only), `renames` / `moves` (source target + destination FQN). Read tasks with
   `apg_plan_tasks`. Make the code exist at exactly the FQN the task declares.
 
 ## Shell policy (deny-by-default, no chaining)
@@ -555,14 +556,17 @@ reviewer:    apg_review_reject <f>                               → status = op
   `Formula/*.rb` → the shell syntax check (`sh -n install.sh` plus `bash -n`
   over each `scripts/*.sh`, per shebang) → `cargo fmt --check` →
   `cargo check --all-targets` → `cargo clippy --all-targets -- -D warnings` →
-  `cargo build` → `cargo test` (the unit+int default suite) → the
+  `cargo build` → `cargo test --lib` (the unit+int default suite) → the
   `opencode-suite/node_modules` bootstrap (when absent or lacking the
   type-check toolchain) → the suite-local `tsc --noEmit -p tsconfig.json` (in
   `opencode-suite/`) → `bun test` (in `opencode-suite/`) → `node --test` (in
   `src/tslib/`), stopping at the first failure; `scripts/gate.sh --e2e`
-  appends the cargo e2e tier and the opencode-suite boundary e2e. Every run,
-  green or red, ends with a per-step summary (passed / failed / skipped / not
-  run) — quote it when you report a gate result. Running it is the whole done-contract; the steps as separate
+  appends the cargo e2e tier through the per-binary runner
+  `scripts/test-e2e.sh` (its hermetic selection — the built `apg` binary
+  alone; the per-language-frontend and pinned-scale scenarios are excluded)
+  plus the opencode-suite boundary e2e — `--e2e-full` is the complete
+  selection. Every run, green or red, ends with a per-step summary (passed /
+  failed / skipped / not run) — quote it when you report a gate result. Running it is the whole done-contract; the steps as separate
   calls are the same contract. Clippy standard is **zero warnings**.
 - **Fast core-only build**: `cargo build --config 'env.APG_BUILD_FRONTENDS="0"'`
   (matches `cargo build *`). Env-prefixed forms are deliberately not granted.

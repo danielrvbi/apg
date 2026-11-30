@@ -2,7 +2,7 @@
   "layer": "solution",
   "type": "component",
   "name": "opencode-lib-context",
-  "body": "The shared plumbing's opencode-2.x context adaptation: it sources the load location from the plugin context, keeps the caller's directory authoritative, and models the executor context carrying the acting agent's identity and edit scope.",
+  "body": "The shared plumbing adapts the opencode-2.x plugin context: it sources the session identity, the acting agent, the edit scope and the caller's parentID chain from the session graph, and runs each command in the registered project's worktree.",
   "properties": {},
   "out": [
     {
@@ -21,6 +21,11 @@
       "properties": {}
     },
     {
+      "kind": "implemented-by",
+      "target": "ts.apg-opencode-suite.lib.apg.resolveProjectWorktree",
+      "properties": {}
+    },
+    {
       "kind": "is-role",
       "target": "solution.role.suite-module",
       "properties": {}
@@ -28,6 +33,11 @@
     {
       "kind": "realises",
       "target": "domain.service.opencode-integration",
+      "properties": {}
+    },
+    {
+      "kind": "realises",
+      "target": "domain.service.project-authorisation",
       "properties": {}
     }
   ],

@@ -7,15 +7,15 @@ class ApgCsharp < Formula
   desc "C# scanner frontend for apg"
   homepage "https://github.com/antz29/apg"
   url "https://github.com/antz29/apg.git",
-      tag:      "v0.29.2",
-      revision: "ee6363e0eef7024791fceeb21ded6dc7bd63fb28"
+      tag:      "v0.32.0",
+      revision: "e5f7527c42c454a8357a1787c8d81b8edc073369"
   license "MIT"
   head "https://github.com/antz29/apg.git", branch: "main"
 
   bottle do
-    root_url "https://github.com/antz29/apg/releases/download/v0.29.2"
-    rebuild 11
-    sha256 cellar: :any_skip_relocation, arm64_sequoia: "58a30cb248dbd2ad6358dca60531a231230778f2145e10698829e3c59ff821b8"
+    root_url "https://github.com/antz29/apg/releases/download/v0.32.0"
+    rebuild 19
+    sha256 cellar: :any_skip_relocation, arm64_sequoia: "0a5e6b64bc9e05d90559dc5f2d4f43016a8d5d2d9fd875292396c27b93a648e1"
   end
 
   depends_on "dotnet" => :build

@@ -1,26 +1,33 @@
-//! Win-B incremental-scan orchestration (phase-02 task-8): the glue that turns
+//! Incremental-scan orchestration: the glue that turns
 //! the content-addressed manifest ([`crate::cache`]), the git delta + fallbacks
 //! ([`crate::delta`]), and the impact closure ([`crate::impact`]) into the
 //! per-scan state `apg scan` needs.
 //!
 //! The persisted state lives under the shared store root
-//! (`<git-common-dir>/apg/facts`, [`crate::cache::FactStore`]) so it is shared
-//! across every worktree and branch:
+//! (`<git-common-dir>/apg`, [`crate::cache::FactStore`]) so it is shared across
+//! every worktree and branch: `facts.db`, whose redb tables carry the fact
+//! units, the body blobs and the module scaffolding, beside the `facts.lock`
+//! writer gate — an opening reader or writer waits on it for a bounded ~30 s
+//! and then fails with a named contention error.
 //!
-//! * `manifest.json` — the last scan's content manifest (path → blob OID),
-//! * `scan.json` — the last scan's commit sha + global cache key,
-//! * `index/deps.json` — the file-level dependency index (checkout-relative),
-//! * `index/signatures.json` — each file's exported signature set,
-//! * `index/overloads.json` — overload groups (checkout-relative),
-//! * `<lang>/<cache-key>/` — the per-file fact units.
+//! This worktree's own orchestration state is kept as redb rows in that same
+//! store, scoped by its [`crate::cache::WorktreeId`]:
 //!
-//! Paths are checkout-relative throughout, so a fresh worktree of the same
-//! repository reads the same state and re-bases it onto its own root — the
-//! cross-worktree sharing half of `requirements.requirement.cross-worktree-cache-sharing`.
-
-// The phase-02 win-B surface: a few helpers are consumed by the phase-03 splice
-// path and the integration tests rather than by `cmd_scan` directly.
-#![allow(dead_code)]
+//! * `scans` — this worktree's scan record (commit sha, global cache key and
+//!   content key),
+//! * `refs` — the last scan's content manifest (path → blob OID),
+//! * `deps` — the file-level dependency index (checkout-relative),
+//! * `signatures` — each file's exported signature set,
+//! * `overloads` — overload groups (checkout-relative).
+//!
+//! There are no `manifest.json`, `scan.json` or `index/*.json` files beside
+//! `facts.db` — the store carries every row.
+//!
+//! Paths are checkout-relative throughout, so the content units one worktree
+//! records are reachable from every other worktree of the repository
+//! (`requirements.requirement.fact-store-is-one-redb-database`), while the
+//! refs/scan/delta rows stay this worktree's own
+//! (`requirements.requirement.fact-manifests-are-per-worktree`).
 
 // The orchestration is split into its cohesive halves — the language mapping
 // ([`language`]), the preparation ([`prepare`]), and the recording
@@ -37,10 +44,9 @@ pub use language::*;
 pub use prepare::*;
 pub use record::*;
 
-// The relocated unit tests reach `Graph`/`signatures_of_graph`/`Path` through
-// `use super::*` (they were declared in this module before the split); keep
-// them reachable in test builds only, so a non-test build carries no unused
-// import.
+// The unit tests reach `Graph`/`signatures_of_graph`/`Path` through
+// `use super::*`; keep them reachable in test builds only, so a non-test build
+// carries no unused import.
 #[cfg(test)]
 use crate::graph::Graph;
 #[cfg(test)]

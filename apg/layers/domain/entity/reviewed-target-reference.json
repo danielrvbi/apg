@@ -2,7 +2,7 @@
   "layer": "domain",
   "type": "entity",
   "name": "reviewed-target-reference",
-  "body": "The identity a review item names as the thing it reviews, a reference recorded in its own right and kept when the target is absent from the layer store and the code graph.",
+  "body": "The identity a review item names as the thing it reviews, recorded in the item's own right and deleted with the item when its target leaves the model.",
   "properties": {
     "kind": "entity"
   },

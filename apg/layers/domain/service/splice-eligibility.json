@@ -22,7 +22,17 @@
     },
     {
       "kind": "driven-by",
+      "target": "requirements.requirement.fresh-graph-never-refused-under-concurrency",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
       "target": "requirements.requirement.freshness-checks-the-computed-git-state",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.freshness-doc-names-the-not-applicable-labels",
       "properties": {}
     },
     {
@@ -32,7 +42,32 @@
     },
     {
       "kind": "driven-by",
+      "target": "requirements.requirement.freshness-honours-the-requested-module-selection",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.freshness-presence-probe-distinguishes-errors",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
       "target": "requirements.requirement.freshness-reads-content-only",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.freshness-refusal-names-cause-not-contention",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.freshness-refusal-names-the-differing-input",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.freshness-verdict-and-reasons-are-one-snapshot",
       "properties": {}
     },
     {
@@ -48,6 +83,11 @@
     {
       "kind": "driven-by",
       "target": "requirements.requirement.one-status-collection-yields-clean-and-content-key",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.project-start-takes-the-spec-lock-first",
       "properties": {}
     },
     {
@@ -68,6 +108,16 @@
     {
       "kind": "driven-by",
       "target": "requirements.requirement.splice-refused-when-authored-rows-unrepresented",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.transient-database-unreadability-is-retried-then-named-contention",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.scaffolding-record-replaced-when-incomplete",
       "properties": {}
     }
   ],
@@ -100,6 +150,11 @@
     {
       "kind": "realises",
       "source": "solution.component.splice-equivalence-tests",
+      "properties": {}
+    },
+    {
+      "kind": "realises",
+      "source": "solution.component.staleness-verdict",
       "properties": {}
     }
   ]

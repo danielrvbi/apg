@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "run-in-project-ancestors-and-csv-rebase",
+  "body": "The project-bound spawn rebases only the CSV columns named in opts.rebaseColumns against the resolved worktree, so a rendered identity outside those columns passes through verbatim. Upgrade when a project-bound tool needs a non-CSV identity rebase.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "ts.apg-opencode-suite.lib.apg.runInProject",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

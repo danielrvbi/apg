@@ -2,17 +2,12 @@
   "layer": "solution",
   "type": "component",
   "name": "project-context-guard",
-  "body": "The project-context guard: the shared project-context check and refusal wording that the bookkeeping dispatchers and the central write funnel apply, plus the plan dispatcher's positional guard.",
+  "body": "The project-context guard is the shared project check and refusal wording, the registry store with validation, owner authorisation, writes that heal an unreadable row and reads that refuse, and the claim, reconstruct and open paths.",
   "properties": {},
   "out": [
     {
-      "kind": "realises",
-      "target": "domain.service.project-context-guard",
-      "properties": {}
-    },
-    {
       "kind": "implemented-by",
-      "target": "rust.apg.git.identity.require_project_context",
+      "target": "rust.apg.artifacts.db.open_project_db",
       "properties": {}
     },
     {
@@ -22,12 +17,92 @@
     },
     {
       "kind": "implemented-by",
+      "target": "rust.apg.git.identity.require_project_context",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
       "target": "rust.apg.plan_cmd.cmd_plan",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.project_cmd.project_claim",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.project_cmd.project_reconstruct",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.registry",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.registry.Caller",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.registry.Registry",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.registry.caller_from_env",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.registry.require_owner",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.registry.require_project",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.registry.require_registry",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.registry.validate_row",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "src/registry.rs",
       "properties": {}
     },
     {
       "kind": "is-role",
       "target": "solution.role.scan-module",
+      "properties": {}
+    },
+    {
+      "kind": "realises",
+      "target": "domain.service.project-authorisation",
+      "properties": {}
+    },
+    {
+      "kind": "realises",
+      "target": "domain.service.project-context-guard",
+      "properties": {}
+    },
+    {
+      "kind": "realises",
+      "target": "domain.service.project-registry",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.registry.Registry.open_read_only",
       "properties": {}
     }
   ],

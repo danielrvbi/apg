@@ -22,7 +22,17 @@
     },
     {
       "kind": "requires",
-      "target": "requirements.requirement.bookkeeping-tool-directory-names-project-worktree",
+      "target": "requirements.requirement.agent-roster-survives-an-incremental-scan",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.assembled-edges-end-at-a-real-node",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.cache-copy-policy-falls-back-to-a-copy",
       "properties": {}
     },
     {
@@ -32,7 +42,37 @@
     },
     {
       "kind": "requires",
+      "target": "requirements.requirement.call-authorised-by-owner-or-ancestor",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.concurrent-reader-verify-acceptance",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
       "target": "requirements.requirement.dirty-checkout-refusal-keeps-its-verdict",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.fact-format-change-rebuilds-the-store",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.fact-scan-writes-an-intent-row",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.fact-store-collected-by-reachability",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.fresh-graph-never-refused-under-concurrency",
       "properties": {}
     },
     {
@@ -42,7 +82,32 @@
     },
     {
       "kind": "requires",
+      "target": "requirements.requirement.freshness-doc-names-the-not-applicable-labels",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.freshness-presence-probe-distinguishes-errors",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
       "target": "requirements.requirement.freshness-reads-content-only",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.freshness-refusal-names-cause-not-contention",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.freshness-refusal-names-the-differing-input",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.freshness-verdict-and-reasons-are-one-snapshot",
       "properties": {}
     },
     {
@@ -67,12 +132,37 @@
     },
     {
       "kind": "requires",
+      "target": "requirements.requirement.legacy-fact-directory-is-deleted-once",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
       "target": "requirements.requirement.main-checkout-reads-stay-legal",
       "properties": {}
     },
     {
       "kind": "requires",
+      "target": "requirements.requirement.main-registered-explicitly",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.merge-lands-with-a-current-graph",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.merge-recovery-and-freshness-guidance-documented",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
       "target": "requirements.requirement.merge-validates-against-the-branch-database",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.missing-worktree-database-is-a-named-failure",
       "properties": {}
     },
     {
@@ -127,6 +217,11 @@
     },
     {
       "kind": "requires",
+      "target": "requirements.requirement.ownerless-project-refuses-until-claimed",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
       "target": "requirements.requirement.plan-coverage-scoped-to-change-set-delta",
       "properties": {}
     },
@@ -152,12 +247,82 @@
     },
     {
       "kind": "requires",
+      "target": "requirements.requirement.planned-node-modifies-is-licensed-by-an-earlier-creates",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.project-claim-transfers-ownership",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.project-owned-by-one-navigator-session",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.project-registry-lifecycle",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.project-registry-one-worktree",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.project-registry-reconstructible",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.project-registry-store",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.project-start-clones-the-toolchain-cache",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.project-start-takes-the-spec-lock-first",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.read-only-verdicts-open-the-database-read-only",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.registered-project-validated-every-call",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.registry-failure-refuses-instead-of-falling-back",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
       "target": "requirements.requirement.research-escalation-fresh-redispatch",
       "properties": {}
     },
     {
       "kind": "requires",
       "target": "requirements.requirement.research-escalation-triage",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.scan-admits-each-code-identity-once",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.scan-fact-commit-is-one-transaction",
       "properties": {}
     },
     {
@@ -197,6 +362,26 @@
     },
     {
       "kind": "requires",
+      "target": "requirements.requirement.suite-directory-input-removed",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.suite-failure-names-its-worktree",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.suite-project-input-required",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.suite-resolves-worktree-through-the-binary",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
       "target": "requirements.requirement.task-assigned-to-names-a-scanned-agent",
       "properties": {}
     },
@@ -212,12 +397,42 @@
     },
     {
       "kind": "requires",
+      "target": "requirements.requirement.transient-database-unreadability-is-retried-then-named-contention",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
       "target": "requirements.requirement.unresolved-reresolution-is-bounded-by-the-delta",
       "properties": {}
     },
     {
       "kind": "requires",
       "target": "requirements.requirement.verify-gate-judges-planned-realization",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.registry-write-treats-an-unreadable-row-as-absent",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.delegated-session-authorised-on-the-owners-project",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.delegated-authorisation-covered-end-to-end",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.concurrent-registry-reads-share-the-store",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.concurrent-registry-read-acceptance",
       "properties": {}
     }
   ],

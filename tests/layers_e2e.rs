@@ -1,6 +1,5 @@
-//! Relocated e2e tests for the `layers` module (from `src/layers.rs`'s inline
-//! `#[cfg(test)] mod tests`). Real I/O only; every test is `#[ignore]`d and
-//! runs through `cargo test-e2e`.
+//! E2E tests for the `layers` module. Real I/O only; every test is
+//! `#[ignore]`d and runs through `cargo test-e2e`.
 
 mod common;
 
@@ -357,7 +356,7 @@ mod e2e {
 
     // --- Pairing/atomicity regression (phase-3 task-12) ---
 
-    /// note-18 regression: a node rewrite (rename or delete) must leave every
+    /// Regression: a node rewrite (rename or delete) must leave every
     /// incident edge intact — the source's out-half AND the target's in-half
     /// are rewritten or removed together, never dropped on one side.
     /// [`write_through`] is the atomic rewrite (SPEC §4.1 "renames / deletions
@@ -824,8 +823,8 @@ mod e2e {
 
     /// SPEC §4.1: the code-ref drift check runs BEFORE anything is written —
     /// `write_project` with `implemented-by` targeting a FQN gone from the
-    /// scanned graph is refused with no file and no commit (the class note-24
-    /// fixed for constraints); the same edge to a `.trans` planned FQN is
+    /// scanned graph is refused with no file and no commit; the same edge to a
+    /// `.trans` planned FQN is
     /// pending, not an error, and is accepted at write time.
     #[test]
     #[ignore = "e2e tier: real I/O (temp dir/db.lbug/git); run via cargo test-e2e"]
@@ -898,8 +897,8 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-01 task-6: the node-file write path keeps its guard (defence in
-    /// depth) — `write_project` from the MAIN checkout refuses with the
+    /// The node-file write path keeps its guard (defence in depth) —
+    /// `write_project` from the MAIN checkout refuses with the
     /// project-context wording naming branch `main`, and writes neither a node
     /// file nor a commit.
     #[test]
@@ -939,23 +938,24 @@ mod e2e {
 
     /// The delete write-through removes the node file AND rewrites the
     /// referencing file (incident edge dropped), leaving a pairing-consistent
-    /// set — the §4.1 atomic delete. Runs in a REAL git repo, because the
-    /// commit path is the whole point: a removed path must be staged as a
-    /// deletion (`index.remove_path`), not `add_path`-ed, which stats the gone
-    /// file and fails with a libgit2 NotFound (the latent bug the repo-less
-    /// test could never see).
+    /// set — the §4.1 atomic delete, run as ONE per-invocation critical
+    /// section: the node-file write, exactly one commit and the projection.
+    /// Runs in a REAL git repo, because the commit path is the whole point: a
+    /// removed path must be staged as a deletion (`index.remove_path`), not
+    /// `add_path`-ed, which stats the gone file and fails with a libgit2
+    /// NotFound (the latent bug the repo-less test could never see).
     ///
     /// The second arm pins the tolerant delete: a delete path that is ALREADY
     /// ABSENT on disk is success, not a rollback — the removal is idempotent
-    /// (a replayed save, or an earlier partial write) — and the neighbour
-    /// written in the same set is still rewritten and committed.
+    /// (an earlier partial write, or a path removed between admission and the
+    /// write set) — and the neighbour written in the same set is still
+    /// rewritten and committed.
     #[test]
     #[ignore = "e2e tier: real I/O (temp dir/db.lbug/git); run via cargo test-e2e"]
     fn write_through_with_deletes_removes_file_and_rewrites_referencing() {
-        // A real project worktree: `write_through` commits on the branch.
-        let repo = Repo::new("layers-delete-commit");
-        let wt = repo.start_project("foo");
-        let apg_root = wt.join(apg::specs::LAYOUT);
+        // A real project worktree carrying a scanned branch database: every
+        // write below is one per-invocation `write_project` critical section.
+        let (apg_root, repo, wt) = mutation_fixture("delete-commit");
         let wt_sha = |wt: &Path| {
             git2::Repository::open(wt)
                 .unwrap()
@@ -969,7 +969,7 @@ mod e2e {
 
         // Author A --contains--> B (both halves) and commit both files once.
         let (a, b) = authored_pair("a", "b");
-        write_through(&apg_root, &[a.clone(), b.clone()]).unwrap();
+        write_project(&apg_root, &[a.clone(), b.clone()], &[]).unwrap();
         let first = wt_sha(&wt);
 
         // The delete: A's out-edge is stripped and B's file is removed — one
@@ -977,7 +977,7 @@ mod e2e {
         let mut a2 = a.clone();
         a2.out.clear();
         let b_path = node_file_path(&apg_root, Layer::Requirements, "requirement", "b");
-        write_through_with_deletes(&apg_root, &[a2], std::slice::from_ref(&b_path)).unwrap();
+        write_project(&apg_root, &[a2], std::slice::from_ref(&b_path)).unwrap();
 
         assert!(!b_path.exists(), "the deleted node file must be gone");
         let a_read = read_node_file(&apg_root, "requirements", "requirement", "a");
@@ -1015,23 +1015,27 @@ mod e2e {
 
         // --- Tolerant delete: the delete path is ALREADY ABSENT ---
         // A fresh pair C --contains--> D, committed once, then D's file is
-        // removed out-of-band so the delete path is genuinely gone BEFORE the
-        // write set runs. The set that deletes the absent path and rewrites C
+        // removed after admission validation but BEFORE the write set runs —
+        // the per-invocation analogue of an earlier partial write leaving the
+        // path gone. The set that deletes the absent path and rewrites C
         // (dropping the dangling out edge) must succeed — no NotFound, no
         // rollback — and must still land C's rewrite.
         let (c, d) = authored_pair("c", "d");
-        write_through(&apg_root, &[c.clone(), d.clone()]).unwrap();
+        write_project(&apg_root, &[c.clone(), d.clone()], &[]).unwrap();
         let d_path = node_file_path(&apg_root, Layer::Requirements, "requirement", "d");
-        std::fs::remove_file(&d_path).unwrap();
-        assert!(
-            !d_path.exists(),
-            "the delete path must be absent before the write set runs"
-        );
+        install_mutation_hook(MutationBoundary::BeforeCommit, {
+            let d_path = d_path.clone();
+            move || {
+                std::fs::remove_file(&d_path)
+                    .expect("the tolerant-delete path must exist before the write set runs");
+                Ok(())
+            }
+        });
 
         let mut c2 = c.clone();
         c2.out.clear();
         let before_tolerant = wt_sha(&wt);
-        write_through_with_deletes(&apg_root, &[c2], std::slice::from_ref(&d_path))
+        write_project(&apg_root, &[c2], std::slice::from_ref(&d_path))
             .expect("an already-absent delete path is success, never a rollback");
 
         assert!(
@@ -1145,8 +1149,8 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// R16 AC: an in/out edge in one node file without the matching out/in
-    /// edge in the other endpoint's file FAILS the scan — the pairing
+    /// An in/out edge in one node file without the matching out/in edge in the
+    /// other endpoint's file FAILS the scan — the pairing
     /// mismatch is caught at ingestion, not silently tolerated.
     #[test]
     #[ignore = "e2e tier: real I/O (temp dir/db.lbug/git); run via cargo test-e2e"]
@@ -1189,9 +1193,8 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// R16 AC (edge properties): the SAME endpoints with DIFFERENT edge
-    /// properties is a mismatch — a match requires identical properties —
-    /// and fails the scan.
+    /// The SAME endpoints with DIFFERENT edge properties is a mismatch — a
+    /// match requires identical properties — and fails the scan.
     #[test]
     #[ignore = "e2e tier: real I/O (temp dir/db.lbug/git); run via cargo test-e2e"]
     fn scan_fails_on_same_endpoints_with_different_edge_properties() {
@@ -1400,8 +1403,8 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-02 task-7: decoupled validation at the MUTATION level — the
-    /// worktree database is the ONE code-identity source.
+    /// Decoupled validation at the MUTATION level — the worktree database is
+    /// the ONE code-identity source.
     ///
     /// - With no `db.lbug`, a mutation is refused with its own scan-first error
     ///   and nothing is written: there is no unvalidated-record path.
@@ -1528,8 +1531,8 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-04 task-1: the dedicated MULTI-file home of the scan-first
-    /// refusal. A freshly started project worktree has no `db.lbug`; a
+    /// The dedicated MULTI-file home of the scan-first refusal. A freshly
+    /// started project worktree has no `db.lbug`; a
     /// two-node-file validated model (a component `implemented-by` scanned code
     /// plus the service it `realises`) must refuse through `write_project`'s
     /// `validate_change` → `artifacts::code_universes` read, naming the missing
@@ -1580,10 +1583,9 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-05 task-14 (int): commit-then-project ordering — the SINGLE
-    /// ordering-test home (phase-02 task-5 points here). An injectable one-shot
-    /// hook fires at the commit→project boundary; a returned `Err` stands in
-    /// for a crash at that boundary.
+    /// Int: commit-then-project ordering — the SINGLE ordering-test home. An
+    /// injectable one-shot hook fires at the commit→project boundary; a
+    /// returned `Err` stands in for a crash at that boundary.
     ///
     /// **Window 2 — die BEFORE the commit**: the mutation appears in NEITHER
     /// the durable store NOR the projection, and no commit lands.
@@ -1661,8 +1663,8 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-05 task-9: projection-equals-sources as a TWO-WAY equality over
-    /// NODES AND EDGES — `db − sources = ∅` AND `sources − db = ∅` — covering
+    /// Projection-equals-sources as a TWO-WAY equality over NODES AND EDGES —
+    /// `db − sources = ∅` AND `sources − db = ∅` — covering
     /// every authored edge kind (Contains/Requires/DrivenBy/Realises/
     /// SpecImplementedBy/Uses/Represents/IsRole/Reads/Writes/Details) plus the
     /// transient Satisfies/Gates/Reviews, with no duplicate rows per
@@ -2055,8 +2057,9 @@ mod e2e {
     // --- Tier-4 constraint language scope (phase-07 task-24) ---
 
     /// An implementation constraint's `applies-to` Language scope lands end to
-    /// end in the database. The write funnel (`write_project` — the path a live
-    /// session's save lands its dirty rows and pending-deletion files through)
+    /// end in the database. The write funnel (`write_project` — the one
+    /// node-file write + commit + projection critical section every durable
+    /// mutation runs per invocation)
     /// accepts an `implementation.constraint` plus an `applies-to` edge naming
     /// a `LANGUAGE_ROOTS` id and commits it in one mutation. The write-through's
     /// own projection must already carry the `AppliesTo` row (pre-scan, the

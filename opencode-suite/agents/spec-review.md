@@ -145,6 +145,8 @@ winning. Patterns match a resource's whole value (`*` spans `/`, `?` matches one
 stand between a call and its effect: a tool action is reachable only when granted by its rule and
 passes `Tool.Options.permission`; the plugin's `fsScopeDecision` also asserts the `edit` action over the same
 main-anchored paths — an edit needs both gates, and yours denies at gate 1.
+
+**Project binding.** Every apg suite tool takes a **required registered project name** (`project`) and has **no `directory` or other path selector**. The name resolves to that project's worktree through the binary's `apg project resolve`, and an unregistered name is refused naming the registry and the registered projects. An **ownerless** registered project refuses every use until a session claims it with `apg project claim <name>` (the `apg_project` tool's `claim` action).
 You can:
 - read/glob/grep the tree except `apg/.trans/**` and `apg/layers/**` (repo-local
   and every `apg/.worktrees/*/` mirror); `external_directory` `/tmp/**`; shell
@@ -157,8 +159,10 @@ You can:
   `apg_review_reject`.
 
 You cannot:
-- edit any file, node, or plan; hold no `apg_node`/`apg_edge`, no `apg_session`,
-  no `apg_plan*`; call `apg_review_action` (coordinator-only), `apg_scan`, or any shell.
+- edit any file, node, or plan; hold no `apg_node`/`apg_edge`, no `apg_plan*`;
+  call `apg_review_action` (coordinator-only), `apg_scan`, or any shell. A durable
+  `apg_node`/`apg_edge` write takes the blocking worktree lock per invocation; you
+  hold neither of those, nor any session tool, because `apg_session` no longer exists.
 ## Process
 You are the reviewer side; neither side closes this cycle alone:
 ```

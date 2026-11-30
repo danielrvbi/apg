@@ -1,0 +1,27 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "reused-stream-reproduces-every-node",
+  "body": "A scan that reuses a stream publishes the same Language, Module, File, Struct and Function nodes a forced rebuild publishes, reproducing each node or rerunning the stream's frontend, so the reuse path passes the spec drift check.",
+  "properties": {
+    "feature": "splice-equivalence"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.graph-materialization",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "source": "domain.service.incremental-delta-splice",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "source": "requirements.stakeholder.multi-user-repo-team",
+      "properties": {}
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "restricted-scan-keeps-every-item",
+  "body": "A scan whose view a --module, --exclude-path, --blacklist, or apg/config.json scope narrowing restricts keeps every feedback item, because the source file its target names still exists in the scanned tree.",
+  "properties": {
+    "feature": "review-integrity"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.feedback-lifecycle",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "source": "requirements.requirement.feedback-follows-its-target",
+      "properties": {}
+    }
+  ]
+}

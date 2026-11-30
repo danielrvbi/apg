@@ -7,15 +7,15 @@ class ApgRust < Formula
   desc "Rust scanner frontend for apg"
   homepage "https://github.com/antz29/apg"
   url "https://github.com/antz29/apg.git",
-      tag:      "v0.29.2",
-      revision: "ee6363e0eef7024791fceeb21ded6dc7bd63fb28"
+      tag:      "v0.32.0",
+      revision: "e5f7527c42c454a8357a1787c8d81b8edc073369"
   license "MIT"
   head "https://github.com/antz29/apg.git", branch: "main"
 
   bottle do
-    root_url "https://github.com/antz29/apg/releases/download/v0.29.2"
-    rebuild 11
-    sha256 cellar: :any_skip_relocation, arm64_sequoia: "584c078b66705a9cefd482f1b3978b37864f7cc11d262bd23e0919afeb2f6c8b"
+    root_url "https://github.com/antz29/apg/releases/download/v0.32.0"
+    rebuild 19
+    sha256 cellar: :any_skip_relocation, arm64_sequoia: "9ea39ca883af522575ed184dff26a0ce6c0f9570a6244400e13cf94b2abc058b"
   end
 
   depends_on "rust" => :build

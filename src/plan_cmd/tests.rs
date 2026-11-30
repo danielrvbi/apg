@@ -2,7 +2,6 @@ use super::*;
 use crate::layers::NodeProperties;
 use crate::testutil::{nf, task_recs};
 
-/// unit tier -- pure in-memory: no filesystem, database, git or process.
 /// These operate on in-memory `Record`/`NodeFile` values (validation,
 /// rendering, edge linking, coverage semantics).
 mod unit {
@@ -190,11 +189,12 @@ mod unit {
 
     /// A task's operation contract (SPEC §5): an empty edge set is a valid
     /// target-less activity; `creates` accepts a planned or still-absent target
-    /// but refuses real scanned code; `modifies`/`deletes` require real scanned
-    /// code (a planned or absent FQN is refused); `renames`/`moves` validate
-    /// BOTH FQNs — a live source and a destination that collides with no
-    /// existing code. Pure in-memory: the caller supplies the two code
-    /// universes as `BTreeSet`s.
+    /// but refuses real scanned code; `modifies` accepts real scanned code and a
+    /// planned node (a planned target is licensed at verify by an earlier
+    /// `creates`), while `deletes` requires real scanned code (a planned or
+    /// absent FQN is refused); `renames`/`moves` validate BOTH FQNs — a live
+    /// source and a destination that collides with no existing code. Pure
+    /// in-memory: the caller supplies the two code universes as `BTreeSet`s.
     #[test]
     fn task_operations_validation() {
         use crate::plan_cmd::authoring::{TaskOperation, validate_task_operations};
@@ -241,18 +241,32 @@ mod unit {
             .to_string();
         assert!(err.contains("already resolves to scanned code"), "{err}");
 
-        // modifies/deletes require real scanned code.
+        // modifies accepts real scanned code and a planned node; deletes
+        // requires real scanned code.
         for verb in ["modifies", "deletes"] {
             assert!(check(&[op("function", verb, "rust.apg.cmd_scan", "")]).is_ok());
-            let err = check(&[op(
+        }
+        assert!(
+            check(&[op(
                 "function",
-                verb,
+                "modifies",
                 "rust.apg.plan_cmd.authoring.validate_task_operations",
                 "",
             )])
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains("planned node"), "{verb}: {err}");
+            .is_ok()
+        );
+        let err = check(&[op(
+            "function",
+            "deletes",
+            "rust.apg.plan_cmd.authoring.validate_task_operations",
+            "",
+        )])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("planned node"), "{err}");
+
+        // Both verbs refuse a target absent from the scanned graph.
+        for verb in ["modifies", "deletes"] {
             let err = check(&[op(
                 "function",
                 verb,
@@ -909,12 +923,117 @@ mod unit {
         assert!(bare.contains(&"go.apg.cache".to_string()));
     }
 
-    /// A removed target's Feedback record and its `Reviews` reference survive
-    /// the cascade (a review item is closed by a reviewer, never dropped by the
-    /// removal of the node it reviews), while a Note whose only `Details`
-    /// attachment was the removed node is still garbage-collected.
+    /// Pure licensing semantics for a `modifies` of a still-planned node
+    /// (requirement `planned-node-modifies-is-licensed-by-an-earlier-creates`):
+    /// the modify is legal only when another task `creates` the same FQN in a
+    /// strictly earlier phase. A missing creator and a same- or later-phase
+    /// creator are each a gap naming the target and both phases; an
+    /// earlier-phase creator licenses it; and a `modifies` of real
+    /// (non-declared) code is outside this gate entirely.
     #[test]
-    fn cascade_remove_retains_feedback_and_gc_notes() {
+    fn planned_modify_licensing() {
+        const TARGET: &str = "rust.apg.cache";
+        let phase = |number: u32| Record::PlanPhase {
+            fqn: format!("foo/plan.phase-{number:02}"),
+            number,
+            title: format!("P{number}"),
+            deliverable: String::new(),
+            status: "pending".into(),
+        };
+        let task_fqn = |phase: u32, k: u32| format!("foo/plan.phase-{phase:02}.task-{k}");
+        let task = |phase: u32, k: u32| Record::Task {
+            fqn: task_fqn(phase, k),
+            title: "T".into(),
+            status: "pending".into(),
+        };
+        let creates = |phase: u32, k: u32| Record::FunctionCreate {
+            from: task_fqn(phase, k),
+            to: TARGET.into(),
+        };
+        let modifies = |phase: u32, k: u32| Record::FunctionModify {
+            from: task_fqn(phase, k),
+            to: TARGET.into(),
+        };
+        let planned = || Record::PlannedNode {
+            fqn: TARGET.into(),
+            kind: "function".into(),
+            name: "cache".into(),
+            parent: "rust.apg".into(),
+        };
+
+        // 1. No `creates` anywhere: one gap naming the planned target.
+        let gaps = planned_modify_licensing_gaps(&[
+            phase(1),
+            phase(2),
+            task(1, 1),
+            modifies(1, 1),
+            planned(),
+        ]);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].contains(TARGET), "{gaps:?}");
+        assert!(gaps[0].contains("no plan task `creates` it"), "{gaps:?}");
+
+        // 2. A `creates` in the SAME phase is not strictly earlier -> a gap.
+        let gaps = planned_modify_licensing_gaps(&[
+            phase(1),
+            task(1, 1),
+            modifies(1, 1),
+            task(1, 2),
+            creates(1, 2),
+            planned(),
+        ]);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].contains("strictly earlier"), "{gaps:?}");
+        assert!(gaps[0].contains("is in phase 1"), "{gaps:?}");
+
+        // 3. A `creates` in a LATER phase -> a gap naming both phases.
+        let gaps = planned_modify_licensing_gaps(&[
+            phase(1),
+            phase(2),
+            task(1, 1),
+            modifies(1, 1),
+            task(2, 1),
+            creates(2, 1),
+            planned(),
+        ]);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].contains("phase 1)"), "{gaps:?}");
+        assert!(gaps[0].contains("is in phase 2"), "{gaps:?}");
+
+        // 4. A `creates` in an EARLIER phase licenses the modify.
+        let gaps = planned_modify_licensing_gaps(&[
+            phase(1),
+            phase(2),
+            task(1, 1),
+            creates(1, 1),
+            task(2, 1),
+            modifies(2, 1),
+            planned(),
+        ]);
+        assert!(gaps.is_empty(), "{gaps:?}");
+
+        // 5. A `modifies` whose target is not a declared planned node is real
+        // code — outside this gate, untouched.
+        let gaps = planned_modify_licensing_gaps(&[phase(1), task(1, 1), modifies(1, 1)]);
+        assert!(gaps.is_empty(), "{gaps:?}");
+
+        // Repeated identical edges collapse to one gap (sorted, deduplicated).
+        let gaps = planned_modify_licensing_gaps(&[
+            phase(1),
+            task(1, 1),
+            modifies(1, 1),
+            modifies(1, 1),
+            planned(),
+        ]);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+    }
+
+    /// A removed target's Feedback record is deleted with it — its `Reviews`
+    /// edge goes in the same pass (feedback-follows-its-target) — while a Note
+    /// whose only `Details` attachment was the removed node is still
+    /// garbage-collected.
+    #[test]
+    fn cascade_remove_deletes_feedback_records_and_gc_notes() {
         let removed = "foo/plan.phase-01.task-1".to_string();
         let mut records = vec![
             Record::Task {
@@ -966,22 +1085,35 @@ mod unit {
                 .any(|r| matches!(r, Record::Task { fqn, .. } if fqn == &removed)),
             "{records:?}"
         );
-        // ...but the Feedback record and its Reviews reference remain.
-        assert!(records.iter().any(|r| matches!(
-            r,
-            Record::Feedback { fqn, .. } if fqn == "foo/feedback-1"
-        )));
-        assert!(records.iter().any(|r| matches!(
-            r,
-            Record::Reviews { from, to }
-                if from == "foo/feedback-1" && to == &removed
-        )));
+        // ...and so does the Feedback record that reviewed it, together with its
+        // Reviews reference (feedback dies with its target).
+        assert!(
+            !records.iter().any(|r| matches!(
+                r,
+                Record::Feedback { fqn, .. } if fqn == "foo/feedback-1"
+            )),
+            "{records:?}"
+        );
+        assert!(
+            !records.iter().any(|r| matches!(
+                r,
+                Record::Reviews { from, .. } if from == "foo/feedback-1"
+            )),
+            "{records:?}"
+        );
         // The orphaned Note (and its Details edge) is GC'd; the attached one
         // survives with its edge intact.
         assert!(
             !records
                 .iter()
                 .any(|r| matches!(r, Record::Note { fqn, .. } if fqn == "foo/plan.note-1")),
+            "{records:?}"
+        );
+        assert!(
+            !records.iter().any(|r| matches!(
+                r,
+                Record::Details { from, .. } if from == "foo/plan.note-1"
+            )),
             "{records:?}"
         );
         assert!(records.iter().any(|r| matches!(

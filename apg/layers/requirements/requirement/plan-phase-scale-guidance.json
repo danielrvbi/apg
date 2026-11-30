@@ -1,0 +1,27 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "plan-phase-scale-guidance",
+  "body": "The plan writer and plan reviewer prompts state that a plan phase is a rough working average of about fifteen tasks, so a deliverable needing far more goes back to the breakdown writer for a split and a genuinely small one stays small.",
+  "properties": {
+    "feature": "plan-coverage"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.plan-verification",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "source": "domain.service.spec-authoring",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "source": "requirements.user.plan-review-agent",
+      "properties": {}
+    }
+  ]
+}

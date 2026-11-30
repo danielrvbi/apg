@@ -44,17 +44,21 @@ fn enabled(langs: &[String], lang: &str) -> bool {
 /// `APG_BUILD_FRONTENDS` re-stages (and re-tests) the selected frontends
 /// instead of reusing a stale build-script fingerprint.
 fn watch_frontend_sources() {
-    // Walk each frontend's SOURCE tree and emit one `cargo:rerun-if-changed`
-    // per regular file, so ANY edit to a frontend file re-runs the build
-    // script (and therefore re-stages the frontend). A hand-listed watch set
-    // went stale the moment a frontend was split into new submodule files: a
-    // brand-new file the list never named left the build-script fingerprint
-    // unchanged, so `cargo build` could stage a STALE frontend. The worklist
-    // is iterative (no recursion) and the emitted paths stay relative to the
-    // crate root. Pruned directory names never carry frontend source: vendored
-    // trees (`src/cpplib/vendor`), npm installs (`node_modules`), cargo build
-    // output (`target`), csharp build output (`bin`/`obj`) and VCS metadata
-    // (`.git`).
+    // Walk each frontend's PRODUCTION source tree and emit one
+    // `cargo:rerun-if-changed` per regular file, so ANY edit to a production
+    // frontend file re-runs the build script (and therefore re-stages the
+    // frontend). A hand-listed watch set went stale the moment a frontend was
+    // split into new submodule files: a brand-new file the list never named
+    // left the build-script fingerprint unchanged, so `cargo build` could
+    // stage a STALE frontend. The worklist is iterative (no recursion) and the
+    // emitted paths stay relative to the crate root. Pruned directory names
+    // never carry frontend source: vendored trees (`src/cpplib/vendor`), npm
+    // installs (`node_modules`), cargo build output (`target`), csharp build
+    // output (`bin`/`obj`), VCS metadata (`.git`) and each frontend's test
+    // tree (`tests`). Test-only files are skipped too — `tests.rs`,
+    // `*_test.go`, `*Test.java`, `*.test.ts`, `*_test.rs` — because they never
+    // reach the shipped frontend, while a production file that merely has
+    // "test" in its name (`src/cpplib/self_test.h`) stays watched.
     let roots = [
         "src/golib",
         "src/javalib",
@@ -85,11 +89,36 @@ fn watch_frontend_sources() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if !matches!(
                     name,
-                    "vendor" | "node_modules" | "target" | "bin" | "obj" | ".git"
+                    "vendor" | "node_modules" | "target" | "bin" | "obj" | ".git" | "tests"
                 ) {
                     stack.push(path);
                 }
             } else if file_type.is_file() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let test_only = name == "tests.rs"
+                    || name.ends_with("_test.go")
+                    || name.ends_with("Test.java")
+                    || name.ends_with(".test.ts")
+                    || name.ends_with("_test.rs");
+                if !test_only {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
+            }
+        }
+    }
+
+    // The ingestor assembles the graph, so a change there (or to this build
+    // script itself) must re-run staging instead of reusing a stale
+    // fingerprint. Walk the directory rather than hand-listing its files so a
+    // newly added ingestor source is watched automatically; `tests.rs` cannot
+    // affect the shipped binary.
+    println!("cargo:rerun-if-changed=build.rs");
+    if let Ok(entries) = std::fs::read_dir("src/ingest") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_rs = path.extension().is_some_and(|ext| ext == "rs");
+            let is_test = path.file_name().is_some_and(|name| name == "tests.rs");
+            if is_rs && !is_test {
                 println!("cargo:rerun-if-changed={}", path.display());
             }
         }
@@ -116,6 +145,32 @@ fn stage_dir() -> PathBuf {
     let stage_dir = profile_dir.join("frontends");
     std::fs::create_dir_all(&stage_dir).ok();
     stage_dir
+}
+
+/// Resolve a standalone-crate frontend binary: with a shared dev target dir
+/// (`CARGO_TARGET_DIR` set and non-empty) the crate's `cargo build --release`
+/// lands in `<CARGO_TARGET_DIR>/release/<bin>`; without one it lands in the
+/// crate-local `src/<lib>/target/release/<bin>`. The caller keeps its own
+/// existence/skip check on the returned path.
+fn frontend_artifact(lib: &str, bin: &str) -> PathBuf {
+    match std::env::var("CARGO_TARGET_DIR") {
+        Ok(dir) if !dir.is_empty() => Path::new(&dir).join("release").join(bin),
+        _ => Path::new("src")
+            .join(lib)
+            .join("target")
+            .join("release")
+            .join(bin),
+    }
+}
+
+/// Whether this build must force every standalone-crate frontend to rebuild
+/// (`APG_REBUILD_FRONTENDS=1`/`true`, case-insensitive): each stage removes the
+/// resolved artifact and its staged copy first, so a shared target dir is
+/// refreshed without a manual `cargo clean`. Unset = no removal at all.
+fn frontend_rebuild_requested() -> bool {
+    println!("cargo:rerun-if-env-changed=APG_REBUILD_FRONTENDS");
+    std::env::var("APG_REBUILD_FRONTENDS")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true"))
 }
 
 fn main() {
@@ -163,10 +218,12 @@ fn main() {
         // Agent frontend (standalone Rust crate, compiled in isolation). Fail-closed
         // unlike the others: the root gate's `cargo build` is this staging's only
         // verification, so a failed build or copy must abort instead of skipping.
-        let agentfrontend = Path::new("src/agentlib")
-            .join("target")
-            .join("release")
-            .join("agentfrontend");
+        let agentfrontend = frontend_artifact("agentlib", "agentfrontend");
+        let staged = stage_dir.join("agentfrontend");
+        if frontend_rebuild_requested() {
+            let _ = std::fs::remove_file(&agentfrontend);
+            let _ = std::fs::remove_file(&staged);
+        }
         let status = Command::new("cargo")
             .arg("build")
             .arg("--manifest-path")
@@ -177,7 +234,6 @@ fn main() {
             .status()
             .expect("failed to run cargo build for src/agentlib");
         assert!(status.success(), "cargo build for src/agentlib failed");
-        let staged = stage_dir.join("agentfrontend");
         std::fs::copy(&agentfrontend, &staged).expect("failed to stage agentfrontend");
         println!("cargo:rustc-env=APG_FRONTEND_AGENT={}", staged.display());
         languages.push("agent".into());
@@ -339,21 +395,11 @@ fn stage_go(out_dir: &str, stage_dir: &Path) -> Vec<String> {
 
 /// Rust frontend (rust-analyzer engine, compiled in isolation).
 fn stage_rust(stage_dir: &Path) -> Vec<String> {
-    // Compile rustlib with cargo into its own isolated target dir
-    // (src/rustlib/target). The frontend is ALWAYS built with `--release`,
-    // independent of the outer cargo profile: rust-analyzer's startup cost
-    // dominates every Rust scan, and the unoptimized debug frontend is ~7x
-    // slower than the optimized one. The optimized artifact is staged into
-    // the ACTIVE outer profile's frontends dir
-    // (`target/<outer-profile>/frontends`), so a debug-profile `apg` spawns
-    // the fast frontend instead of the debug sibling. Deps resolve from
-    // src/rustlib/Cargo.lock; bump the pinned rust-analyzer rev in
-    // src/rustlib/Cargo.toml atomically. On failure, skip rust rather
-    // than aborting the whole build (like the other frontends).
-    let rustfrontend = Path::new("src/rustlib")
-        .join("target")
-        .join("release")
-        .join("rustfrontend");
+    let rustfrontend = frontend_artifact("rustlib", "rustfrontend");
+    if frontend_rebuild_requested() {
+        let _ = std::fs::remove_file(&rustfrontend);
+        let _ = std::fs::remove_file(stage_dir.join("rustfrontend"));
+    }
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .arg("--manifest-path")
@@ -379,7 +425,7 @@ fn stage_struct(stage_dir: &Path) -> Vec<String> {
     // Compile structlib with cargo into its own isolated target dir
     // (src/structlib/target). ALWAYS `--release`, independent of the outer
     // cargo profile, and staged into the ACTIVE outer profile's frontends
-    // dir (same rationale as rustlib above). structlib is a standalone,
+    // dir. structlib is a standalone,
     // non-workspace crate exactly like src/rustlib, so its lockfile and
     // target tree stay independent. ONE `structfrontend` binary serves every
     // structural stream id — the `md` stream plus the per-format streams and
@@ -387,10 +433,11 @@ fn stage_struct(stage_dir: &Path) -> Vec<String> {
     // its staged path (`frontend_cmd`'s dev fallback for every structural
     // id). On failure, skip the structural scanner rather than aborting the
     // whole build (like the other frontends).
-    let structfrontend = Path::new("src/structlib")
-        .join("target")
-        .join("release")
-        .join("structfrontend");
+    let structfrontend = frontend_artifact("structlib", "structfrontend");
+    if frontend_rebuild_requested() {
+        let _ = std::fs::remove_file(&structfrontend);
+        let _ = std::fs::remove_file(stage_dir.join("structfrontend"));
+    }
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .arg("--manifest-path")
@@ -433,16 +480,17 @@ fn stage_py(stage_dir: &Path) -> Vec<String> {
     // Compile pylib with cargo into its own isolated target dir
     // (src/pylib/target). ALWAYS `--release`, independent of the outer
     // cargo profile, and staged into the ACTIVE outer profile's frontends
-    // dir (same rationale as rustlib above). pylib is a standalone,
+    // dir. pylib is a standalone,
     // non-workspace crate exactly like src/rustlib and src/structlib, so
     // its lockfile and target tree stay independent. The staged artifact is
     // the `pyfrontend` binary (the crate's `[[bin]]` name — unaffected by
     // the `[package]` name). On failure, skip py rather than aborting the
     // whole build (like the other frontends).
-    let pyfrontend = Path::new("src/pylib")
-        .join("target")
-        .join("release")
-        .join("pyfrontend");
+    let pyfrontend = frontend_artifact("pylib", "pyfrontend");
+    if frontend_rebuild_requested() {
+        let _ = std::fs::remove_file(&pyfrontend);
+        let _ = std::fs::remove_file(stage_dir.join("pyfrontend"));
+    }
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .arg("--manifest-path")
@@ -469,10 +517,11 @@ fn stage_cobol(stage_dir: &Path) -> Vec<String> {
     // non-workspace crate, so its lockfile and target tree stay independent.
     // The staged artifact is the `cobolfrontend` binary. On failure, skip
     // cobol rather than aborting the whole build (like the other frontends).
-    let cobolfrontend = Path::new("src/cobollib")
-        .join("target")
-        .join("release")
-        .join("cobolfrontend");
+    let cobolfrontend = frontend_artifact("cobollib", "cobolfrontend");
+    if frontend_rebuild_requested() {
+        let _ = std::fs::remove_file(&cobolfrontend);
+        let _ = std::fs::remove_file(stage_dir.join("cobolfrontend"));
+    }
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .arg("--manifest-path")
@@ -497,10 +546,11 @@ fn stage_cobol(stage_dir: &Path) -> Vec<String> {
 fn stage_ps(stage_dir: &Path) -> Vec<String> {
     // Same shape as stage_cobol: always `--release` into src/pslib/target,
     // staged into the active profile's frontends dir; skip on failure.
-    let psfrontend = Path::new("src/pslib")
-        .join("target")
-        .join("release")
-        .join("psfrontend");
+    let psfrontend = frontend_artifact("pslib", "psfrontend");
+    if frontend_rebuild_requested() {
+        let _ = std::fs::remove_file(&psfrontend);
+        let _ = std::fs::remove_file(stage_dir.join("psfrontend"));
+    }
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .arg("--manifest-path")

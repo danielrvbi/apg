@@ -3,9 +3,9 @@
 //! dispatches into the library's entry point; the inline white-box tests live
 //! here with the modules they exercise.
 //!
-//! Every module is public so integration crates (and the relocated test tiers)
-//! can reach the internals they exercise. `testutil` is the shared test
-//! harness and compiles unconditionally as a public module.
+//! Every module is public so integration crates and the test tiers can reach
+//! the internals they exercise. `testutil` is the shared test harness and
+//! compiles unconditionally as a public module.
 
 pub mod artifacts;
 pub mod cache;
@@ -30,6 +30,7 @@ pub mod progress;
 pub mod project_cmd;
 pub mod ps;
 pub mod query;
+pub mod registry;
 pub mod review_cmd;
 pub mod scan;
 pub mod schema;
@@ -42,9 +43,9 @@ pub mod timing;
 pub mod version_gate;
 pub mod warm;
 
-// The cohesive submodules above were split out of this file (phase-04
-// decomposition). Re-export their public items so the crate-root surface every
-// integration crate and test tier reaches (`apg::<name>`) is unchanged.
+// The cohesive submodules above are re-exported here so the crate-root surface
+// every integration crate and test tier reaches (`apg::<name>`) stays at the
+// root.
 pub use frontends::*;
 pub use install::*;
 pub use logging::*;
@@ -58,12 +59,12 @@ pub use warm::*;
 // `crate::<name>`, never by an integration crate).
 pub(crate) use install::cmd_init;
 pub(crate) use pipeline::run_pipeline;
-pub(crate) use query::{cmd_query, render_query};
+pub(crate) use query::cmd_query;
 pub(crate) use scan::cmd_scan;
 
 use std::path::{Path, PathBuf};
 
-// The relocated root test tier (`src/tests.rs`) reaches `BTreeSet` through
+// The root test tier (`src/tests.rs`) reaches `BTreeSet` through
 // `use super::*;`; gate it to the test build so the non-test library has no
 // unused import.
 #[cfg(test)]
@@ -71,7 +72,7 @@ pub(crate) use std::collections::BTreeSet;
 
 /// The `apg --help` text. Split from [`print_help`] so the strict add|update|rm
 /// surface and the unchanged `apg review` line can be asserted directly by the
-/// Phase-7 help/dispatch acceptance test (no stdout capture).
+/// help/dispatch acceptance test (no stdout capture).
 pub fn help_text() -> String {
     "apg — program graph scanner + LadybugDB query CLI for opencode
 
@@ -103,7 +104,13 @@ USAGE:
                               merge <name> — verify gate → merge → main rebuild;
                               delete <name> — abandon a project: remove its
                               worktree + delete its branch (commits discarded;
-                              refuses unsafe states, never the default branch)
+                              refuses unsafe states, never the default branch);
+                              the main checkout's registry
+                              apg/.trans/projects.db maps name → worktree;
+                              start claims a row, merge/delete remove it;
+                              resolve <name> — print the registered worktree
+                              path; reconstruct — rebuild the registry from
+                              git worktree list
   apg review <sub> …          Writer↔reviewer feedback cycle:
                               add/action/resolve/reject/list
   apg spec <sub> …            Deterministic, read-only durable-spec lint:
@@ -116,21 +123,12 @@ USAGE:
   apg edge <sub> …            Durable node-file model edge mutations:
                               add/update/rm (kind/from/to; update is
                               properties-only)
-  apg session <sub> …         Session-scoped single-writer coordinator
-                              (apg/.trans/session.sock); a durable apg
-                              node/edge mutation requires a live session:
-                              start — own db.lbug exclusively, serve routed
-                              node/edge mutations and routed reads in receive
-                              order, applying each mutation to the worktree
-                              database at admission;
-                              save — write the database's marked node files
-                              and remove its pending-deletion files in one
-                              atomic write + commit, then clear the marks;
-                              abort — discard the database's pending state and
-                              release the session;
-                              end — release the DB/socket and exit, refusing
-                              while the database carries pending state (save
-                              or abort first)
+                              Each invocation opens a read-only session; a
+                              durable apg node/edge write upgrades under the
+                              worktree's blocking lock for one critical
+                              section — it writes its node files, commits
+                              once and projects into db.lbug — then releases
+                              back to read-only. Reads never take the lock.
   apg --version               Print version
   apg --help                  Show this help
 
@@ -140,8 +138,21 @@ SCAN OPTIONS:
                                repeated; auto-detected for every language
                                present if omitted)
   --exclude-path <glob>       Exclude path patterns (repeatable)
-  --module <dir>              Restrict scanning to a module (Go/C++/Rust/TS/C#,
-                               repeatable)
+  --module <dir>              Restrict the scan to this directory and its
+                               subtree (repeatable): a relative value resolves
+                               against the scan root, an absolute value passes
+                               through unchanged, and a missing directory or a
+                               non-directory fails the scan with a named error.
+                               Honoured by every frontend apg ships — the code
+                               languages (java, go, cpp, rust, ts/js, csharp,
+                               py, cobol, sql, ps), the agent-definition
+                               frontend and every bundled structural stream
+                               (md, sh, yaml, json, toml, xml, dockerfile,
+                               makefile, ini, sln, misc). TypeScript selects
+                               whole npm packages: a value at or above a
+                               package root selects that package's subtree, a
+                               value inside a package (e.g. packages/app/src)
+                               selects nothing.
   --std <dialect>             COBOL dialect: cobol85 (default), cobol2002,
                                cobol2014 or ibm (overrides cobol.dialect in
                                apg/config.json; cobol2023 is refused)
@@ -163,31 +174,8 @@ fn print_help() {
     println!("{}", help_text());
 }
 
-/// `apg session <start|save|abort|end>` (phase-03): `start` launches the
-/// session-scoped single-writer coordinator (bind socket, own `db.lbug`, serve
-/// routed mutations/reads) and blocks in the foreground; `save` signals the
-/// running session to make the database's marked node files and pending
-/// deletions durable; `abort` signals the running session to discard the
-/// database's pending state and release the session; `end` signals the running
-/// session — the server-side shutdown releases the DB/socket and `serve` exits.
-/// Admission already applied every projection, so `end` performs no flush.
-fn session_cmd(args: &[String]) -> anyhow::Result<()> {
-    let apg_root = session::require_apg_root()?;
-    match args.first().map(|s| s.as_str()) {
-        Some("start") => session::Coordinator::start(&apg_root),
-        Some("save") => session::Coordinator::signal_save(&apg_root),
-        Some("abort") => session::Coordinator::signal_abort(&apg_root),
-        Some("end") => session::Coordinator::signal_end(&apg_root),
-        other => anyhow::bail!(
-            "usage: apg session <start|save|abort|end> (got `{}`)",
-            other.unwrap_or("<none>")
-        ),
-    }
-}
-
 /// The `apg` entry point: dispatches the CLI subcommands (`init`, `query`,
-/// `scan`, `plan`, `review`, `spec`, `project`, `node`, `edge`, `session`),
-/// prints help
+/// `scan`, `plan`, `review`, `spec`, `project`, `node`, `edge`), prints help
 /// for `--help`/no args, and turns a returned error into a non-zero exit. The
 /// binary embeds the apg opencode suite — the tool set (`SUITE_TOOLS`) and the
 /// nine distributed agents (`AGENTS`) delivered by `apg init` — whose prompts
@@ -210,7 +198,6 @@ pub fn main() {
         "project" => project_cmd::cmd_project(&raw[2..]),
         "node" => node_cmd::cmd_node(&raw[2..]),
         "edge" => node_cmd::cmd_edge(&raw[2..]),
-        "session" => session_cmd(&raw[2..]),
         "--version" | "-V" => {
             println!("apg {}", env!("CARGO_PKG_VERSION"));
             Ok(())

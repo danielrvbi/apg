@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "inputs-digest-writer-reader-views",
+  "body": "ModuleScaffolding::inputs_digest hashes the tool-owned apg/-pruned observed file set its caller holds: the full-scan writer and both universe readers pass their manifest entries, while pass 2b's skipped-language reader passes the unit-bearing reused files. Limit: a manifest file a language's frontend emits no unit for gives the reader a smaller file set and therefore a different digest, so that language misses its record, the scan falls back to the ordinary prepare, and the delivered missing-record promotion runs that language's frontend. Upgrade only when a writer and a reader must derive one digest from different file views.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.cache.fragment.ModuleScaffolding.inputs_digest",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

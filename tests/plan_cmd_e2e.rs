@@ -1,5 +1,4 @@
-//! Relocated e2e tests for `apg plan` (from `src/plan_cmd.rs`'s inline
-//! `#[cfg(test)] mod tests`). Real I/O only; every test is `#[ignore]`d and
+//! E2E tests for `apg plan`. Real I/O only; every test is `#[ignore]`d and
 //! runs through `cargo test-e2e`.
 
 mod common;
@@ -11,10 +10,13 @@ use apg::load;
 use apg::plan_cmd::*;
 use apg::schema::Record;
 use apg::specs;
-use apg::testutil::{self, Repo, av, nf, task_recs, with_cwd, wt_commit_paths};
-use lbug::{Connection, Database};
+use apg::testutil::{self, Repo, ScratchGuard, av, nf, task_recs, with_cwd, wt_commit_paths};
+use lbug::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A temp repo with a real project context for `foo` (R4 — non-git
 /// fixtures are gone): the worktree on branch `foo` carries a real DB
@@ -308,13 +310,8 @@ fn db_at(dir: &Path) {
     let ldir = dir.join("apg").join(specs::TRANS).join("load");
     std::fs::create_dir_all(&ldir).unwrap();
     load::build_load_files(&g, &ldir).unwrap();
-    let db = Database::new(
-        dir.join("apg").join(specs::TRANS).join("db.lbug"),
-        Default::default(),
-    )
-    .unwrap();
+    let db = testutil::schema_db_at(&dir.join("apg").join(specs::TRANS).join("db.lbug"));
     let conn = Connection::new(&db).unwrap();
-    load::create_schema(&conn).unwrap();
     load::copy_from(&conn, &ldir).unwrap();
     drop(conn);
     drop(db);
@@ -488,9 +485,11 @@ fn plan_fields(apg_root: &Path) -> (String, String) {
 
 /// No `Feedback`/`Note` record is orphaned (each still has its
 /// `Reviews`/`Details` edge) and no plan-family edge points at a record
-/// that no longer exists — except a retained `Feedback`'s `Reviews` target,
-/// which `cascade_remove` keeps by design even when the reviewed plan-family
-/// record is removed (a deliberately reviewed-target reference).
+/// that no longer exists. Under `feedback-follows-its-target` a removed
+/// target's `Feedback` is deleted together with its `Reviews` edge, so no
+/// `Feedback` is retained when its target goes; a retained item is only a
+/// transient leftover — an out-of-band target removal, a restricted scan's
+/// config-scope view, or the crash window — which the law does not police.
 fn assert_no_orphans(records: &[Record]) {
     let node_fqns: BTreeSet<&str> = records.iter().filter_map(artifacts::node_fqn).collect();
     for r in records {
@@ -511,9 +510,11 @@ fn assert_no_orphans(records: &[Record]) {
             );
         }
         if let Some((from, to)) = artifacts::edge_endpoints(r) {
-            // A retained Feedback keeps its Reviews edge, so a Reviews target
-            // may name a removed plan-family record; every other endpoint
-            // must still resolve.
+            // A removed target's Feedback and its Reviews edge are deleted
+            // together, so a Reviews target may name a removed plan-family
+            // record only as a transient leftover (an out-of-band removal, a
+            // restricted scan's view, or the crash window); every other
+            // endpoint must still resolve.
             let reviewed_target_may_dangle = matches!(r, Record::Reviews { .. });
             for (endpoint, may_dangle) in [(from, false), (to, reviewed_target_may_dangle)] {
                 if may_dangle {
@@ -740,136 +741,115 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// feedback-4: while a live session owns the worktree `db.lbug`, `is_fresh`
-    /// SHORT-CIRCUITS its DB reads and evaluates only the `recorded_scan`/git
-    /// half. The reason is concrete: a routed durable mutation is projected into
-    /// the session-held DB at admission but is NOT durable until `apg session
-    /// save`, so a direct read of `db.lbug` observes a DB the saved tree does
-    /// not yet describe —
-    /// `seed_authored_identity(db) != tree_authored_identity(tree)`. Pre-fix
-    /// that divergence read as a stale DB, so plan verify's stale precheck and a
-    /// transient plan/review write's stale gate were spuriously refused. The
-    /// short-circuit makes `is_fresh` TRUE while a session is live:
+    /// Under the per-invocation session contract a durable write completes in
+    /// its own invocation, so `apg plan verify` reads the committed database
+    /// and runs between writes with no session to save or end.
     ///
-    /// * `is_fresh` is TRUE even over the session's UNSAVED buffered mutation;
+    /// `apg node add` is one invocation: inside the blocking worktree lock it
+    /// writes its node file, makes exactly one git commit, projects into
+    /// `db.lbug` and re-anchors the `Scan` row to the post-commit git state,
+    /// then releases. The committed database therefore agrees with the saved
+    /// tree exactly — `seed_authored_identity(db) ==
+    /// tree_authored_identity(tree)` — so the graph is fresh and the stale
+    /// precheck (`is_stale` / `refusal_message`) and the transient write's
+    /// stale gate accept:
+    ///
+    /// * `is_fresh` is TRUE over the write's own committed state;
     /// * `is_stale` / `refusal_message` report NO stale, so a transient
     ///   plan/review write is accepted rather than refused.
     ///
-    /// The saved tree's `tree_authored_identity` is captured ahead of `session
-    /// start`, before the session opens the DB, and compared to the
-    /// post-admission `seed_authored_identity` — so the divergence assertion
-    /// never needs a second handle on a database a live session owns. The
-    /// `is_fresh` / `is_stale` / transient-write assertions are unchanged.
-    ///
-    /// The session holds the extended `specs.lock` flock for its life, so the
-    /// direct `plan verify` / plan-write paths run once it releases; this saves
-    /// and ends the session, then asserts `apg plan verify` succeeds and a
-    /// transient plan write lands — the live session induced no stale state.
-    ///
-    /// Pre-fix (before the short-circuit) the `is_fresh` / `is_stale` /
-    /// `refusal_message` assertions below fail: the buffered mutation's
-    /// DB-vs-saved-tree divergence reads as a stale DB.
+    /// `apg plan verify` then runs green between the writes, and a transient
+    /// plan write lands — the completed write induced no stale state and left
+    /// nothing pending behind.
     #[test]
-    #[ignore = "e2e tier: real I/O (live session/db.lbug/plan store/git/process); run via cargo test-e2e"]
-    fn plan_verify_succeeds_during_a_live_session() {
-        let (apg_root, repo, wt) = fixture("live-session-verify");
+    #[ignore = "e2e tier: real I/O (node files/db.lbug/plan store/git/process); run via cargo test-e2e"]
+    fn plan_verify_succeeds_between_per_invocation_writes() {
+        let (apg_root, repo, wt) = fixture("per-invocation-verify");
         // A green branch plan (no planned nodes, no feedback, no coverage
         // claims), projected into the branch DB.
         write_plan(&apg_root);
 
-        // The saved tree's authored identity, captured BEFORE the session opens
-        // the DB (`tree_authored_identity` reads the previous database): the
-        // post-admission divergence assertion below compares it against the
-        // session-held DB's `seed_authored_identity`.
-        let tree_digest = apg::splice::seed::tree_authored_identity(&apg_root).unwrap();
-
-        // A real live session owns the worktree DB for the whole assertion
-        // block below.
-        let home = repo.root.join("home");
-        let session = testutil::start_session_process(&wt, &home);
+        // One durable write, its own invocation: node file, exactly one commit,
+        // database projection and the `Scan`-row re-anchor in one blocking
+        // critical section. A note lives only in the implementation layer
+        // (`global.constraint.note-implementation-only`).
+        let commits_before = testutil::commit_count(&wt);
+        let add = testutil::spawn_apg(
+            &[
+                "node",
+                "add",
+                "implementation",
+                "note",
+                "committed",
+                "--body",
+                "durable",
+            ],
+            &wt,
+        );
         assert!(
-            apg::session::live_session(&apg_root),
-            "the session must be live"
+            add.status.success(),
+            "per-invocation node add: {}",
+            String::from_utf8_lossy(&add.stderr)
         );
 
-        // The session admits an UNSAVED durable mutation: projected into the
-        // session-held DB at admission, but no node file and no commit land
-        // until `apg session save`. A direct DB read therefore diverges from
-        // the saved tree — exactly the state the short-circuit must not read as
-        // stale.
-        // A note lives only in the implementation layer
-        // (`global.constraint.note-implementation-only`), so the buffered
-        // durable add is an implementation-layer note.
-        let buffered = testutil::ApgCommand::new(&[
-            "node",
-            "add",
-            "implementation",
+        // The invocation landed its whole write: the node file is on disk,
+        // exactly one commit was made and the projection is readable. No
+        // daemon or socket is left behind — there is no session to save or end.
+        let note_file = layers::node_file_path(
+            &apg_root,
+            layers::Layer::Implementation,
             "note",
-            "buffered",
-            "--body",
-            "unsaved",
-        ])
-        .cwd(&wt)
-        .env("HOME", home.to_str().unwrap())
-        .output();
+            "committed",
+        );
         assert!(
-            buffered.status.success(),
-            "routed node add: {}",
-            String::from_utf8_lossy(&buffered.stderr)
+            note_file.exists(),
+            "the write invocation must land its node file: {}",
+            note_file.display()
+        );
+        assert_eq!(
+            testutil::commit_count(&wt),
+            commits_before + 1,
+            "the write invocation must land exactly one commit"
+        );
+        {
+            let db = artifacts::ArtifactDb::open_read_only(&apg_root).unwrap();
+            assert!(
+                db.has_node("implementation.note.committed"),
+                "the write invocation must project the note into the branch DB"
+            );
+        }
+        assert!(
+            !apg_root.join(specs::TRANS).join("session.sock").exists(),
+            "a per-invocation write must leave no session socket"
         );
 
-        // The divergence is REAL and observable through a direct (read-only) DB
-        // read: the DB's authored digest differs from the saved tree's captured
-        // above. Left to the pre-fix DB reads, `is_fresh` would return false.
+        // The committed state is whole: the database's authored digest equals
+        // the saved tree's, so the write's own commit left nothing to reconcile
+        // later.
         let db_path = apg_root.join(specs::TRANS).join("db.lbug");
-        let db_digest = apg::splice::seed::seed_authored_identity(&db_path).unwrap();
-        assert_ne!(
-            db_digest, tree_digest,
-            "the unsaved buffered mutation must make the on-disk DB diverge from the saved tree"
+        assert_eq!(
+            apg::splice::seed::seed_authored_identity(&db_path).unwrap(),
+            apg::splice::seed::tree_authored_identity(&apg_root).unwrap(),
+            "the committed projection must equal the committed tree"
         );
 
-        // The short-circuit: `is_fresh` skips those DB reads and stays TRUE.
+        // `is_fresh` reads that committed state and stays TRUE; plan verify's
+        // stale precheck and the transient write's stale gate both route
+        // through is_stale / refusal_message: neither refuses.
         assert!(
             apg::git::is_fresh(&apg_root),
-            "a live session must not make the on-disk fast path unfresh"
+            "a completed per-invocation write must not make the fast path unfresh"
         );
-        // Plan verify's stale precheck and the transient write's stale gate
-        // both route through is_stale / refusal_message: neither refuses.
         assert!(
             !apg::git::is_stale(&apg_root),
-            "plan verify's stale precheck must not fire over a live session"
+            "plan verify's stale precheck must not fire between writes"
         );
         assert!(
             apg::git::refusal_message(&apg_root).is_none(),
-            "the transient write's stale gate must accept while a session is live"
+            "the transient write's stale gate must accept between writes"
         );
 
-        // Make the buffered mutation durable so the session can end cleanly
-        // (a dirty `end` is refused).
-        let save = testutil::spawn_apg(&["session", "save"], &wt);
-        assert!(
-            save.status.success(),
-            "session save: {}",
-            String::from_utf8_lossy(&save.stderr)
-        );
-        let end = testutil::spawn_apg(&["session", "end"], &wt);
-        assert!(
-            end.status.success(),
-            "session end: {}",
-            String::from_utf8_lossy(&end.stderr)
-        );
-        let coord = session.child.wait_with_output().unwrap();
-        assert!(
-            coord.status.success(),
-            "session process: {}",
-            String::from_utf8_lossy(&coord.stderr)
-        );
-        assert!(
-            !apg::session::live_session(&apg_root),
-            "the session must have ended"
-        );
-
-        // `plan verify` succeeds: the live session left no stale state behind.
+        // `plan verify` runs between writes against the committed database.
         plan_verify_at(&apg_root, "foo").unwrap();
 
         // A transient plan write is accepted by the stale gate and lands in the
@@ -878,7 +858,7 @@ mod e2e {
         let mut records = specs::read_jsonl(&path).unwrap();
         records.push(Record::Note {
             fqn: "foo/note-1".to_string(),
-            body: "live-session transient write".to_string(),
+            body: "per-invocation transient write".to_string(),
             kind: "background".to_string(),
             properties: layers::NodeProperties::default(),
         });
@@ -889,10 +869,10 @@ mod e2e {
         });
         artifacts::write_jsonl_and_reingest(&apg_root, &path, "foo", &records).unwrap();
         {
-            let db = artifacts::ArtifactDb::open(&apg_root).unwrap();
+            let db = artifacts::ArtifactDb::open_read_only(&apg_root).unwrap();
             assert!(
                 db.has_node("foo/note-1"),
-                "the transient plan write must be projected after the live session"
+                "the transient plan write must be projected between writes"
             );
         }
 
@@ -1773,28 +1753,49 @@ mod e2e {
         );
         assert_eq!(records.len(), before, "a refused creates leaves no record");
 
-        // A modifies/deletes edge against the planned FQN is refused too — only
-        // a creates builds a planned node, so neither may change it.
-        for verb in ["modifies", "deletes"] {
-            let err = plan_add_task_at(
-                &apg_root,
-                "foo",
-                &mut records,
-                1,
-                3,
-                "T3",
-                &assigned_agent(),
-                None,
-                &[task_op("struct", verb, "github.com/x/y.Gateway", "")],
-            )
-            .unwrap_err();
-            let msg = err.to_string();
-            assert!(
-                msg.contains("is a planned node, not scanned code"),
-                "{verb}: {msg}"
-            );
-            assert_eq!(records.len(), before, "a refused {verb} leaves no record");
-        }
+        // A `modifies` of the still-planned FQN is accepted: the planned node is
+        // licensed at verify by another task's earlier `creates` of the same
+        // FQN (the creates above), so the operation edge lands on the task.
+        let mut modified = records.clone();
+        plan_add_task_at(
+            &apg_root,
+            "foo",
+            &mut modified,
+            1,
+            4,
+            "T4",
+            &assigned_agent(),
+            None,
+            &[task_op("struct", "modifies", "github.com/x/y.Gateway", "")],
+        )
+        .unwrap();
+        assert!(
+            modified.iter().any(|r| matches!(
+                r,
+                Record::StructModify { from, to }
+                    if from == "foo/plan.phase-01.task-4"
+                        && to == "github.com/x/y.Gateway"
+            )),
+            "the modifies edge lands on the planned destination"
+        );
+
+        // A `deletes` of the planned FQN is still refused — only a creates
+        // builds a planned node, and deletes targets existing scanned code only.
+        let err = plan_add_task_at(
+            &apg_root,
+            "foo",
+            &mut records,
+            1,
+            3,
+            "T3",
+            &assigned_agent(),
+            None,
+            &[task_op("struct", "deletes", "github.com/x/y.Gateway", "")],
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("is a planned node, not scanned code"), "{msg}");
+        assert_eq!(records.len(), before, "a refused deletes leaves no record");
 
         // A task with an empty operation edge set is a valid target-less
         // activity in the scratch project worktree: only its Task, assigned-to
@@ -2072,6 +2073,11 @@ mod e2e {
         testutil::remove(&repo);
     }
 
+    /// The verb contract for the two existing-code verbs: both refuse an FQN
+    /// that does not resolve in the scanned graph; `modifies` accepts a still
+    /// planned FQN (licensed at verify by an earlier `creates`), `deletes`
+    /// refuses it (only real scanned code may be deleted), and both land on
+    /// real scanned code.
     #[test]
     #[ignore = "e2e tier: real I/O (plan store/node files/db.lbug/git/process); run via cargo test-e2e"]
     fn task_verb_modifies_deletes_require_real_scanned_code() {
@@ -2096,7 +2102,7 @@ mod e2e {
             },
         ];
 
-        // modifies/deletes with an unresolvable FQN are refused.
+        // modifies/deletes with an unresolvable (drift) FQN are refused.
         for verb in ["modifies", "deletes"] {
             let err = plan_add_task_at(
                 &apg_root,
@@ -2116,8 +2122,9 @@ mod e2e {
                 "{verb}: {err}"
             );
         }
-        // modifies/deletes against a still-planned FQN are refused too — only
-        // a creates builds a planned node.
+        // A still-planned FQN: `modifies` is accepted — the planned node is
+        // licensed at verify by another task's earlier `creates` of the same
+        // FQN — while `deletes` targets real scanned code only and is refused.
         let mut with_planned = records.clone();
         with_planned.push(Record::PlannedNode {
             fqn: "github.com/x/y.Gateway".to_string(),
@@ -2125,7 +2132,7 @@ mod e2e {
             name: "Gateway".to_string(),
             parent: String::new(),
         });
-        let err = plan_add_task_at(
+        plan_add_task_at(
             &apg_root,
             "foo",
             &mut with_planned,
@@ -2135,6 +2142,24 @@ mod e2e {
             &assigned_agent(),
             None,
             &[task_op("struct", "modifies", "github.com/x/y.Gateway", "")],
+        )
+        .unwrap();
+        assert!(with_planned.iter().any(|r| matches!(
+            r,
+            Record::StructModify { from, to }
+                if from == "foo/plan.phase-01.task-1"
+                    && to == "github.com/x/y.Gateway"
+        )));
+        let err = plan_add_task_at(
+            &apg_root,
+            "foo",
+            &mut with_planned,
+            1,
+            2,
+            "T2",
+            &assigned_agent(),
+            None,
+            &[task_op("struct", "deletes", "github.com/x/y.Gateway", "")],
         )
         .unwrap_err();
         assert!(
@@ -3845,14 +3870,20 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// The coherence gate spans every feedback scope: an open Feedback in a
-    /// project's tier mirror (here a durable-node review in
-    /// `.trans/requirements/foo.jsonl`) blocks verify and is named, while the
-    /// milestone-only `plan complete` stays phase-scoped (it reads only the
-    /// plan store). A plan-family item whose reviewed target is force-cascaded
-    /// away survives in the transient store and keeps blocking while open or
-    /// actioned — verify reads the record files, not the reviewed target — and
-    /// clears only when a reviewer resolves it.
+    /// The coherence gate spans every feedback scope under
+    /// `feedback-follows-its-target`, in four arms:
+    ///
+    /// 1. An open Feedback in a project's tier mirror (here a durable-node
+    ///    review in `.trans/requirements/foo.jsonl`) blocks verify and is
+    ///    named; a reviewer's resolution clears the gate.
+    /// 2. The milestone-only `plan complete` stays phase-scoped — it reads only
+    ///    the plan store, so feedback outside its phase/tasks does not gate it.
+    /// 3. A forced plan-family cascade deletes the Feedback reviewing the
+    ///    removed target together with its `Reviews` edge — the item does not
+    ///    survive its target — so verify passes with none outstanding.
+    /// 4. A retained item the law does not police (the crash window: an open or
+    ///    actioned Feedback whose reviewed target the store no longer holds)
+    ///    still blocks verify, named by FQN, until a reviewer resolves it.
     #[test]
     #[ignore = "e2e tier: real I/O (plan store/node files/db.lbug/git/process); run via cargo test-e2e"]
     fn plan_verify_gates_feedback_in_tier_mirrors() {
@@ -3955,10 +3986,9 @@ mod e2e {
             "verify must pass once every tier-mirror Feedback is resolved"
         );
 
-        // A plan-family review item survives its reviewed target's forced
-        // removal, and verify — which reads the transient record files, not the
-        // reviewed target — keeps blocking while the orphaned item is open or
-        // actioned, naming it by FQN (`feedback-persists-across-target-loss`).
+        // A plan-family review item dies with its target: the forced task
+        // cascade removes the reviewed task, the Feedback that reviewed it and
+        // that Feedback's Reviews edge — nothing is retained to keep blocking.
         let mut recs = specs::read_jsonl(&path).unwrap();
         recs.push(Record::Feedback {
             fqn: "foo/feedback-orphan".to_string(),
@@ -3972,8 +4002,6 @@ mod e2e {
         });
         artifacts::write_jsonl_and_reingest(&apg_root, &path, "foo", &recs).unwrap();
 
-        // The forced task cascade removes the reviewed task; the Feedback and
-        // its Reviews reference survive.
         plan_rm_task_at(&apg_root, "foo", 1, 1, true).unwrap();
         let recs = specs::read_jsonl(&path).unwrap();
         assert!(
@@ -3981,31 +4009,57 @@ mod e2e {
             "the reviewed task must be gone"
         );
         assert!(
-            recs.iter().any(|r| matches!(
+            !recs.iter().any(|r| matches!(
                 r,
                 Record::Feedback { fqn, .. } if fqn == "foo/feedback-orphan"
             )),
-            "the orphaned feedback must survive its target's removal"
+            "the feedback must be deleted with its target, never retained"
+        );
+        assert!(
+            !recs.iter().any(|r| matches!(
+                r,
+                Record::Reviews { from, .. } if from == "foo/feedback-orphan"
+            )),
+            "the deleted feedback's Reviews edge must be gone too"
+        );
+        assert!(
+            plan_verify_at(&apg_root, "foo").is_ok(),
+            "verify must pass once the cascade left no feedback outstanding"
         );
 
-        // Open or actioned, with the target absent → still blocks, named by FQN.
+        // The crash window is the one retained case the law does not police: an
+        // item whose reviewed target the store does not hold (here a task the
+        // store never held) still blocks verify while open or actioned, named by
+        // FQN, and clears only when a reviewer resolves it.
+        let mut recs = specs::read_jsonl(&path).unwrap();
+        recs.push(Record::Feedback {
+            fqn: "foo/feedback-kept".to_string(),
+            body: "crash-window issue".to_string(),
+            status: "open".to_string(),
+            disposition: String::new(),
+        });
+        recs.push(Record::Reviews {
+            from: "foo/feedback-kept".to_string(),
+            to: "foo/plan.phase-01.task-9".to_string(),
+        });
+        artifacts::write_jsonl_and_reingest(&apg_root, &path, "foo", &recs).unwrap();
+
         for status in ["open", "actioned"] {
-            apg::review_cmd::set_feedback_at(&apg_root, "foo/feedback-orphan", "foo", status, None)
+            apg::review_cmd::set_feedback_at(&apg_root, "foo/feedback-kept", "foo", status, None)
                 .unwrap();
             let err = plan_verify_at(&apg_root, "foo").unwrap_err();
             assert!(
                 err.to_string().contains("unresolved review feedback"),
                 "{err}"
             );
-            assert!(err.to_string().contains("foo/feedback-orphan"), "{err}");
+            assert!(err.to_string().contains("foo/feedback-kept"), "{err}");
         }
 
-        // Only a reviewer's resolution clears it → verify passes.
-        apg::review_cmd::set_feedback_at(&apg_root, "foo/feedback-orphan", "foo", "resolved", None)
+        apg::review_cmd::set_feedback_at(&apg_root, "foo/feedback-kept", "foo", "resolved", None)
             .unwrap();
         assert!(
             plan_verify_at(&apg_root, "foo").is_ok(),
-            "verify must pass once the orphaned item is resolved"
+            "verify must pass once the retained item is resolved"
         );
 
         testutil::remove(&repo);
@@ -4060,6 +4114,100 @@ mod e2e {
         assert!(
             !bar_apg.join("specs").exists(),
             "apg/specs must never be written"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// E2e (real plan store/git/process): `apg plan add <project>` refuses only
+    /// on an existing Plan record — a store left holding feedback alone (the
+    /// shape a target removal leaves behind) accepts the new Plan and keeps
+    /// every transient item, while a store already holding a Plan still refuses
+    /// naming update/rm and leaves the store byte-identical.
+    #[test]
+    #[ignore = "e2e tier: real I/O (plan store/git/process); run via cargo test-e2e"]
+    fn plan_add_refuses_only_on_a_plan_record_and_preserves_feedback() {
+        let (apg_root, repo, wt) = plan_store_fixture("add-plan-record");
+        let path = specs::plan_jsonl_path(&apg_root, "foo");
+
+        // Arm 1 — a feedback-only store is not a plan: one open Feedback plus
+        // its Reviews edge to a plan-family FQN the store does not hold.
+        specs::write_jsonl(
+            &path,
+            &[
+                Record::Feedback {
+                    fqn: "foo/feedback-1".into(),
+                    body: "retained".into(),
+                    status: "open".into(),
+                    disposition: String::new(),
+                },
+                Record::Reviews {
+                    from: "foo/feedback-1".into(),
+                    to: "foo/plan.phase-01.task-1".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let added = testutil::spawn_apg(
+            &["plan", "add", "foo", "--title", "P", "--strategy", "S"],
+            &wt,
+        );
+        assert!(
+            added.status.success(),
+            "a feedback-only store must accept plan add: {}",
+            String::from_utf8_lossy(&added.stderr)
+        );
+
+        let records = specs::read_jsonl(&path).unwrap();
+        assert!(
+            records.iter().any(|r| matches!(
+                r,
+                Record::Plan { fqn, title, strategy }
+                    if fqn == "foo/plan" && title == "P" && strategy == "S"
+            )),
+            "the new Plan record must land in the store: {records:?}"
+        );
+        assert!(
+            records.iter().any(|r| matches!(
+                r,
+                Record::Feedback { fqn, body, status, disposition }
+                    if fqn == "foo/feedback-1"
+                        && body == "retained"
+                        && status == "open"
+                        && disposition.is_empty()
+            )),
+            "the seeded Feedback must survive the add: {records:?}"
+        );
+        assert!(
+            records.iter().any(|r| matches!(
+                r,
+                Record::Reviews { from, to }
+                    if from == "foo/feedback-1" && to == "foo/plan.phase-01.task-1"
+            )),
+            "the seeded Reviews edge must survive the store write: {records:?}"
+        );
+
+        // Arm 2 — the store now holds a Plan, so a second add refuses, naming
+        // the existing plan with its update/rm fixes, and touches nothing.
+        let before = std::fs::read(&path).unwrap();
+        let refused = testutil::spawn_apg(
+            &["plan", "add", "foo", "--title", "P2", "--strategy", "S2"],
+            &wt,
+        );
+        assert!(
+            !refused.status.success(),
+            "a store already holding a Plan must refuse: {}",
+            String::from_utf8_lossy(&refused.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains("already exists"), "{stderr}");
+        assert!(stderr.contains("apg plan update foo"), "{stderr}");
+        assert!(stderr.contains("apg plan rm foo"), "{stderr}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a refused add must leave the plan store byte-identical"
         );
 
         testutil::remove(&repo);
@@ -4578,19 +4726,20 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Unit: `--force` cascades leave no orphan records — no task without its
-    /// phase, no edge to a removed plan/phase/task/planned record or Note; a
+    /// Unit: cascade removals leave no orphan records — no task without its
+    /// phase, no edge to a removed plan/phase/task/planned record or Note.
+    /// Feedback follows its target: a cascade deletes every `Feedback` whose
+    /// `Reviews` target it removes, together with that edge — in the plan store
+    /// and in the tier mirrors (a planned node's reviewer lives in
+    /// `.trans/implementation/`) — and each rm arm prints the removed count. A
     /// phase whose only dependents are Feedback/Note is removable WITHOUT
-    /// `--force` (its details edge and an orphaned Note go with it, while a
-    /// `Feedback` record and its `Reviews` reference survive the removal of the
-    /// node it reviews — a review item is closed by a reviewer, never dropped
-    /// by target removal, so `feedback-persists-across-target-loss`). A plan
-    /// `--force` cascade removes every plan-family record but leaves the store
-    /// file in place while surviving Feedback exists.
+    /// `--force` (its orphaned Note is garbage-collected too). A plan `--force`
+    /// cascade removes every plan-family record and its feedback, emptying the
+    /// store so its file is deleted.
     #[test]
     #[ignore = "e2e tier: real I/O (plan store/node files/db.lbug/git/process); run via cargo test-e2e"]
     fn plan_rm_cascades_leave_no_orphan_records() {
-        let (apg_root, repo, _wt) = fixture("rm-cascade");
+        let (apg_root, repo, wt) = fixture("rm-cascade");
         let path = specs::plan_jsonl_path(&apg_root, "foo");
         let records = vec![
             Record::Plan {
@@ -4668,8 +4817,7 @@ mod e2e {
                 to: "github.com/x/y.Gateway".to_string(),
                 properties: layers::NodeProperties::default(),
             },
-            // Task-level feedback: its Reviews target is removed by the task
-            // cascade; the record survives either way.
+            // Task-level feedback: dies with the task cascade.
             Record::Feedback {
                 fqn: "foo/feedback-task".to_string(),
                 body: "task issue".to_string(),
@@ -4680,8 +4828,8 @@ mod e2e {
                 from: "foo/feedback-task".to_string(),
                 to: "foo/plan.phase-01.task-1".to_string(),
             },
-            // Phase-level feedback + a task note: the phase rm GC's the
-            // orphaned Note while the Feedback record survives.
+            // Phase-level feedback dies with the phase; the task note GC's when
+            // its phase Details edge goes.
             Record::Feedback {
                 fqn: "foo/feedback-1".to_string(),
                 body: "phase issue".to_string(),
@@ -4706,10 +4854,55 @@ mod e2e {
         ];
         artifacts::write_jsonl_and_reingest(&apg_root, &path, "foo", &records).unwrap();
 
+        // A planned node's reviewer lands in the implementation tier mirror, not
+        // the plan store: the planned-node cascade must sweep it there too.
+        let mirror_path =
+            specs::transient_feedback_path(&apg_root, "foo", layers::Layer::Implementation);
+        let mirror_feedback = vec![
+            Record::Feedback {
+                fqn: "foo/feedback-mirror".to_string(),
+                body: "planned-node issue".to_string(),
+                status: "open".to_string(),
+                disposition: String::new(),
+            },
+            Record::Reviews {
+                from: "foo/feedback-mirror".to_string(),
+                to: "github.com/x/y.Gateway".to_string(),
+            },
+        ];
+        artifacts::write_jsonl_and_reingest(&apg_root, &mirror_path, "foo", &mirror_feedback)
+            .unwrap();
+
+        // Every rm arm reports how many feedback records its cascade deleted.
+        let rm = |args: &[&str]| -> String {
+            let out = testutil::spawn_apg(args, &wt);
+            assert!(
+                out.status.success(),
+                "apg {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout).expect("utf-8 plan rm output");
+            assert!(
+                stdout.lines().any(
+                    |l| l.trim() == "Deleted 1 feedback record(s) reviewing removed plan nodes"
+                ),
+                "expected the deleted-feedback count on stdout, got: {stdout}"
+            );
+            stdout
+        };
+
         // The creates-targeted planned node refuses without --force; --force
-        // removes it plus its parent Contains edge, leaving no dangling edge.
+        // removes it plus its parent Contains edge, and deletes the
+        // implementation-tier feedback reviewing it with that Reviews edge.
         assert!(plan_rm_planned_at(&apg_root, "foo", "github.com/x/y.Gateway", false).is_err());
-        plan_rm_planned_at(&apg_root, "foo", "github.com/x/y.Gateway", true).unwrap();
+        rm(&[
+            "plan",
+            "rm",
+            "foo",
+            "planned",
+            "github.com/x/y.Gateway",
+            "--force",
+        ]);
         let recs = specs::read_jsonl(&path).unwrap();
         assert!(!recs.iter().any(
             |r| matches!(r, Record::PlannedNode { fqn, .. } if fqn == "github.com/x/y.Gateway")
@@ -4720,33 +4913,49 @@ mod e2e {
             )
         );
         assert_no_orphans(&recs);
+        let mirror = specs::read_jsonl(&mirror_path).unwrap();
+        assert!(
+            !mirror
+                .iter()
+                .any(|r| matches!(r, Record::Feedback { fqn, .. } if fqn == "foo/feedback-mirror")),
+            "tier-mirror feedback dies with its removed planned target"
+        );
+        assert!(
+            !mirror.iter().any(
+                |r| matches!(r, Record::Reviews { from, .. } if from == "foo/feedback-mirror")
+            ),
+            "the tier-mirror Reviews edge goes with its feedback"
+        );
+        assert_no_orphans(&mirror);
 
-        // The feedback-bearing task refuses without --force; --force removes
-        // the task and its phase Contains edge, while the task's Feedback
-        // record and its Reviews reference survive.
+        // The feedback-bearing task refuses without --force; --force removes the
+        // task and its phase Contains edge, and deletes its Feedback with that
+        // Reviews edge.
         assert!(plan_rm_task_at(&apg_root, "foo", 1, 1, false).is_err());
-        plan_rm_task_at(&apg_root, "foo", 1, 1, true).unwrap();
+        rm(&["plan", "rm", "foo", "task", "1", "1", "--force"]);
         let recs = specs::read_jsonl(&path).unwrap();
         assert!(
             !recs.iter().any(|r| matches!(r, Record::Task { .. })),
             "no task may survive its phase's task cascade"
         );
         assert!(
-            recs.iter()
+            !recs
+                .iter()
                 .any(|r| matches!(r, Record::Feedback { fqn, .. } if fqn == "foo/feedback-task")),
-            "the task's feedback survives its target's removal"
+            "the task's feedback dies with its removed target"
         );
         assert!(
-            recs.iter().any(|r| matches!(r, Record::Reviews { from, to }
-                if from == "foo/feedback-task" && to == "foo/plan.phase-01.task-1")),
-            "the retained feedback keeps its Reviews reference"
+            !recs
+                .iter()
+                .any(|r| matches!(r, Record::Reviews { from, .. } if from == "foo/feedback-task")),
+            "the removed feedback's Reviews edge goes with it"
         );
         assert_no_orphans(&recs);
 
         // A phase whose only dependents are Feedback/Note is removable WITHOUT
-        // --force: its incident edges go with it, the dependent Feedback
-        // survives (with its Reviews reference), and the orphaned Note is GC'd.
-        plan_rm_phase_at(&apg_root, "foo", 1, false).unwrap();
+        // --force: its incident edges go with it, the Feedback dies with its
+        // Reviews edge, and the orphaned Note is GC'd.
+        rm(&["plan", "rm", "foo", "phase", "1"]);
         let recs = specs::read_jsonl(&path).unwrap();
         assert!(
             !recs
@@ -4754,14 +4963,16 @@ mod e2e {
                 .any(|r| matches!(r, Record::PlanPhase { fqn, .. } if fqn == "foo/plan.phase-01"))
         );
         assert!(
-            recs.iter()
+            !recs
+                .iter()
                 .any(|r| matches!(r, Record::Feedback { fqn, .. } if fqn == "foo/feedback-1")),
-            "the phase's feedback survives its target's removal"
+            "the phase's feedback dies with its removed target"
         );
         assert!(
-            recs.iter().any(|r| matches!(r, Record::Reviews { from, to }
-                if from == "foo/feedback-1" && to == "foo/plan.phase-01")),
-            "the retained feedback keeps its Reviews reference"
+            !recs
+                .iter()
+                .any(|r| matches!(r, Record::Reviews { from, .. } if from == "foo/feedback-1")),
+            "the removed feedback's Reviews edge goes with it"
         );
         assert!(
             !recs
@@ -4780,38 +4991,14 @@ mod e2e {
         // The plan still carries phase-02, so a plain plan rm refuses...
         assert!(plan_rm_at(&apg_root, "foo", false).is_err());
 
-        // ...and a plan --force cascade removes every plan-family record while
-        // the plan-level Feedback (and each already-orphaned Feedback) survives
-        // — so the store is not emptied and the file is left in place.
-        plan_rm_at(&apg_root, "foo", true).unwrap();
+        // ...and a plan --force cascade removes every plan-family record and the
+        // plan-level feedback reviewing it, emptying the store — persist_rm then
+        // deletes the file.
+        rm(&["plan", "rm", "foo", "--force"]);
         assert!(
-            path.exists(),
-            "a store with surviving feedback must not be deleted"
+            !path.exists(),
+            "an emptied plan store must be deleted, not left as an empty file"
         );
-        let recs = specs::read_jsonl(&path).unwrap();
-        assert!(
-            !recs.iter().any(|r| matches!(
-                r,
-                Record::Plan { .. }
-                    | Record::PlanPhase { .. }
-                    | Record::Task { .. }
-                    | Record::PlannedNode { .. }
-            )),
-            "the whole-plan cascade removes every plan-family record"
-        );
-        for fqn in ["foo/feedback-plan", "foo/feedback-task", "foo/feedback-1"] {
-            assert!(
-                recs.iter()
-                    .any(|r| matches!(r, Record::Feedback { fqn: f, .. } if f == fqn)),
-                "feedback `{fqn}` survives the plan cascade"
-            );
-            assert!(
-                recs.iter()
-                    .any(|r| matches!(r, Record::Reviews { from, .. } if from == fqn)),
-                "feedback `{fqn}` keeps its Reviews reference"
-            );
-        }
-        assert_no_orphans(&recs);
 
         testutil::remove(&repo);
     }
@@ -4949,7 +5136,7 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-7 task-3 (E2E, top-level dispatch): `apg plan update` preservation
+    /// E2E, top-level dispatch: `apg plan update` preservation
     /// — a phase title/deliverable update keeps its task `Contains` edges and
     /// replaces `Satisfies`/`Gates` with set-semantics (cycle-refusing); a task
     /// update keeps `status` + incident `Reviews` and re-validates its stored
@@ -5322,6 +5509,19 @@ mod e2e {
         artifacts::write_jsonl_and_reingest(&apg_root, &plan_path, "foo", &records).unwrap();
         let before = std::fs::read_to_string(&plan_path).unwrap();
 
+        // The two forced cascades drive the real CLI so the printed
+        // deleted-feedback count is captured (`persist_rm` prints to stdout;
+        // the in-process `plan_rm_*_at` helpers only return `Result<()>`).
+        let cascade = |args: &[&str]| -> std::process::Output {
+            let out = testutil::ApgCommand::new(args).cwd(&wt).output();
+            assert!(
+                out.status.success(),
+                "apg {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+
         // One cwd hold for the whole surface: `cmd_plan` resolves `apg/` by
         // walking up from cwd, so the DB-free path fits every command under
         // a single `CWD_LOCK` acquisition instead of one per command.
@@ -5395,21 +5595,28 @@ mod e2e {
             );
             assert_no_orphans(&recs);
 
-            // The forced task cascade removes the task; its Feedback record
-            // and its Reviews reference survive deliberately (a review item is
-            // closed by a reviewer, never dropped by target removal).
-            cmd_plan(&av(&["rm", "foo", "task", "1", "1", "--force"])).unwrap();
+            // The forced task cascade removes the task AND the feedback
+            // reviewing it, together with that Reviews edge — the removal
+            // reports the one deleted item.
+            let out = cascade(&["plan", "rm", "foo", "task", "1", "1", "--force"]);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim_end(),
+                "Deleted 1 feedback record(s) reviewing removed plan nodes",
+                "the task cascade must report its one deleted feedback item"
+            );
             let recs = specs::read_jsonl(&plan_path).unwrap();
             assert!(!recs.iter().any(|r| matches!(r, Record::Task { .. })));
             assert!(
-                recs.iter()
+                !recs
+                    .iter()
                     .any(|r| matches!(r, Record::Feedback { fqn, .. } if fqn == "foo/feedback-1")),
-                "the task's feedback survives its target's removal"
+                "the feedback reviewing the removed task is deleted, not retained"
             );
             assert!(
-                recs.iter().any(|r| matches!(r, Record::Reviews { from, to }
-                    if from == "foo/feedback-1" && to == "foo/plan.phase-01.task-1")),
-                "the retained feedback keeps its Reviews reference"
+                !recs
+                    .iter()
+                    .any(|r| matches!(r, Record::Reviews { from, .. } if from == "foo/feedback-1")),
+                "the deleted feedback's Reviews edge goes with it"
             );
             assert_no_orphans(&recs);
 
@@ -5422,32 +5629,40 @@ mod e2e {
                     .any(|r| matches!(r, Record::PlanPhase { .. }))
             );
 
-            // `rm foo --force` cascades every plan-family record but leaves the
-            // store in place while the retained Feedback survives — a store
-            // with surviving feedback must not be deleted.
-            cmd_plan(&av(&["rm", "foo", "--force"])).unwrap();
-            assert!(
-                plan_path.exists(),
-                "a store with surviving feedback must not be deleted"
+            // Seed a plan-level item reviewing the plan so the final cascade
+            // has one feedback to delete with the plan it reviews.
+            let mut recs = specs::read_jsonl(&plan_path).unwrap();
+            recs.push(Record::Feedback {
+                fqn: "foo/feedback-plan".into(),
+                body: "b".into(),
+                status: "open".into(),
+                disposition: String::new(),
+            });
+            recs.push(Record::Reviews {
+                from: "foo/feedback-plan".into(),
+                to: "foo/plan".into(),
+            });
+            artifacts::write_jsonl_and_reingest(&apg_root, &plan_path, "foo", &recs).unwrap();
+
+            // `rm foo --force` cascades every plan-family record and deletes
+            // the feedback reviewing the plan with it; the emptied store is
+            // then deleted, so it is gone — never re-read.
+            let out = cascade(&["plan", "rm", "foo", "--force"]);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim_end(),
+                "Deleted 1 feedback record(s) reviewing removed plan nodes",
+                "the plan cascade must report its one deleted feedback item"
             );
-            let recs = specs::read_jsonl(&plan_path).unwrap();
             assert!(
-                recs.iter()
-                    .any(|r| matches!(r, Record::Feedback { fqn, .. } if fqn == "foo/feedback-1")),
-                "the task's feedback survives the plan cascade"
+                !plan_path.exists(),
+                "an emptied store is deleted, never left behind"
             );
-            assert!(
-                recs.iter().any(|r| matches!(r, Record::Reviews { from, to }
-                    if from == "foo/feedback-1" && to == "foo/plan.phase-01.task-1")),
-                "the retained feedback keeps its Reviews reference"
-            );
-            assert_no_orphans(&recs);
         });
 
         testutil::remove(&repo);
     }
 
-    /// Phase-7 task-4 (E2E, top-level dispatch): a mid-cascade failure during
+    /// E2E, top-level dispatch: a mid-cascade failure during
     /// `apg plan rm --force` leaves the on-disk plan file byte-identical — the
     /// whole-record rewrite is atomic, never a half-deleted plan.
     #[test]
@@ -5480,7 +5695,7 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-03 task-2 (E2E): on the MAIN checkout — with the invoked project
+    /// E2E: on the MAIN checkout — with the invoked project
     /// absent from main's own `.trans/plans` store — every mutating plan verb
     /// refuses with the project-context refusal, never `no plan for project`,
     /// because the dispatcher guards BEFORE any verb core loads the store. The
@@ -5566,11 +5781,11 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-05 task-3 (E2E): on the MAIN checkout `apg plan render <project>
+    /// E2E: on the MAIN checkout `apg plan render <project>
     /// --out -` reads MAIN's own `.trans/plans` store and prints its content —
     /// the strategy, the phase-table row, the phase heading and the grouped
-    /// task line — the content remainder beyond phase-3 task-2's exit-0 read
-    /// control. Seeded with the plain JSONL primitive
+    /// task line — the content remainder beyond the earlier main-checkout
+    /// exit-0 read control. Seeded with the plain JSONL primitive
     /// (`write_jsonl_and_reingest` refuses on main by design); no `mutation
     /// refused` text.
     #[test]
@@ -5639,7 +5854,7 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-03 task-3 (E2E), half (a): `apg plan verify` stays branch-scoped —
+    /// E2E, half (a): `apg plan verify` stays branch-scoped —
     /// on the main checkout it refuses through the `require_membership` inside
     /// `plan_verify_at` (which precedes `load_plan`), naming the branch framing
     /// and never `no plan for project`.
@@ -5668,7 +5883,7 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-03 task-3 (E2E), half (b): the merge half needs no second green
+    /// E2E, half (b): the merge half needs no second green
     /// round-trip (project_cmd's e2e owns the happy path and the merge-strength
     /// refusal). The non-duplicating proof is a merge refused by the plan-store
     /// blocker class: an open Feedback in the WORKTREE's plan store makes
@@ -5747,8 +5962,8 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-06 task-1 (e2e): the verify gate's planned-node realization
-    /// verdict across a SEPARATE, non-root cargo package.
+    /// E2E: the verify gate's planned-node realization verdict across a
+    /// SEPARATE, non-root cargo package.
     ///
     /// Fixture (agentfrontend-shaped): root crate `rootcrate` plus a nested
     /// non-root package at `src/agentlib` whose cargo `[package] name` is
@@ -5774,8 +5989,8 @@ mod e2e {
     ///
     /// The planned records are realized through a DIFFERENT FQN than their
     /// placeholder (bare authored vs rooted scanned), and the newly landed
-    /// file carries fresh facts in the delta, so the known Phase-7
-    /// cached-fact masking defect (a placeholder admitted ahead of a cached
+    /// file carries fresh facts in the delta, so the known cached-fact
+    /// masking defect (a placeholder admitted ahead of a cached
     /// real declaration at the SAME FQN) cannot apply here.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch git repo/spawned apg/rust frontend/db.lbug/plan store); run via cargo test-e2e"]
@@ -6009,5 +6224,634 @@ mod e2e {
         );
 
         testutil::remove(&repo);
+    }
+
+    /// `plan verify` decides staleness from **one** freshness snapshot: a fresh
+    /// branch graph is never refused, and a stale one is refused with exactly
+    /// that snapshot's `differing` list (never a hard-coded subset), so the
+    /// verdict and the inputs it names are one evaluation's.
+    #[test]
+    #[ignore = "e2e tier: real I/O (plan store/node files/db.lbug/git/process); run via cargo test-e2e"]
+    fn plan_verify_refuses_a_stale_graph_naming_one_snapshot_differences() {
+        let (apg_root, repo, wt) = fixture("verify-stale-snapshot");
+
+        // FRESH ARM: the fixture's recorded scan row matches the clean worktree
+        // HEAD, so a green plan verifies instead of being refused.
+        artifacts::write_jsonl_and_reingest(
+            &apg_root,
+            &specs::plan_jsonl_path(&apg_root, "foo"),
+            "foo",
+            &bare_plan(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                apg::git::freshness_snapshot(&apg_root),
+                apg::git::FreshnessSnapshot::Fresh { .. }
+            ),
+            "the fixture records a fresh scan"
+        );
+        assert!(
+            plan_verify_at(&apg_root, "foo").is_ok(),
+            "a fresh branch graph is not refused"
+        );
+
+        // STALE ARM: commit a new worktree file and leave the recorded scan row
+        // lagging the tree, so at least one freshness input differs.
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join("src/stale-probe.txt"), "probe\n").unwrap();
+        wt_commit_paths(&wt, &["src/stale-probe.txt"], "stale probe");
+
+        let apg::git::FreshnessSnapshot::Stale { differing, .. } =
+            apg::git::freshness_snapshot(&apg_root)
+        else {
+            panic!("a commit the recorded scan row lags must make the snapshot stale");
+        };
+        assert!(
+            !differing.is_empty(),
+            "a stale verdict always names at least one differing input"
+        );
+
+        let err = plan_verify_at(&apg_root, "foo").expect_err("a stale branch graph is refused");
+        let msg = format!("{err:#}");
+        // The freshness refusal — not a coherence blocker — naming exactly the
+        // one snapshot's inputs, plus the scan guidance.
+        assert!(
+            msg.contains("the branch graph is stale"),
+            "expected the freshness refusal, got: {msg}"
+        );
+        assert!(
+            msg.contains(&format!(
+                "the branch graph is stale (differing: {})",
+                differing.join(", ")
+            )),
+            "the refusal must name exactly the snapshot's differing inputs: {msg}"
+        );
+        assert!(
+            msg.contains("run `apg scan` inside the project worktree first"),
+            "the refusal must carry the scan guidance: {msg}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// E2E: a `modifies` of a planned Implementation node is licensed only by
+    /// another task's `creates` of the same FQN in a STRICTLY
+    /// earlier phase, and the licensed plan passes only once the node is
+    /// realized in the branch graph.
+    ///
+    /// One scratch `/tmp` repo carries NO language source (only the `.md`
+    /// fixture written at realization time) plus one
+    /// `.opencode/agents/implementer.md` definition, so its branch scan runs
+    /// only the bundled structural (`md`) and agent frontends — the scenario is
+    /// hermetic (no per-language frontend spawn). The planned File is authored
+    /// at its repo-relative path (`docs/helper.md`) BEFORE the code exists (a
+    /// plan never plans real code); writing that markdown file and re-scanning
+    /// realizes the File node at the same identity.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch git repo/spawned apg/struct+agent frontends/db.lbug/plan store); run via cargo test-e2e"]
+    fn task_modifies_of_planned_node_requires_an_earlier_create() {
+        const PLANNED: &str = "docs/helper.md";
+        const PHASE1_TASK: &str = "demo/plan.phase-01.task-1";
+        const PHASE2_TASK: &str = "demo/plan.phase-02.task-1";
+
+        /// The record set the licensing legs rebuild from: two phases, the
+        /// parentless planned File (as the apply-gate fixtures declare it),
+        /// and the plan/phase Contains edges.
+        fn base_plan() -> Vec<Record> {
+            vec![
+                Record::Plan {
+                    fqn: "demo/plan".to_string(),
+                    title: "Demo".to_string(),
+                    strategy: String::new(),
+                },
+                Record::PlanPhase {
+                    fqn: "demo/plan.phase-01".to_string(),
+                    number: 1,
+                    title: "P1".to_string(),
+                    deliverable: "D".to_string(),
+                    status: "pending".to_string(),
+                },
+                Record::PlanPhase {
+                    fqn: "demo/plan.phase-02".to_string(),
+                    number: 2,
+                    title: "P2".to_string(),
+                    deliverable: "D".to_string(),
+                    status: "pending".to_string(),
+                },
+                Record::Contains {
+                    from: "demo/plan".to_string(),
+                    to: "demo/plan.phase-01".to_string(),
+                    properties: layers::NodeProperties::default(),
+                },
+                Record::Contains {
+                    from: "demo/plan".to_string(),
+                    to: "demo/plan.phase-02".to_string(),
+                    properties: layers::NodeProperties::default(),
+                },
+                Record::PlannedNode {
+                    fqn: PLANNED.to_string(),
+                    kind: "file".to_string(),
+                    name: "helper.md".to_string(),
+                    parent: String::new(),
+                },
+            ]
+        }
+
+        let repo = Repo::new("plan-modifies-licensing");
+        // The branch graph's Agent roster supplies the task's `assigned-to`.
+        // No language source exists, so the scan spawns only the bundled
+        // structural + agent frontends.
+        repo.write(".opencode/agents/implementer.md", "# implementer\n");
+        repo.commit_all("agent roster");
+
+        let wt = repo.start_project("demo");
+        let apg_root = wt.join(specs::LAYOUT);
+        let run = |dir: &Path, args: &[&str]| -> std::process::Output {
+            let out = testutil::spawn_apg(args, dir);
+            assert!(
+                out.status.success(),
+                "{args:?} in {}: {}{}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+
+        // Author the plan and the planned File BEFORE any code exists.
+        run(
+            &wt,
+            &["plan", "add", "demo", "--title", "Demo", "--strategy", "s"],
+        );
+        run(
+            &wt,
+            &[
+                "plan",
+                "add",
+                "demo",
+                "phase",
+                "1",
+                "--title",
+                "P1",
+                "--deliverable",
+                "D",
+            ],
+        );
+        run(
+            &wt,
+            &[
+                "plan",
+                "add",
+                "demo",
+                "phase",
+                "2",
+                "--title",
+                "P2",
+                "--deliverable",
+                "D",
+            ],
+        );
+        run(&wt, &["plan", "add", "demo", "planned", "file", PLANNED]);
+
+        // The branch scan: the structural code graph (no `docs/helper.md` yet)
+        // plus the Agent roster the task assignment resolves against. Pin the
+        // language set to the two bundled frontends so no per-language binary
+        // is ever selected (auto-detect would fall back to every installed
+        // frontend on this source-less tree).
+        let first_scan = run(&wt, &["scan", ".", "--language", "md,agent"]);
+        let first_log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&first_scan.stdout),
+            String::from_utf8_lossy(&first_scan.stderr)
+        );
+        let languages = first_log
+            .lines()
+            .find_map(|l| l.strip_prefix("Languages: "))
+            .unwrap_or_else(|| panic!("the scan log must name its Languages: {first_log}"));
+        for code in [
+            "java", "go", "cpp", "rust", "ts", "js", "csharp", "py", "cobol", "sql", "ps",
+        ] {
+            assert!(
+                !languages.split(", ").any(|l| l == code),
+                "the scan must spawn no per-language frontend, got `{languages}`"
+            );
+        }
+        assert!(
+            languages.split(", ").any(|l| l == "md") && languages.split(", ").any(|l| l == "agent"),
+            "the scan must run the bundled structural and agent frontends: {languages}"
+        );
+
+        // LEG 1 — authoring accepts BOTH a phase-1 `creates` of the planned FQN
+        // and a phase-2 `modifies` of it.
+        let mut licensed = base_plan();
+        plan_add_task_at(
+            &apg_root,
+            "demo",
+            &mut licensed,
+            1,
+            1,
+            "create helper.md",
+            &assigned_agent(),
+            None,
+            &[task_op("file", "creates", PLANNED, "")],
+        )
+        .unwrap();
+        plan_add_task_at(
+            &apg_root,
+            "demo",
+            &mut licensed,
+            2,
+            1,
+            "modify helper.md",
+            &assigned_agent(),
+            None,
+            &[task_op("file", "modifies", PLANNED, "")],
+        )
+        .unwrap();
+        assert!(
+            licensed.iter().any(|r| matches!(
+                r,
+                Record::FileCreate { from, to } if from == PHASE1_TASK && to == PLANNED
+            )),
+            "the phase-1 task creates the planned FQN"
+        );
+        assert!(
+            licensed.iter().any(|r| matches!(
+                r,
+                Record::FileModify { from, to } if from == PHASE2_TASK && to == PLANNED
+            )),
+            "the planned-node modifies is authored"
+        );
+        write_through(&apg_root, "demo", &licensed).unwrap();
+
+        // Before realization the licensed plan blocks ONLY on the planned-node
+        // realization gate — the earlier `creates` licenses the `modifies`.
+        let err = plan_verify_at(&apg_root, "demo")
+            .expect_err("an unrealized planned node must block verify");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("coherence gate blocked"), "{msg}");
+        assert!(
+            msg.contains(&format!("planned file node `{PLANNED}` is not realized")),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("unlicensed planned-node modifies"),
+            "a phase-1 creates licenses the phase-2 modify: {msg}"
+        );
+
+        // LEG 2 — unlicensed: the only task modifies the planned FQN and no
+        // task creates it.
+        let mut unlicensed = base_plan();
+        plan_add_task_at(
+            &apg_root,
+            "demo",
+            &mut unlicensed,
+            1,
+            1,
+            "modify helper.md",
+            &assigned_agent(),
+            None,
+            &[task_op("file", "modifies", PLANNED, "")],
+        )
+        .unwrap();
+        write_through(&apg_root, "demo", &unlicensed).unwrap();
+        let err = plan_verify_at(&apg_root, "demo")
+            .expect_err("a planned-node modify with no creator must block verify");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unlicensed planned-node modifies"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "planned node `{PLANNED}` is `modifies`d by `{PHASE1_TASK}` (phase 1) but no plan task `creates` it"
+            )),
+            "{msg}"
+        );
+
+        // LEG 3 — mis-ordered: the `creates` sits in a LATER phase than the
+        // `modifies`; both author (authoring carries no phase ordering) and the
+        // gate names both phases.
+        let mut misordered = base_plan();
+        plan_add_task_at(
+            &apg_root,
+            "demo",
+            &mut misordered,
+            1,
+            1,
+            "modify helper.md",
+            &assigned_agent(),
+            None,
+            &[task_op("file", "modifies", PLANNED, "")],
+        )
+        .unwrap();
+        plan_add_task_at(
+            &apg_root,
+            "demo",
+            &mut misordered,
+            2,
+            1,
+            "create helper.md",
+            &assigned_agent(),
+            None,
+            &[task_op("file", "creates", PLANNED, "")],
+        )
+        .unwrap();
+        write_through(&apg_root, "demo", &misordered).unwrap();
+        let err =
+            plan_verify_at(&apg_root, "demo").expect_err("a later-phase creator must block verify");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unlicensed planned-node modifies"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "planned node `{PLANNED}` is `modifies`d by `{PHASE1_TASK}` (phase 1) but its earliest `creates` is in phase 2 — the creator must be in a strictly earlier phase"
+            )),
+            "{msg}"
+        );
+
+        // LEG 4 — realization: restore the licensed plan, land the planned
+        // File's real source, commit, and re-scan. The gate then passes.
+        write_through(&apg_root, "demo", &licensed).unwrap();
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        std::fs::write(wt.join("docs/helper.md"), "# helper\n\nPlanned helper.\n").unwrap();
+        wt_commit_paths(&wt, &["docs/helper.md"], "implement helper");
+        run(&wt, &["scan", ".", "--language", "md,agent"]);
+
+        // The scanned markdown file is real code at its repo-relative identity.
+        let db = artifacts::ArtifactDb::open(&apg_root).unwrap();
+        assert_eq!(
+            db.code_label(PLANNED),
+            Some("File"),
+            "the landed helper must be scanned as a File at `{PLANNED}`"
+        );
+        drop(db);
+
+        assert!(
+            plan_verify_at(&apg_root, "demo").is_ok(),
+            "a licensed planned-node modify passes once the planned node is realized"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// E2E: `plan verify` opens the branch database in the **read-only** class
+    /// — it coexists with a read-only handle already held in
+    /// this process (a read-write open would fail or conflict) — and against a
+    /// present-but-unreadable branch database it refuses naming the database and
+    /// the underlying cause, with no waited/budget or another-process contention
+    /// claim — never the stale-branch-graph refusal (whose `apg scan` is not the
+    /// fix).
+    #[test]
+    #[ignore = "e2e tier: real I/O (plan store/node files/db.lbug/git/process); run via cargo test-e2e"]
+    fn plan_verify_opens_read_only_and_refuses_a_contended_database() {
+        let (apg_root, repo, _wt) = fixture("verify-readonly-contended");
+
+        artifacts::write_jsonl_and_reingest(
+            &apg_root,
+            &specs::plan_jsonl_path(&apg_root, "foo"),
+            "foo",
+            &bare_plan(),
+        )
+        .unwrap();
+
+        // READ-ONLY PROOF: hold a read-only handle in this process, then verify.
+        // Verify's own branch handle must be the read-only class and coexist
+        // with the held reader; an exclusive read-write open would fail or
+        // conflict with it.
+        let reader = artifacts::ArtifactDb::open_read_only(&apg_root).unwrap();
+        assert!(
+            plan_verify_at(&apg_root, "foo").is_ok(),
+            "verify's read-only branch handle must coexist with a held reader"
+        );
+        drop(reader);
+
+        // CONTENDED ARM: keep db.lbug present (its absence is the
+        // `NotApplicable` path) but overwrite it with bytes no engine parses,
+        // dropping any WAL/shm sidecar so the corrupt main file is all the open
+        // can see.
+        let db_path = apg_root.join(specs::TRANS).join("db.lbug");
+        std::fs::write(&db_path, b"not a database").unwrap();
+        for suffix in ["wal", "shm"] {
+            let _ = std::fs::remove_file(format!("{}.{suffix}", db_path.display()));
+        }
+
+        // The corrupt file fails terminally on the first read (no retry), so the
+        // refusal must name the branch database and the underlying cause — and
+        // claim no contention (no wait, budget or another process).
+        let cause = match apg::git::freshness_snapshot(&apg_root) {
+            apg::git::FreshnessSnapshot::Contended { cause, .. } => cause,
+            _ => panic!("a corrupt branch database must read Contended"),
+        };
+        assert!(
+            !cause.is_empty(),
+            "the read failure must carry an underlying cause"
+        );
+
+        let err = plan_verify_at(&apg_root, "foo")
+            .expect_err("an unreadable branch database must refuse");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unreadable"),
+            "the refusal must name the unreadable database: {msg}"
+        );
+        assert!(
+            msg.contains(&db_path.display().to_string()),
+            "the refusal must name the database path: {msg}"
+        );
+        assert!(
+            msg.contains(&cause),
+            "the refusal must name the underlying cause: {msg}"
+        );
+        for forbidden in [
+            "waited",
+            "budget",
+            "contention",
+            "another process",
+            "retry once the other process",
+        ] {
+            assert!(
+                !msg.to_lowercase().contains(forbidden),
+                "a terminal first read must not claim `{forbidden}`: {msg}"
+            );
+        }
+        assert!(
+            !msg.contains("branch graph is stale"),
+            "an unreadable database must never read as a stale verdict: {msg}"
+        );
+        assert!(
+            !msg.contains("run `apg scan` inside the project worktree first"),
+            "a stale-graph scan is not the unreadable-database fix: {msg}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// Acceptance: on one scratch `/tmp` branch checkout, soak
+    /// `apg plan verify` for 20 rounds beside a **looped**, read-only `apg query`
+    /// reader — never a one-shot. The reader starts before verify, is joined
+    /// only after verify returns, and every round must show an observed overlap
+    /// (a completed reader invocation whose wall-clock interval intersects
+    /// verify's). Each round asserts verify exits 0 carrying the success line
+    /// and the `Merge:` handoff, its stderr carries neither the stale verdict
+    /// nor `differing:`, and every reader invocation exits 0 with the CSV
+    /// header. This guards the failure mode where a concurrent read-only apg
+    /// process makes verify's freshness verdict misread as a stale branch graph.
+    ///
+    /// Overlap is produced, not slept for: the reader loops `testutil::spawn_apg`
+    /// invocations and the test waits until one has fully completed before
+    /// starting verify, so a further invocation is in flight when verify runs.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch git repo/spawned apg readers+verify/db.lbug/plan store); run via cargo test-e2e"]
+    fn plan_verify_passes_beside_a_concurrent_read_only_reader() {
+        const ROUNDS: usize = 20;
+        const READER_QUERY: &str = "MATCH (s:Scan) RETURN s.git_sha";
+
+        let (apg_root, repo, wt) = fixture("verify-concurrent-reader");
+        // Owns the fixture and every round's reader: any panic below (a failed
+        // rendezvous included) still stops and joins the reader and removes the
+        // fixture.
+        let mut guard = ScratchGuard::new(repo);
+        artifacts::write_jsonl_and_reingest(
+            &apg_root,
+            &specs::plan_jsonl_path(&apg_root, "foo"),
+            "foo",
+            &bare_plan(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                apg::git::freshness_snapshot(&apg_root),
+                apg::git::FreshnessSnapshot::Fresh { .. }
+            ),
+            "the fixture must record a fresh scan (precondition)"
+        );
+
+        let t0 = Instant::now();
+        // One predicate decides overlap, applied to both the observed reader
+        // intervals and a synthesized pre-verify set it must reject.
+        let overlaps = |intervals: &[(Instant, Instant)], v_start: Instant, v_end: Instant| {
+            intervals
+                .iter()
+                .any(|(r_start, r_end)| *r_start <= v_end && v_start <= *r_end)
+        };
+        for round in 0..ROUNDS {
+            let stop = Arc::new(AtomicBool::new(false));
+            let runs: Arc<Mutex<Vec<(Instant, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
+            let reader_failures: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+            let reader = {
+                let stop = Arc::clone(&stop);
+                let runs = Arc::clone(&runs);
+                let reader_failures = Arc::clone(&reader_failures);
+                let wt = wt.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let start = Instant::now();
+                        let out = testutil::spawn_apg(&["query", READER_QUERY], &wt);
+                        let end = Instant::now();
+                        runs.lock().unwrap().push((start, end));
+                        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                        if !out.status.success() {
+                            reader_failures.lock().unwrap().push(format!(
+                                "apg query exited {:?}: {}",
+                                out.status.code(),
+                                String::from_utf8_lossy(&out.stderr)
+                            ));
+                        } else if !stdout.contains("s.git_sha") {
+                            reader_failures.lock().unwrap().push(format!(
+                                "apg query stdout lacked the s.git_sha header: {stdout:?}"
+                            ));
+                        }
+                    }
+                })
+            };
+            guard.register_reader(Arc::clone(&stop), reader);
+
+            // Rendezvous: the reader has completed a full invocation, so it is
+            // demonstrably in flight before verify starts.
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while runs.lock().unwrap().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "round {round}: the read-only reader never completed a query"
+                );
+                std::thread::yield_now();
+            }
+
+            let v_start = Instant::now();
+            let verify = testutil::spawn_apg(&["plan", "verify", "foo"], &wt);
+            let v_end = Instant::now();
+
+            // Join only after verify returns; the guard owns the handle so a
+            // panic above still tears the reader down.
+            guard.stop_and_join();
+
+            let stdout = String::from_utf8_lossy(&verify.stdout);
+            let stderr = String::from_utf8_lossy(&verify.stderr);
+            assert!(
+                verify.status.success(),
+                "round {round}: plan verify exited {:?}\nstdout: {stdout}\nstderr: {stderr}",
+                verify.status.code()
+            );
+            assert!(
+                stdout.contains("Verify gate passed for foo"),
+                "round {round}: verify stdout lacks the success line: {stdout}"
+            );
+            assert!(
+                stdout.contains("Merge:"),
+                "round {round}: verify stdout lacks the Merge: handoff: {stdout}"
+            );
+            assert!(
+                !stderr.contains("branch graph is stale"),
+                "round {round}: a concurrent reader must not make verify report a stale branch graph: {stderr}"
+            );
+            assert!(
+                !stderr.contains("differing:"),
+                "round {round}: verify named a differing freshness input beside a reader: {stderr}"
+            );
+
+            let reader_failures = reader_failures.lock().unwrap();
+            assert!(
+                reader_failures.is_empty(),
+                "round {round}: every reader invocation must exit 0 with the CSV header: {reader_failures:?}"
+            );
+
+            let observed = runs.lock().unwrap().clone();
+            assert!(
+                overlaps(&observed, v_start, v_end),
+                "round {round}: no observed reader/verify overlap — verify {:?}..{:?}, reader intervals {:?}",
+                v_start.duration_since(t0),
+                v_end.duration_since(t0),
+                observed
+                    .iter()
+                    .map(|(s, e)| (s.duration_since(t0), e.duration_since(t0)))
+                    .collect::<Vec<_>>()
+            );
+
+            // Negative control: the same predicate must reject a reader set
+            // whose every interval ends before verify began, so a non-empty run
+            // list alone never satisfies the overlap assertion.
+            let pre_verify_only = [
+                (
+                    v_start - Duration::from_secs(2),
+                    v_start - Duration::from_secs(1),
+                ),
+                (
+                    v_start - Duration::from_secs(1),
+                    v_start - Duration::from_millis(500),
+                ),
+            ];
+            assert!(
+                !overlaps(&pre_verify_only, v_start, v_end),
+                "round {round}: the overlap predicate accepted a pre-verify-only reader set — verify {:?}..{:?}, synthesized intervals {:?}",
+                v_start.duration_since(t0),
+                v_end.duration_since(t0),
+                pre_verify_only
+                    .iter()
+                    .map(|(s, e)| (
+                        v_start.saturating_duration_since(*s),
+                        v_start.saturating_duration_since(*e)
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }

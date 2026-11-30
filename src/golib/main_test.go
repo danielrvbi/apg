@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -93,11 +94,11 @@ func TestTargetPkgPaths(t *testing.T) {
 }
 
 func TestGoBuildCacheDir(t *testing.T) {
-	if got, want := goBuildCacheDir("/facts", "KEY"), filepath.Join("/facts", "go", "KEY"); got != want {
-		t.Fatalf("goBuildCacheDir = %q want %q", got, want)
-	}
-	if got, want := goBuildCacheDir("/facts", ""), filepath.Join("/facts", "go"); got != want {
-		t.Fatalf("goBuildCacheDir (no key) = %q want %q", got, want)
+	for _, cacheDir := range []string{"/facts", "/checkout/apg/.trans/cache"} {
+		want := filepath.Join(cacheDir, "go")
+		if got := goBuildCacheDir(cacheDir); got != want {
+			t.Fatalf("goBuildCacheDir(%q) = %q want %q", cacheDir, got, want)
+		}
 	}
 }
 
@@ -106,11 +107,11 @@ func TestApplyGoBuildCache(t *testing.T) {
 	prevRoots := goBuildCacheRoots
 	t.Cleanup(func() { goBuildCacheRoots = prevRoots })
 	dir := t.TempDir()
-	got, err := applyGoBuildCache(dir, "cache-key-token")
+	got, err := applyGoBuildCache(dir)
 	if err != nil {
 		t.Fatalf("applyGoBuildCache: %v", err)
 	}
-	want := filepath.Join(dir, "go", "cache-key-token")
+	want := filepath.Join(dir, "go")
 	if got != want {
 		t.Fatalf("applyGoBuildCache dir = %q want %q", got, want)
 	}
@@ -135,12 +136,11 @@ func TestApplyGoBuildCache(t *testing.T) {
 	}
 }
 
-// TestIsGeneratedScratchPath is the phase-03 task-9 unit: the pure emission
-// filter rejects the per-scan GOCACHE (dir/key), the generated `_testmain`
-// scratch file, and the synthesized `init`/`main` declared in it — while
-// keeping ordinary project source.
+// TestIsGeneratedScratchPath covers the pure emission filter: it rejects the
+// per-scan GOCACHE, the generated `_testmain` scratch file, and the synthesized
+// `init`/`main` declared in it — while keeping ordinary project source.
 func TestIsGeneratedScratchPath(t *testing.T) {
-	cacheDir := goBuildCacheDir("/facts", "cache-key-token")
+	cacheDir := goBuildCacheDir("/facts")
 
 	// Go writes the generated test main into the GOCACHE under a content-hash
 	// name (no `.go` suffix), so cache membership — not the basename — is the
@@ -173,9 +173,9 @@ func TestIsGeneratedScratchPath(t *testing.T) {
 		}
 	}
 
-	// A sibling directory that merely shares a string prefix with the cache key
-	// is not inside the cache.
-	sibling := filepath.Join("/facts", "go", "cache-key-token-2", "53", "x-d")
+	// A sibling directory that merely shares a string prefix with the cache
+	// directory is not inside the cache.
+	sibling := filepath.Join("/facts", "go-2", "53", "x-d")
 	if isGeneratedScratchPath(sibling, cacheDir) {
 		t.Errorf("isGeneratedScratchPath(%q) = true, want false (cache sibling)", sibling)
 	}
@@ -190,16 +190,16 @@ func TestIsGeneratedScratchPath(t *testing.T) {
 	}
 }
 
-// TestToolchainScratchFromRecordedCache is the phase-03 task-9 unit for the
-// wiring: once applyGoBuildCache has recorded the per-scan GOCACHE
-// (`goBuildCacheDir` dir + key), a generated `_testmain` under it never reaches
-// the emission stream, while project source does.
+// TestToolchainScratchFromRecordedCache covers the wiring: once
+// applyGoBuildCache has recorded the per-scan GOCACHE (`goBuildCacheDir` dir),
+// a generated `_testmain` under it never reaches the emission stream, while
+// project source does.
 func TestToolchainScratchFromRecordedCache(t *testing.T) {
 	prev := goBuildCacheRoots
 	goBuildCacheRoots = nil
 	t.Cleanup(func() { goBuildCacheRoots = prev })
 
-	cacheDir := goBuildCacheDir("/facts", "cache-key-token")
+	cacheDir := goBuildCacheDir("/facts")
 	recordGoBuildCacheRoot(cacheDir)
 
 	scratch := filepath.Join(cacheDir, "53", "0123456789abcdef-d")
@@ -299,12 +299,12 @@ func emitToBuffer(t *testing.T, projectPkgs []*packages.Package, targets fileSet
 	return buf.String()
 }
 
-// TestEmitFactsCrossPackageEdgeWithTargetFilter is the phase-02 task-10
-// regression: when only the CALLING package is re-emitted, a resolved call/use
-// into a non-target (cached) package must still be emitted, addressed by the
-// target's canonical FQN so the ingestor's fact splice can resolve it. The
-// pre-fix code built the opaque-id maps over the filtered package set only and
-// silently dropped the edge.
+// TestEmitFactsCrossPackageEdgeWithTargetFilter guards the cross-package edge:
+// when only the CALLING package is re-emitted, a resolved call/use into a
+// non-target (cached) package must still be emitted, addressed by the target's
+// canonical FQN so the ingestor's fact splice can resolve it. Building the
+// opaque-id maps over the filtered package set alone would silently drop the
+// edge.
 func TestEmitFactsCrossPackageEdgeWithTargetFilter(t *testing.T) {
 	root := writeScratchModule(t, scratchFixture)
 	projectPkgs := loadScratchProjectPkgs(t, root)
@@ -443,5 +443,94 @@ func TestEmitFactsNoFilterMatchesAllTargets(t *testing.T) {
 	allTargets := emitToBuffer(t, projectPkgs, all)
 	if noFilter != allTargets {
 		t.Errorf("no-filter stream differs from the all-targets stream:\n--- no filter ---\n%s\n--- all targets ---\n%s", noFilter, allTargets)
+	}
+}
+
+// TestAbsRestrictResolvesAgainstScanRoot checks the restrict resolution: a
+// relative --module value joins the scan root, an absolute value passes
+// through unchanged, and the two forms of the same dir yield the identical
+// restrict set (the process working directory never decides).
+func TestAbsRestrictResolvesAgainstScanRoot(t *testing.T) {
+	const root = "/scan/root"
+	cases := []struct {
+		name string
+		dirs []string
+		want []string
+	}{
+		{"relative", []string{"alpha"}, []string{"/scan/root/alpha"}},
+		{"absolute", []string{"/scan/root/alpha"}, []string{"/scan/root/alpha"}},
+		{"absolute outside root", []string{"/elsewhere/beta"}, []string{"/elsewhere/beta"}},
+		{"absolute trailing separator cleaned", []string{"/scan/root/alpha/"}, []string{"/scan/root/alpha"}},
+		{"absolute dot-dot cleaned", []string{"/scan/root/alpha/../beta"}, []string{"/scan/root/beta"}},
+		{"dot-dot cleaned lexically", []string{"alpha/../beta"}, []string{"/scan/root/beta"}},
+		{"multiple values each resolved", []string{"alpha", "/elsewhere/beta"}, []string{"/scan/root/alpha", "/elsewhere/beta"}},
+		{"empty input", nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := absRestrict(root, tc.dirs); !slices.Equal(got, tc.want) {
+				t.Fatalf("absRestrict(%q, %v) = %v want %v", root, tc.dirs, got, tc.want)
+			}
+		})
+	}
+
+	rel := absRestrict(root, []string{"alpha"})
+	abs := absRestrict(root, []string{filepath.Join(root, "alpha")})
+	if !slices.Equal(rel, abs) {
+		t.Fatalf("relative and absolute forms differ: %v vs %v", rel, abs)
+	}
+
+	// An unclean absolute value is cleaned, so each selects the same subtree as
+	// its equivalent relative form (the process CWD never decides).
+	equivalences := []struct {
+		root, rel, abs, want string
+	}{
+		{"/scan/root/alpha", "../beta", "/scan/root/alpha/../beta", "/scan/root/beta"},
+		{"/scan/root", "alpha", "/scan/root/alpha/", "/scan/root/alpha"},
+	}
+	for _, e := range equivalences {
+		fromRel := absRestrict(e.root, []string{e.rel})
+		fromAbs := absRestrict(e.root, []string{e.abs})
+		if !slices.Equal(fromRel, fromAbs) || !slices.Equal(fromAbs, []string{e.want}) {
+			t.Fatalf("absRestrict(%q): relative %q = %v, absolute %q = %v, want both %v", e.root, e.rel, fromRel, e.abs, fromAbs, []string{e.want})
+		}
+	}
+}
+
+// TestAbsRestrictResolvesSymlinkedModuleDir is a real-I/O case (e2e by body: it
+// creates a real tree and a symlink): an absolute --module value spelled
+// through a symlink must select the same subtree as its canonical spelling.
+// dirAllowed compares against the physical dirs the scan walks, so an
+// unresolved symlink spelling would never prefix-match them and would select
+// nothing.
+func TestAbsRestrictResolvesSymlinkedModuleDir(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	subtree := filepath.Join(real, "crates", "a")
+	if err := os.MkdirAll(subtree, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", subtree, err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("os.Symlink unavailable: %v", err)
+	}
+
+	want, err := filepath.EvalSymlinks(subtree)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%s): %v", subtree, err)
+	}
+
+	fromRel := absRestrict(real, []string{"crates/a"})
+	fromAbs := absRestrict(real, []string{subtree})
+	fromLink := absRestrict(real, []string{filepath.Join(link, "crates", "a")})
+
+	for name, got := range map[string][]string{
+		"relative":          fromRel,
+		"absolute":          fromAbs,
+		"absolute via link": fromLink,
+	} {
+		if !slices.Equal(got, []string{want}) {
+			t.Errorf("%s: absRestrict = %v, want %v", name, got, []string{want})
+		}
 	}
 }

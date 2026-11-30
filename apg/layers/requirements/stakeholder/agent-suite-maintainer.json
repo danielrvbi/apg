@@ -147,7 +147,22 @@
     },
     {
       "kind": "requires",
+      "target": "requirements.requirement.suite-contract-states-the-project-binding",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
       "target": "requirements.requirement.suite-tool-descriptions-name-live-edge-kinds",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.init-merges-the-plugin-dependency",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.init-leaves-an-unparseable-manifest-intact",
       "properties": {}
     }
   ],

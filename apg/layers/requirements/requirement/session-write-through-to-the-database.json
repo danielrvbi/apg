@@ -2,18 +2,18 @@
   "layer": "requirements",
   "type": "requirement",
   "name": "session-write-through-to-the-database",
-  "body": "Each durable mutation admitted by a live session lands in the worktree database at admission, so a session read observes it at once while the node files and git stay at the last saved state.",
+  "body": "Each durable mutation writes its files, commits, and projects into the worktree database inside one critical section, so a later read observes it and the file, index, and commit all agree.",
   "properties": {},
   "out": [],
   "in": [
     {
-      "kind": "requires",
-      "source": "requirements.user.cli-session-operator",
+      "kind": "driven-by",
+      "source": "domain.service.cli-session-routing",
       "properties": {}
     },
     {
-      "kind": "driven-by",
-      "source": "domain.service.cli-session-routing",
+      "kind": "requires",
+      "source": "requirements.user.cli-session-operator",
       "properties": {}
     }
   ]

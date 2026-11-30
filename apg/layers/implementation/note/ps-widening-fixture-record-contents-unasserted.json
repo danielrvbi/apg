@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "ps-widening-fixture-record-contents-unasserted",
+  "body": "The ps-widening fixture seeds each modelled language's scaffolding record under its observed-set digest but asserts nothing about the record's contents; `prepare` checks only that a record exists under the exact input digest, so a record carrying wrong modules would still pass this scenario. Upgrade if `prepare` or pass 2b ever starts validating scaffolding contents here, or if a content regression must be pinned in this fixture.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.incremental_e2e.e2e.ps_change_widens_targets_to_every_ps_file",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

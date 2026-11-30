@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
-import { PROJECT_WORKTREE_DIRECTORY_DESCRIPTION, runCli, type ToolContext } from "../lib/apg.ts"
+import { resolveProjectWorktree, runInProject, sessionAncestors, type ToolContext } from "../lib/apg.ts"
 
-type ApgPlanUndoneInput = { directory?: string; project: string; task: string }
+type ApgPlanUndoneInput = { project: string; task: string }
 
 export default Plugin.define({
   id: "apg_plan_undone",
@@ -15,11 +15,10 @@ export default Plugin.define({
         input: {
           type: "object",
           properties: {
-            directory: {
+            project: {
               type: "string",
-              description: PROJECT_WORKTREE_DIRECTORY_DESCRIPTION,
+              description: "The registered project name (as recorded by `apg project start` / `apg init`). The tool resolves it to that project's worktree.",
             },
-            project: { type: "string", description: "Plan project (required)." },
             task: {
               type: "string",
               description:
@@ -37,11 +36,14 @@ export default Plugin.define({
             messageID: context.messageID,
             id: context.id,
             location: ctx.location,
+            ancestors: await sessionAncestors(ctx.session, context.sessionID),
           }
+          merged.projectName = input.project
+          merged.worktree = await resolveProjectWorktree(merged, input.project)
           const { project, task } = input
           if (!project || !task) return { content: "Error: project and task are required" }
           const fqn = task.includes("/") ? task : `${project}/${task}`
-          return { content: await runCli(merged, ["plan", "undone", project, fqn], input.directory) }
+          return { content: await runInProject(merged, ["plan", "undone", project, fqn]) }
         },
       })
     })

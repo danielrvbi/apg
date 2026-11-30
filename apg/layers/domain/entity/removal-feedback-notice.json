@@ -2,14 +2,14 @@
   "layer": "domain",
   "type": "entity",
   "name": "removal-feedback-notice",
-  "body": "The warning a node removal reports when it removes a node that outstanding review items review, naming each item and its reviewed-target identity while leaving every record intact.",
+  "body": "The report a removal yields when it deletes a node that review items review: how many items it deleted and each one's identity.",
   "properties": {
     "kind": "entity"
   },
   "out": [
     {
       "kind": "contains",
-      "target": "domain.value.outstanding-item-list",
+      "target": "domain.value.removal-item-list",
       "properties": {}
     }
   ],

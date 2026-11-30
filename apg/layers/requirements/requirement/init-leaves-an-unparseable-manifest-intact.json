@@ -1,0 +1,27 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "init-leaves-an-unparseable-manifest-intact",
+  "body": "apg init leaves a package manifest it cannot parse or read unchanged and reports a warning, so a refresh preserves a user's file.",
+  "properties": {
+    "feature": "opencode-2x-support"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "requires",
+      "source": "requirements.stakeholder.agent-suite-maintainer",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "source": "requirements.requirement.opencode-suite-install-v2",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "source": "domain.service.opencode-integration",
+      "properties": {}
+    }
+  ]
+}

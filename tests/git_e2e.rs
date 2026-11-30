@@ -22,15 +22,16 @@ fn open_worktree_sha(wt: &Path) -> String {
 }
 
 /// The live database's own single `Scan` row, as
-/// `(git_sha, git_clean, content_key, scanned_at)` — the recorded state the DB
-/// accounts for itself. `apg::git::db_recorded_scan` reads the same row; this
-/// also exposes the scan's `scanned_at`, which a re-anchor must preserve.
-fn db_scan_row(apg: &Path) -> (String, String, String, String) {
+/// `(git_sha, git_clean, content_key, scanned_at, modules)` — the recorded state
+/// the DB accounts for itself. `apg::git::db_recorded_scan` reads the same row;
+/// this also exposes the scan's `scanned_at` (a re-anchor must preserve it) and
+/// its `--module` selection (a re-anchor must preserve that too).
+fn db_scan_row(apg: &Path) -> (String, String, String, String, String) {
     let db = apg::artifacts::ArtifactDb::open(apg).unwrap();
     let conn = db.conn().unwrap();
     let (_, rows) = apg::splice::seed::query_rows(
         &conn,
-        "MATCH (s:Scan) RETURN s.git_sha, s.git_clean, s.content_key, s.scanned_at",
+        "MATCH (s:Scan) RETURN s.git_sha, s.git_clean, s.content_key, s.scanned_at, s.modules",
     )
     .unwrap();
     assert_eq!(rows.len(), 1, "the database carries exactly one Scan row");
@@ -40,6 +41,7 @@ fn db_scan_row(apg: &Path) -> (String, String, String, String) {
         apg::splice::seed::cell(row, 1),
         apg::splice::seed::cell(row, 2),
         apg::splice::seed::cell(row, 3),
+        apg::splice::seed::cell(row, 4),
     )
 }
 
@@ -70,7 +72,7 @@ mod e2e {
         assert!(refusal_message(&apg).is_none());
         let cur = git_state(&apg);
         assert_eq!(
-            staleness_line(&apg, &cur),
+            staleness_line(&apg, &cur, None),
             format!("Git state: recorded {sha}@true vs current {sha}@true → FRESH")
         );
         testutil::remove(&repo);
@@ -93,7 +95,7 @@ mod e2e {
             "refusal message: {msg}"
         );
         assert!(msg.contains("run `apg scan` before mutating"), "{msg}");
-        assert!(staleness_line(&apg, &git_state(&apg)).contains("→ STALE"));
+        assert!(staleness_line(&apg, &git_state(&apg), None).contains("→ STALE"));
         testutil::remove(&repo);
     }
 
@@ -177,7 +179,7 @@ mod e2e {
         assert!(!is_fresh(&apg), "not a git repo → nothing to reuse");
         assert!(refusal_message(&apg).is_none());
         assert_eq!(
-            staleness_line(&apg, &git_state(&apg)),
+            staleness_line(&apg, &git_state(&apg), None),
             "Git state: N/A (not a git repo)"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -195,7 +197,7 @@ mod e2e {
         // !is_fresh for this N/A gate case.
         assert!(!is_fresh(&apg));
         assert_eq!(
-            staleness_line(&apg, &git_state(&apg)),
+            staleness_line(&apg, &git_state(&apg), None),
             format!("Git state: no scan yet (current {}@true)", repo.head_sha())
         );
         testutil::remove(&repo);
@@ -305,7 +307,121 @@ mod e2e {
         );
         assert!(!is_fresh(&apg), "a byte edit must invalidate freshness");
         assert!(is_stale(&apg));
-        assert!(staleness_line(&apg, &git_state(&apg)).contains("→ STALE"));
+        assert!(staleness_line(&apg, &git_state(&apg), None).contains("→ STALE"));
+        testutil::remove(&repo);
+    }
+
+    /// Gitignored content is outside the freshness verdict: adding an ignored
+    /// file after the recorded scan, then editing it, changes no tracked or
+    /// untracked-unignored byte — Git still reports the tree clean, the content
+    /// identity is unchanged, and the DB stays fresh (never a false STALE).
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs/git/process); run via cargo test-e2e"]
+    fn ignored_file_add_and_edit_stay_fresh() {
+        let repo = fixture_repo("ignoredfresh");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let baseline = git_state(&apg);
+        assert!(baseline.clean);
+        assert!(is_fresh(&apg));
+
+        // A NEW file in the gitignored scratch tree (`apg/.scratch/` is in the
+        // fixture's `.gitignore`): Git reports nothing at all.
+        let ignored = "apg/.scratch/ignored-note.md";
+        repo.write(ignored, "# ignored note\n");
+        assert!(
+            path_is_ignored(&repo.root, Path::new(ignored)),
+            "the scratch note must actually be gitignored"
+        );
+        let after_add = git_state(&apg);
+        assert!(after_add.clean, "an ignored file must not dirty the tree");
+        assert_eq!(
+            after_add.content_key, baseline.content_key,
+            "an ignored file must not move the content key"
+        );
+        assert!(is_fresh(&apg), "adding an ignored file must stay fresh");
+        assert!(!is_stale(&apg), "an ignored file is never stale");
+        let line = staleness_line(&apg, &after_add, None);
+        assert!(
+            line.ends_with("→ FRESH"),
+            "an ignored file must print FRESH: {line}"
+        );
+
+        // Editing it (different bytes) is still outside the verdict.
+        repo.write(ignored, "# ignored note, edited\n");
+        let after_edit = git_state(&apg);
+        assert!(
+            after_edit.clean,
+            "editing an ignored file must not dirty the tree"
+        );
+        assert_eq!(
+            after_edit.content_key, baseline.content_key,
+            "editing an ignored file must not move the content key"
+        );
+        assert!(is_fresh(&apg), "editing an ignored file must stay fresh");
+        assert!(!is_stale(&apg), "an ignored file is never stale");
+        let line = staleness_line(&apg, &after_edit, None);
+        assert!(
+            line.ends_with("→ FRESH"),
+            "an edited ignored file must print FRESH: {line}"
+        );
+        testutil::remove(&repo);
+    }
+
+    /// A tracked byte change is inside the verdict: editing the tracked
+    /// `apg/config.json` at the recorded sha moves the content identity, so the
+    /// DB is not fresh and the gate reads stale naming the changed content.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs/git/process); run via cargo test-e2e"]
+    fn tracked_byte_change_reads_stale() {
+        let repo = fixture_repo("trackedstale");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        assert!(is_fresh(&apg));
+        repo.write(
+            "apg/config.json",
+            "{\n  \"default\": \"edited\",\n  \"types\": []\n}\n",
+        );
+        assert!(
+            !is_fresh(&apg),
+            "a tracked byte edit must invalidate freshness"
+        );
+        assert!(is_stale(&apg));
+        let line = staleness_line(&apg, &git_state(&apg), None);
+        assert!(line.contains("→ STALE"), "{line}");
+        assert!(line.contains("differing: content key"), "{line}");
+        testutil::remove(&repo);
+    }
+
+    /// An untracked, unignored file is inside the verdict: a new root-level
+    /// file at the recorded sha moves the content identity and dirties the
+    /// tree, so the DB is not fresh and the gate reads stale.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs/git/process); run via cargo test-e2e"]
+    fn untracked_unignored_file_reads_stale() {
+        let repo = fixture_repo("untrackedstale");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        assert!(is_fresh(&apg));
+        repo.write("untracked.txt", "new content\n");
+        assert!(
+            !path_is_ignored(&repo.root, Path::new("untracked.txt")),
+            "the new file must be unignored"
+        );
+        assert!(
+            !is_fresh(&apg),
+            "an untracked, unignored file must invalidate freshness"
+        );
+        assert!(is_stale(&apg));
+        let line = staleness_line(&apg, &git_state(&apg), None);
+        assert!(line.contains("→ STALE"), "{line}");
+        assert!(line.contains("differing: content key"), "{line}");
         testutil::remove(&repo);
     }
 
@@ -326,7 +442,7 @@ mod e2e {
         // Fresh agreement: the captured state is exactly what is_fresh reads.
         let fresh = git_state(&apg);
         assert!(
-            is_fresh(&apg) && is_fresh_with_state(&apg, &fresh),
+            is_fresh(&apg) && is_fresh_with_state(&apg, &fresh, None),
             "a fresh tree must read fresh through both entry points"
         );
 
@@ -338,7 +454,7 @@ mod e2e {
         drop(f);
         let touched = git_state(&apg);
         assert!(
-            is_fresh(&apg) && is_fresh_with_state(&apg, &touched),
+            is_fresh(&apg) && is_fresh_with_state(&apg, &touched, None),
             "a touch without a byte change must stay fresh through both entry points"
         );
 
@@ -352,7 +468,7 @@ mod e2e {
             "the untracked file must dirty the tree"
         );
         assert!(
-            is_fresh_with_state(&apg, &s1),
+            is_fresh_with_state(&apg, &s1, None),
             "the predicate must consume the captured state, not re-read the tree"
         );
         assert!(
@@ -374,7 +490,7 @@ mod e2e {
         );
         let edited = git_state(&apg);
         assert!(
-            !is_fresh(&apg) && !is_fresh_with_state(&apg, &edited),
+            !is_fresh(&apg) && !is_fresh_with_state(&apg, &edited, None),
             "a one-byte edit at the same sha must read stale through both entry points"
         );
         testutil::remove(&repo);
@@ -408,7 +524,11 @@ mod e2e {
     /// same sha prints STALE from BOTH (never FRESH followed by a full run).
     /// The pending-state (dirty row, pending-removal ledger) and table-shape
     /// arms each start from an otherwise-fresh DB and flip exactly one input,
-    /// so each reads fresh if its production check is removed.
+    /// so each reads fresh if its production check is removed. A final arm
+    /// flips TWO inputs at once (recorded sha AND recorded cleanliness) on an
+    /// otherwise-fresh fixture and pins that `freshness_differences` collects
+    /// both in its single result and `staleness_line` names both — pinning
+    /// collect-all on the scan-preamble path.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch repo/fs/git/process); run via cargo test-e2e"]
     fn staleness_line_agrees_with_is_fresh() {
@@ -423,19 +543,19 @@ mod e2e {
             "an empty pending set and a matching shape is fresh"
         );
         assert!(
-            staleness_line(&apg, &git_state(&apg)).contains("→ FRESH"),
+            staleness_line(&apg, &git_state(&apg), None).contains("→ FRESH"),
             "the baseline line must print FRESH"
         );
         assert_eq!(
             is_fresh(&apg),
-            staleness_line(&apg, &git_state(&apg)).contains("→ FRESH")
+            staleness_line(&apg, &git_state(&apg), None).contains("→ FRESH")
         );
         // Recorded DIRTY tree, then its dirty content changes at the same sha.
         repo.write("scratch.txt", "one");
         testutil::write_scan_meta(&apg, Some(&sha), false, "2026-09-07T00:00:00Z");
         assert!(is_fresh(&apg));
         repo.write("scratch.txt", "two");
-        let line = staleness_line(&apg, &git_state(&apg));
+        let line = staleness_line(&apg, &git_state(&apg), None);
         assert!(!is_fresh(&apg), "content digest changed at the same sha");
         assert!(line.contains("→ STALE"), "printed line: {line}");
         assert!(!line.contains("→ FRESH"), "printed line: {line}");
@@ -480,14 +600,15 @@ mod e2e {
         drop(db);
         assert!(!is_fresh(&apg), "a dirty durable row must never read fresh");
         assert!(is_stale(&apg));
-        let line = staleness_line(&apg, &git_state(&apg));
+        let line = staleness_line(&apg, &git_state(&apg), None);
         assert!(line.contains("→ STALE"), "printed line: {line}");
         assert_eq!(is_fresh(&apg), line.contains("→ FRESH"));
         testutil::remove(&repo);
 
-        // A pending-removal ledger identity with no socket: PendingRemoval is
-        // outside the authored-digest tables, so the ledger entry alone is the
-        // cause (the Scan row and the tree digest still agree).
+        // A pending-removal ledger identity, with no other input flipped:
+        // PendingRemoval is outside the authored-digest tables, so the ledger
+        // entry alone is the cause (the Scan row and the tree digest still
+        // agree).
         let repo = fixture_repo("fresh-ledger");
         let sha = repo.head_sha();
         let apg = repo.apg_root();
@@ -503,7 +624,7 @@ mod e2e {
             "a pending-removal identity must never read fresh"
         );
         assert!(is_stale(&apg));
-        let line = staleness_line(&apg, &git_state(&apg));
+        let line = staleness_line(&apg, &git_state(&apg), None);
         assert!(line.contains("→ STALE"), "printed line: {line}");
         assert_eq!(is_fresh(&apg), line.contains("→ FRESH"));
         testutil::remove(&repo);
@@ -528,9 +649,656 @@ mod e2e {
             "a table shape this binary does not recognise must never read fresh"
         );
         assert!(is_stale(&apg));
-        let line = staleness_line(&apg, &git_state(&apg));
+        let line = staleness_line(&apg, &git_state(&apg), None);
         assert!(line.contains("→ STALE"), "printed line: {line}");
         assert_eq!(is_fresh(&apg), line.contains("→ FRESH"));
+        testutil::remove(&repo);
+
+        // DUAL FLIP on an otherwise-fresh fixture: the recorded scan differs in
+        // TWO inputs at once — a different recorded sha AND a recorded-dirty
+        // tree whose actual tree is clean (the content key still matches, taken
+        // from the current checkout). `freshness_differences` must collect BOTH
+        // in its single result (never short-circuiting one away), and
+        // `staleness_line` must print both.
+        let repo = fixture_repo("fresh-dual-flip");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        assert!(is_fresh(&apg), "the dual-flip fixture starts fresh");
+        let other_sha = format!("{sha}0");
+        testutil::write_scan_meta(&apg, Some(&other_sha), false, "2026-09-07T00:00:00Z");
+        let state = git_state(&apg);
+        let differing = match freshness_differences(&apg, &state) {
+            FreshnessSnapshot::Stale { differing, .. } => differing,
+            FreshnessSnapshot::NotApplicable { .. } => {
+                panic!("a fixture with a database and a HEAD sha is never not-applicable")
+            }
+            FreshnessSnapshot::Fresh { .. } => {
+                panic!("two differing inputs must never read fresh")
+            }
+            FreshnessSnapshot::Contended { .. } => {
+                panic!("a readable fixture must never read contended")
+            }
+        };
+        assert!(
+            !differing.is_empty(),
+            "a stale verdict always names at least one differing input"
+        );
+        assert_eq!(
+            differing,
+            vec!["sha", "cleanliness"],
+            "collect-all must report BOTH differing inputs in its single result"
+        );
+        let line = staleness_line(&apg, &state, None);
+        assert!(
+            line.contains("differing: sha, cleanliness"),
+            "printed line: {line}"
+        );
+        assert_eq!(is_fresh(&apg), line.contains("→ FRESH"));
+        testutil::remove(&repo);
+
+        // MODULE SELECTION: a requested set differing from the recorded one is
+        // STALE, and the printed line agrees with the requested-set predicate
+        // (not the flagless `is_fresh`, which skips the comparison). Recording
+        // that same selection makes it FRESH; a whole-tree request (empty) then
+        // differs from the subtree record once more. Both directions hold.
+        let repo = fixture_repo("fresh-modules");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let requested = vec!["/abs/module/a".to_string()];
+        let state = git_state(&apg);
+        assert!(
+            is_fresh(&apg),
+            "a whole-tree recorded scan with no requested set is fresh"
+        );
+        assert!(
+            !is_fresh_with_state(&apg, &state, Some(requested.as_slice())),
+            "a requested subtree against a whole-tree record is not fresh"
+        );
+        let line = staleness_line(&apg, &state, Some(requested.as_slice()));
+        assert!(
+            line.contains("→ STALE (differing: modules)"),
+            "printed line: {line}"
+        );
+        assert_eq!(
+            is_fresh_with_state(&apg, &state, Some(requested.as_slice())),
+            line.contains("→ FRESH")
+        );
+        // The recorded selection now equals the requested one → FRESH.
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.conn()
+            .unwrap()
+            .query("MATCH (s:Scan) SET s.modules = '/abs/module/a'")
+            .unwrap();
+        drop(db);
+        let state = git_state(&apg);
+        let fresh_line = staleness_line(&apg, &state, Some(requested.as_slice()));
+        assert!(fresh_line.contains("→ FRESH"), "printed line: {fresh_line}");
+        assert_eq!(
+            is_fresh_with_state(&apg, &state, Some(requested.as_slice())),
+            fresh_line.contains("→ FRESH")
+        );
+        // A whole-tree request (empty set) against the subtree record differs.
+        let whole: Vec<String> = Vec::new();
+        let whole_line = staleness_line(&apg, &state, Some(whole.as_slice()));
+        assert!(
+            whole_line.contains("→ STALE (differing: modules)"),
+            "printed line: {whole_line}"
+        );
+        assert!(!is_fresh_with_state(&apg, &state, Some(whole.as_slice())));
+        testutil::remove(&repo);
+    }
+
+    /// `refusal_message` names every differing freshness input: each arm starts
+    /// from an otherwise-fresh fixture DB, flips exactly ONE input, and asserts
+    /// the refusal reports that input's stable label — and only it — in the
+    /// `differing:` list. A final arm flips TWO inputs at once and pins that the
+    /// single refusal message names both. The two inputs that instead make
+    /// `refusal_message` return `None` (no `db.lbug` at all, and no git HEAD
+    /// sha) stay covered by `no_db_is_never_stale` and
+    /// `non_git_repo_is_never_stale`. The retired daemon's socket input has no
+    /// per-invocation counterpart, so its arm asserts the replacement
+    /// guarantee instead: a stray socket artifact is not a freshness input, and
+    /// the read-only session's committed database facts decide the verdict.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs/git/db.lbug); run via cargo test-e2e"]
+    fn refusal_message_names_each_differing_freshness_input() {
+        // One flipped input ⇒ exactly that label in the refusal's `differing:`
+        // list, and the verdict never reads fresh.
+        let assert_names = |apg: &Path, label: &str| {
+            let state = git_state(apg);
+            let differing = match freshness_differences(apg, &state) {
+                FreshnessSnapshot::Stale { differing, .. } => differing,
+                FreshnessSnapshot::NotApplicable { .. } => {
+                    panic!("a flipped input must never be not-applicable")
+                }
+                FreshnessSnapshot::Fresh { .. } => {
+                    panic!("a differing input must never read fresh")
+                }
+                FreshnessSnapshot::Contended { .. } => {
+                    panic!("a readable fixture must never read contended")
+                }
+            };
+            assert!(
+                !differing.is_empty(),
+                "a stale verdict always names at least one differing input"
+            );
+            assert_eq!(
+                differing,
+                vec![label],
+                "one flipped input must be the only difference"
+            );
+            let msg = refusal_message(apg).expect("a differing input must refuse");
+            assert!(
+                msg.contains(&format!("differing: {label})")),
+                "the refusal must name `{label}`: {msg}"
+            );
+            assert!(msg.contains("run `apg scan` before mutating"), "{msg}");
+        };
+
+        // Per-invocation freshness: a leftover socket path from the retired
+        // daemon is not a freshness input at all. The verdict comes from the
+        // read-only session's **committed** database facts (here the `Scan` row,
+        // the content key and the tree all agree), so the graph still reads
+        // FRESH and no refusal is issued — the socket arm this replaces has no
+        // per-invocation counterpart.
+        let repo = fixture_repo("refuse-socket-artifact");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let socket = apg.join(specs::TRANS).join("session.sock");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        std::fs::write(&socket, b"retired daemon artifact").unwrap();
+        assert!(
+            is_fresh(&apg),
+            "a stray socket artifact is not a freshness input: the committed facts decide"
+        );
+        assert!(
+            refusal_message(&apg).is_none(),
+            "a fresh committed state must never refuse"
+        );
+        testutil::remove(&repo);
+
+        // `recorded scan`: a DB whose own `Scan` row records no scan.
+        let repo = fixture_repo("refuse-norec");
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta_keyed(&apg, None, false, "2026-09-07T00:00:00Z", None);
+        assert_names(&apg, "recorded scan");
+        testutil::remove(&repo);
+
+        // `pending state`: a pending-removal identity, with no other input
+        // flipped. The ledger is outside the authored-digest tables, so the mark
+        // is the only cause.
+        let repo = fixture_repo("refuse-pending");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.record_pending_removal("requirements.requirement.refund")
+            .unwrap();
+        drop(db);
+        assert_names(&apg, "pending state");
+        testutil::remove(&repo);
+
+        // `schema`: an extra node table this binary does not recognise (the
+        // authored digest still agrees, so only the shape differs).
+        let repo = fixture_repo("refuse-schema");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.conn()
+            .unwrap()
+            .query("CREATE NODE TABLE FreshnessRefusalProbe(fqn STRING, PRIMARY KEY(fqn))")
+            .unwrap();
+        drop(db);
+        assert_names(&apg, "schema");
+        testutil::remove(&repo);
+
+        // `authored digest`: the DB carries an authored row the tree does not.
+        // The insert leaves `updated` NULL, so the pending-state mark stays
+        // clear and the digest alone differs.
+        let repo = fixture_repo("refuse-authored");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.conn()
+            .unwrap()
+            .query(
+                "CREATE (:Requirement {fqn: 'requirements.requirement.ghost', \
+                 id: 'ghost', title: 'ghost', body: 'ghost', feature: ''})",
+            )
+            .unwrap();
+        drop(db);
+        assert_names(&apg, "authored digest");
+        testutil::remove(&repo);
+
+        // `content key`: the recorded content identity is a foreign key.
+        let repo = fixture_repo("refuse-key");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.refresh_scan_row(Some(&sha), Some(true), Some("diverged-content-key"))
+            .unwrap();
+        drop(db);
+        assert_names(&apg, "content key");
+        testutil::remove(&repo);
+
+        // `sha`: the recorded HEAD sha is foreign; key and cleanliness agree.
+        let repo = fixture_repo("refuse-sha");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let key = git_state(&apg).content_key;
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.refresh_scan_row(
+            Some("0000000000000000000000000000000000000000"),
+            Some(true),
+            key.as_deref(),
+        )
+        .unwrap();
+        drop(db);
+        assert_names(&apg, "sha");
+        testutil::remove(&repo);
+
+        // `cleanliness`: a clean tree recorded as dirty; sha and key agree.
+        let repo = fixture_repo("refuse-clean");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        assert!(refusal_message(&apg).is_none(), "the baseline is fresh");
+        testutil::write_scan_meta(&apg, Some(&sha), false, "2026-09-07T00:00:00Z");
+        assert_names(&apg, "cleanliness");
+        testutil::remove(&repo);
+
+        // DUAL FLIP on an otherwise-fresh fixture: the recorded scan differs in
+        // TWO inputs at once — a foreign content key AND a foreign sha — and the
+        // one refusal message names both in the same `differing:` list.
+        let repo = fixture_repo("refuse-dual");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        assert!(refusal_message(&apg).is_none(), "the baseline is fresh");
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.refresh_scan_row(
+            Some("0000000000000000000000000000000000000000"),
+            Some(true),
+            Some("diverged-content-key"),
+        )
+        .unwrap();
+        drop(db);
+        let state = git_state(&apg);
+        let differing = match freshness_differences(&apg, &state) {
+            FreshnessSnapshot::Stale { differing, .. } => differing,
+            FreshnessSnapshot::NotApplicable { .. } => {
+                panic!("a fixture with a database and a HEAD sha is never not-applicable")
+            }
+            FreshnessSnapshot::Fresh { .. } => {
+                panic!("two differing inputs must never read fresh")
+            }
+            FreshnessSnapshot::Contended { .. } => {
+                panic!("a readable fixture must never read contended")
+            }
+        };
+        assert!(
+            !differing.is_empty(),
+            "a stale verdict always names at least one differing input"
+        );
+        assert_eq!(
+            differing,
+            vec!["content key", "sha"],
+            "collect-all must report BOTH differing inputs in its single result"
+        );
+        assert_eq!(
+            refusal_message(&apg).unwrap(),
+            format!(
+                "graph is stale (recorded 0000000000000000000000000000000000000000@true, \
+                 current {sha}@true; differing: content key, sha) — run `apg scan` before mutating"
+            )
+        );
+        testutil::remove(&repo);
+    }
+
+    /// `freshness_snapshot`, `is_stale` and `refusal_message` are one
+    /// evaluation on real fixtures: `is_stale` is exactly the snapshot's
+    /// `Stale` arm, a refusal is issued exactly when the verdict is stale, a
+    /// stale verdict always names at least one differing input (and the
+    /// message's list is exactly the snapshot's), and the N/A cases are never
+    /// stale.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs/git/db.lbug); run via cargo test-e2e"]
+    fn stale_verdict_and_refusal_agree_on_one_snapshot() {
+        // The agreement every arm pins: `is_stale` is exactly the snapshot's
+        // `Stale` arm, and a refusal is issued exactly when it is stale.
+        let assert_agrees = |apg: &Path, want_stale: bool| {
+            assert_eq!(
+                is_stale(apg),
+                matches!(freshness_snapshot(apg), FreshnessSnapshot::Stale { .. }),
+                "is_stale must be exactly the snapshot's Stale verdict"
+            );
+            assert_eq!(
+                refusal_message(apg).is_some(),
+                is_stale(apg),
+                "a refusal is issued exactly when the verdict is stale"
+            );
+            assert_eq!(is_stale(apg), want_stale, "unexpected verdict");
+        };
+        // The `differing: <labels>)` text of a refusal — the labels the one
+        // evaluation named.
+        fn differing_text(msg: &str) -> &str {
+            msg.split_once("differing: ")
+                .expect("a refusal names its differing inputs")
+                .1
+                .split_once(") — run `apg scan` before mutating")
+                .expect("the differing list precedes the guidance")
+                .0
+        }
+
+        // FRESH: a DB whose scan row matches the clean HEAD.
+        let repo = fixture_repo("snapshot-agree");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        assert!(matches!(
+            freshness_snapshot(&apg),
+            FreshnessSnapshot::Fresh { .. }
+        ));
+        assert!(refusal_message(&apg).is_none());
+        assert_agrees(&apg, false);
+
+        // STALE: a new commit flips the recorded HEAD sha. The stale verdict
+        // must name at least the `sha` input, and the refusal renders exactly
+        // that same list — the verdict and the reasons are one evaluation's.
+        let sha1 = repo.commit_all("second");
+        assert_ne!(sha, sha1);
+        let FreshnessSnapshot::Stale { differing, .. } = freshness_snapshot(&apg) else {
+            panic!("a new commit must make the snapshot stale");
+        };
+        assert!(
+            !differing.is_empty(),
+            "a stale verdict always names at least one differing input"
+        );
+        assert!(
+            differing.contains(&"sha"),
+            "the new commit must be named as a differing `sha`: {differing:?}"
+        );
+        assert_agrees(&apg, true);
+        let msg = refusal_message(&apg).expect("a stale verdict must refuse");
+        assert_eq!(
+            differing_text(&msg),
+            differing.join(", "),
+            "the refusal must name exactly the snapshot's differing inputs: {msg}"
+        );
+        testutil::remove(&repo);
+
+        // N/A (no DB): nothing can be stale without a recorded scan.
+        let repo = fixture_repo("snapshot-agree-nodb");
+        let apg = repo.apg_root();
+        assert!(matches!(
+            freshness_snapshot(&apg),
+            FreshnessSnapshot::NotApplicable { .. }
+        ));
+        assert!(refusal_message(&apg).is_none());
+        assert_agrees(&apg, false);
+        testutil::remove(&repo);
+
+        // N/A (not a git repo): a real schema DB recording a non-git scan.
+        let dir = std::env::temp_dir().join(format!("apg-snapshot-nongit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let apg = dir.join("apg");
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, None, false, "2026-09-07T00:00:00Z");
+        assert!(matches!(
+            freshness_snapshot(&apg),
+            FreshnessSnapshot::NotApplicable { .. }
+        ));
+        assert!(refusal_message(&apg).is_none());
+        assert_agrees(&apg, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `staleness_line` names every differing freshness input the predicate
+    /// reports, and its FRESH line stays bare. Each arm starts from an
+    /// otherwise-fresh fixture DB, flips exactly ONE input, and asserts the
+    /// printed line's `differing:` list is the SAME list
+    /// [`freshness_differences`] returns; a dual-flip arm pins that two differing
+    /// inputs are named together. The `database` and `git sha` inputs never reach
+    /// the STALE arm (`staleness_line` prints `no scan yet` / `N/A` instead) and
+    /// stay covered by `no_db_is_never_stale` and `non_git_repo_is_never_stale`.
+    /// The retired daemon's socket input has no per-invocation counterpart, so
+    /// its arm pins the replacement guarantee: a stray socket artifact adds no
+    /// differing label, because the committed database facts decide.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs/git/db.lbug); run via cargo test-e2e"]
+    fn staleness_line_names_each_differing_freshness_input() {
+        // The printed STALE line's `differing:` list is exactly the predicate's
+        // list: the same inputs, in the same order, joined by `, `. The
+        // requested-set form threads the module selection into both.
+        let assert_line_names_with =
+            |apg: &Path, labels: &[&'static str], requested: Option<&[String]>| {
+                let state = git_state(apg);
+                let differing = match freshness_differences_with(apg, &state, requested) {
+                    FreshnessSnapshot::Stale { differing, .. } => differing,
+                    FreshnessSnapshot::NotApplicable { .. } => {
+                        panic!("a flipped input must never be not-applicable")
+                    }
+                    FreshnessSnapshot::Fresh { .. } => {
+                        panic!("a differing input must never read fresh")
+                    }
+                    FreshnessSnapshot::Contended { .. } => {
+                        panic!("a differing input must never read contended")
+                    }
+                };
+                assert!(
+                    !differing.is_empty(),
+                    "a stale verdict always names at least one differing input"
+                );
+                assert_eq!(
+                    differing,
+                    labels.to_vec(),
+                    "the predicate must report exactly the flipped inputs"
+                );
+                let line = staleness_line(apg, &state, requested);
+                assert!(
+                    line.contains(&format!("→ STALE (differing: {})", labels.join(", "))),
+                    "the printed STALE line must name the same inputs the predicate reports: {line}"
+                );
+                assert!(
+                    !line.contains("→ FRESH"),
+                    "a line naming a differing input must never read FRESH: {line}"
+                );
+            };
+        let assert_line_names =
+            |apg: &Path, labels: &[&'static str]| assert_line_names_with(apg, labels, None);
+
+        // FRESH stays bare: the byte-identical pre-collect-all line, no
+        // parenthetical.
+        let repo = fixture_repo("stale-line-fresh");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        assert_eq!(
+            staleness_line(&apg, &git_state(&apg), None),
+            format!("Git state: recorded {sha}@true vs current {sha}@true → FRESH"),
+            "FRESH must stay bare (no differing parenthetical)"
+        );
+        testutil::remove(&repo);
+
+        // Per-invocation freshness: a leftover socket path from the retired
+        // daemon adds no differing label — the committed database facts decide,
+        // so the printed line stays the bare FRESH line (no parenthetical).
+        let repo = fixture_repo("stale-line-socket-artifact");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let socket = apg.join(specs::TRANS).join("session.sock");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        std::fs::write(&socket, b"retired daemon artifact").unwrap();
+        assert_eq!(
+            staleness_line(&apg, &git_state(&apg), None),
+            format!("Git state: recorded {sha}@true vs current {sha}@true → FRESH"),
+            "a stray socket artifact must not add a differing label"
+        );
+        testutil::remove(&repo);
+
+        // `recorded scan`: a DB whose own `Scan` row records no scan (printed
+        // with a `-@-` recorded side).
+        let repo = fixture_repo("stale-line-norec");
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta_keyed(&apg, None, false, "2026-09-07T00:00:00Z", None);
+        assert_line_names(&apg, &["recorded scan"]);
+        testutil::remove(&repo);
+
+        // `pending state`: a pending-removal identity, with no other input
+        // flipped. The ledger is outside the authored-digest tables, so the mark
+        // is the only cause.
+        let repo = fixture_repo("stale-line-pending");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.record_pending_removal("requirements.requirement.refund")
+            .unwrap();
+        drop(db);
+        assert_line_names(&apg, &["pending state"]);
+        testutil::remove(&repo);
+
+        // `schema`: an extra node table this binary does not recognise (the
+        // authored digest still agrees, so only the shape differs).
+        let repo = fixture_repo("stale-line-schema");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.conn()
+            .unwrap()
+            .query("CREATE NODE TABLE StalenessLineProbe(fqn STRING, PRIMARY KEY(fqn))")
+            .unwrap();
+        drop(db);
+        assert_line_names(&apg, &["schema"]);
+        testutil::remove(&repo);
+
+        // `authored digest`: the DB carries an authored row the tree does not.
+        // The insert leaves `updated` NULL, so pending state stays clear and the
+        // digest alone differs.
+        let repo = fixture_repo("stale-line-authored");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.conn()
+            .unwrap()
+            .query(
+                "CREATE (:Requirement {fqn: 'requirements.requirement.ghost', \
+                 id: 'ghost', title: 'ghost', body: 'ghost', feature: ''})",
+            )
+            .unwrap();
+        drop(db);
+        assert_line_names(&apg, &["authored digest"]);
+        testutil::remove(&repo);
+
+        // `content key`: the recorded content identity is a foreign key.
+        let repo = fixture_repo("stale-line-key");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.refresh_scan_row(Some(&sha), Some(true), Some("diverged-content-key"))
+            .unwrap();
+        drop(db);
+        assert_line_names(&apg, &["content key"]);
+        testutil::remove(&repo);
+
+        // `sha`: the recorded HEAD sha is foreign; key and cleanliness agree.
+        let repo = fixture_repo("stale-line-sha");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let key = git_state(&apg).content_key;
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.refresh_scan_row(
+            Some("0000000000000000000000000000000000000000"),
+            Some(true),
+            key.as_deref(),
+        )
+        .unwrap();
+        drop(db);
+        assert_line_names(&apg, &["sha"]);
+        testutil::remove(&repo);
+
+        // `cleanliness`: a clean tree recorded as dirty; sha and key agree.
+        let repo = fixture_repo("stale-line-clean");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        testutil::write_scan_meta(&apg, Some(&sha), false, "2026-09-07T00:00:00Z");
+        assert_line_names(&apg, &["cleanliness"]);
+        testutil::remove(&repo);
+
+        // DUAL FLIP: a foreign content key AND a foreign sha differ at once, so
+        // the printed line names both in the predicate's order.
+        let repo = fixture_repo("stale-line-dual");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.refresh_scan_row(
+            Some("0000000000000000000000000000000000000000"),
+            Some(true),
+            Some("diverged-content-key"),
+        )
+        .unwrap();
+        drop(db);
+        assert_line_names(&apg, &["content key", "sha"]);
+        testutil::remove(&repo);
+
+        // `modules`: the requested resolved `--module` set differs from the
+        // recorded selection. A whole-tree record (empty modules) read with one
+        // requested subtree names `modules` and only it.
+        let repo = fixture_repo("stale-line-modules");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        let requested = vec!["/abs/module/a".to_string()];
+        assert_line_names_with(&apg, &["modules"], Some(requested.as_slice()));
+        // A recorded subtree selection read with a whole-tree request (empty
+        // set) differs the same way, in the other direction.
+        let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+        db.conn()
+            .unwrap()
+            .query("MATCH (s:Scan) SET s.modules = '/abs/module/a'")
+            .unwrap();
+        drop(db);
+        let whole: Vec<String> = Vec::new();
+        assert_line_names_with(&apg, &["modules"], Some(whole.as_slice()));
         testutil::remove(&repo);
     }
 
@@ -711,7 +1479,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The refined project-context wording (phase-01): every refusal states the
+    /// The project-context wording: every refusal states the
     /// current branch (or that the checkout holds none) and carries exactly one
     /// `Fix:` line naming `apg project start` and the move into the worktree.
     #[test]
@@ -1076,8 +1844,9 @@ mod e2e {
 
     /// A durable commit re-anchors the staleness gate's recorded state: the
     /// database's own `Scan` row is rewritten to the post-commit git state
-    /// (sha, clean, content-identity key), while the scan's `scanned_at` is
-    /// preserved — a re-anchor never re-scans.
+    /// (sha, clean, content-identity key), while the scan's `scanned_at` and
+    /// its resolved `--module` selection are preserved — a re-anchor never
+    /// re-scans.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch repo/fs/git/process); run via cargo test-e2e"]
     fn reanchor_rewrites_the_database_scan_row() {
@@ -1087,7 +1856,23 @@ mod e2e {
         let sha0 = repo.head_sha();
         testutil::touch_db(&apg);
         testutil::write_scan_meta(&apg, Some(&sha0), true, "2026-09-07T00:00:00Z");
-        let scanned_at = db_scan_row(&apg).3;
+        // A narrowed scan records its resolved `--module` selection on the row;
+        // record one here so the re-anchor has a non-empty value to carry.
+        let selection = "/tmp/one\n/tmp/two";
+        {
+            let db = apg::artifacts::ArtifactDb::open(&apg).unwrap();
+            let conn = db.conn().unwrap();
+            conn.query(&format!(
+                "MATCH (s:Scan) SET s.modules = {}",
+                apg::artifacts::lit(selection)
+            ))
+            .unwrap();
+        }
+        let (_, _, _, scanned_at, recorded_modules) = db_scan_row(&apg);
+        assert_eq!(
+            recorded_modules, selection,
+            "the fixture row records the module selection before the re-anchor"
+        );
         let new_sha = "abcd1234";
         reanchor_scan_meta(
             &apg,
@@ -1098,7 +1883,7 @@ mod e2e {
             },
         )
         .unwrap();
-        let (sha, clean, key, at) = db_scan_row(&apg);
+        let (sha, clean, key, at, modules) = db_scan_row(&apg);
         assert_eq!(sha, new_sha, "the row records the re-anchored sha");
         assert_eq!(
             clean, "false",
@@ -1109,6 +1894,10 @@ mod e2e {
             "the content-identity key is rewritten across the re-anchor"
         );
         assert_eq!(at, scanned_at, "a re-anchor preserves the scan's timestamp");
+        assert_eq!(
+            modules, selection,
+            "a re-anchor preserves the recorded module selection byte-for-byte"
+        );
         // The recorded state now matches the new state → fresh.
         assert_eq!(
             db_recorded_scan(&apg),
@@ -1116,22 +1905,25 @@ mod e2e {
                 sha: new_sha.to_string(),
                 clean: false,
                 content_key: Some("reanchored-key".to_string()),
+                modules: selection.to_string(),
             })
         );
         testutil::remove(&repo);
     }
 
-    /// Phase-01 task-25 (acceptance, rewritten for the write-back buffer): with
-    /// a live session, a run of durable node/edge mutations is STAGED into the
-    /// session's write-back buffer with NO commit — `apg/layers/**` stays at the
-    /// last saved state and git history is untouched. Exactly ONE
-    /// `apg session save` then produces exactly ONE durable commit for the whole
-    /// buffered set, and that commit stages durable files only — never
-    /// `apg/.trans` (the gitignored transient store).
+    /// Under the per-invocation session contract a run of durable node/edge
+    /// mutations is a run of separate `apg` invocations: each one takes the
+    /// blocking worktree lock, writes its node files, makes exactly ONE durable
+    /// commit and projects into the worktree database inside that critical
+    /// section, then releases. Nothing is buffered ahead of its commit — there
+    /// is no session to start, save or end and no pending set — and every commit
+    /// stages durable files only, never `apg/.trans` (the gitignored transient
+    /// store). A fresh read-only invocation observes each committed write.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch repo/fs/git/process); run via cargo test-e2e"]
     fn acceptance_one_logical_mutation_is_exactly_one_durable_commit() {
         use apg::layers::{self, Layer};
+        use apg::specs;
 
         let (repo, wt, wt_apg) = testutil::project_with_db("accept-one-commit");
         let home = repo.root.join("home");
@@ -1146,6 +1938,7 @@ mod e2e {
                 "{args:?}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            out
         };
         // The paths the HEAD commit's tree diff touched.
         let head_diff_paths = || -> Vec<String> {
@@ -1164,31 +1957,73 @@ mod e2e {
                 .collect()
         };
 
-        // A live session owns the durable mutation surface.
-        let session = testutil::start_session_process(&wt, &home);
-        let base = testutil::commit_count(&wt);
+        // One logical mutation = one invocation = exactly ONE durable commit,
+        // staging durable files only. The commit lands before the next
+        // invocation starts, so a later failure can never be masked by a
+        // buffered set.
+        let mut expected = testutil::commit_count(&wt);
+        let mut mutate = |args: &[&str]| -> Vec<String> {
+            run(args);
+            expected += 1;
+            assert_eq!(
+                testutil::commit_count(&wt),
+                expected,
+                "{args:?} must make exactly one durable commit"
+            );
+            let paths = head_diff_paths();
+            assert!(
+                !paths.is_empty(),
+                "the commit must stage the durable files: {args:?}"
+            );
+            for p in &paths {
+                assert!(p.starts_with("apg/layers/"), "durable only: {p}");
+                assert!(!p.starts_with("apg/.trans/"), "never .trans: {p}");
+            }
+            paths
+        };
 
-        // Logical mutations 1 + 2: each routed `apg node add` is admitted into
-        // the buffer — nothing durable lands. A Stakeholder `requires` a
-        // Requirement is the minimal whole-model-valid pair/edge (SPEC §8.1).
-        run(&["node", "add", "requirements", "stakeholder", "one-a"]);
-        run(&["node", "add", "requirements", "requirement", "one-b"]);
-        // Logical mutation 3: the edge add rewrites BOTH endpoint files in the
-        // buffer.
-        run(&[
+        // Logical mutations 1 + 2: each is its own committed write. A
+        // Stakeholder `requires` a Requirement is the minimal whole-model-valid
+        // pair/edge (SPEC §8.1).
+        let paths = mutate(&["node", "add", "requirements", "stakeholder", "one-a"]);
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "apg/layers/requirements/stakeholder/one-a.json"),
+            "the first write's commit must stage one-a: {paths:?}"
+        );
+        let paths = mutate(&["node", "add", "requirements", "requirement", "one-b"]);
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "apg/layers/requirements/requirement/one-b.json"),
+            "the second write's commit must stage one-b: {paths:?}"
+        );
+        // Logical mutation 3: the edge add rewrites BOTH endpoint files in its
+        // one commit.
+        let paths = mutate(&[
             "edge",
             "add",
             "requires",
             "requirements.stakeholder.one-a",
             "requirements.requirement.one-b",
         ]);
+        for needle in [
+            "apg/layers/requirements/stakeholder/one-a.json",
+            "apg/layers/requirements/requirement/one-b.json",
+        ] {
+            assert!(
+                paths.iter().any(|p| p == needle),
+                "the edge write's commit must stage {needle}: {paths:?}"
+            );
+        }
         // Complete the whole-model minimums the new §3.4/§6 coverage rules
         // require (SPEC §8.1): the Requirement needs a driving Service, the
         // Service a leaf Group + realising Component, the Component a Role.
-        run(&["node", "add", "domain", "service", "one-c"]);
-        run(&["node", "add", "domain", "group", "one-d"]);
-        run(&["node", "add", "solution", "component", "one-e"]);
-        run(&[
+        mutate(&["node", "add", "domain", "service", "one-c"]);
+        mutate(&["node", "add", "domain", "group", "one-d"]);
+        mutate(&["node", "add", "solution", "component", "one-e"]);
+        mutate(&[
             "node",
             "add",
             "solution",
@@ -1197,28 +2032,28 @@ mod e2e {
             "--property",
             "applies-to=component",
         ]);
-        run(&[
+        mutate(&[
             "edge",
             "add",
             "driven-by",
             "domain.service.one-c",
             "requirements.requirement.one-b",
         ]);
-        run(&[
+        mutate(&[
             "edge",
             "add",
             "contains",
             "domain.group.one-d",
             "domain.service.one-c",
         ]);
-        run(&[
+        mutate(&[
             "edge",
             "add",
             "realises",
             "solution.component.one-e",
             "domain.service.one-c",
         ]);
-        run(&[
+        mutate(&[
             "edge",
             "add",
             "is-role",
@@ -1226,73 +2061,40 @@ mod e2e {
             "solution.role.one-f",
         ]);
 
-        // NO commit (and no node file) lands while the mutations are buffered:
-        // `apg/layers/**` and git stay at the last saved state.
-        assert_eq!(
-            testutil::commit_count(&wt),
-            base,
-            "a live session's buffered mutations must make no commit before save"
-        );
+        // Each committed add wrote its node file in its own invocation; no
+        // pending set survives that a later save would have to flush.
         for (layer, node_type, name) in [
             (Layer::Requirements, "stakeholder", "one-a"),
             (Layer::Requirements, "requirement", "one-b"),
         ] {
             assert!(
-                !layers::node_file_path(&wt_apg, layer, node_type, name).exists(),
-                "a buffered add must not write the `{name}` node file before save"
+                layers::node_file_path(&wt_apg, layer, node_type, name).exists(),
+                "each committed add writes the `{name}` node file in its own invocation"
             );
         }
 
-        // The single durability point: ONE save flushes the whole buffered set
-        // in exactly ONE durable commit.
-        let save = testutil::spawn_apg(&["session", "save"], &wt);
-        assert!(
-            save.status.success(),
-            "{}",
-            String::from_utf8_lossy(&save.stderr)
-        );
+        // A fresh read-only invocation observes the committed state (read-your-
+        // writes) with no save and no scan.
+        let read = run(&[
+            "query",
+            "MATCH (n:Stakeholder {fqn: 'requirements.stakeholder.one-a'}) RETURN count(n)",
+        ]);
         assert_eq!(
-            testutil::commit_count(&wt),
-            base + 1,
-            "one save must produce exactly one durable commit for the whole buffered set"
+            String::from_utf8_lossy(&read.stdout)
+                .lines()
+                .last()
+                .map(str::trim),
+            Some("1"),
+            "a read-only invocation must see the committed write"
         );
-        let save_paths = head_diff_paths();
         assert!(
-            !save_paths.is_empty(),
-            "the save commit must stage the durable files"
+            apg::artifacts::ArtifactDb::open_read_only(&wt_apg).is_ok(),
+            "the database must open in the read-only class after the writes"
         );
-        for p in &save_paths {
-            assert!(p.starts_with("apg/layers/"), "durable only: {p}");
-            assert!(!p.starts_with("apg/.trans/"), "never .trans: {p}");
-        }
-        // Both buffered node files — the two halves of the edge — land in the
-        // one save commit.
-        for needle in [
-            "apg/layers/requirements/stakeholder/one-a.json",
-            "apg/layers/requirements/requirement/one-b.json",
-        ] {
-            assert!(
-                save_paths.iter().any(|p| p.as_str() == needle),
-                "the save commit must stage {needle}: {save_paths:?}"
-            );
-        }
-
-        // The session stayed live through save and ends cleanly.
+        // No daemon, socket or pending set is left behind.
         assert!(
-            apg::session::live_session(&wt_apg),
-            "session save must not end the live session"
-        );
-        let end = testutil::spawn_apg(&["session", "end"], &wt);
-        assert!(
-            end.status.success(),
-            "{}",
-            String::from_utf8_lossy(&end.stderr)
-        );
-        let out = session.child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+            !wt_apg.join(specs::TRANS).join("session.sock").exists(),
+            "a per-invocation write must leave no session socket"
         );
 
         testutil::remove(&repo);
@@ -1464,11 +2266,13 @@ mod e2e {
     }
 
     // ------------------------------------------------------------------
-    // Phase-09 task-4: both fail-closed freshness arms are present and cited
-    // here — `dead_session_socket_makes_the_graph_unfresh` (a
-    // present-but-dead `session.sock`) and
+    // Phase-09 task-4, converted to the per-invocation session contract: the
+    // two fail-closed freshness arms cited here are
+    // `retired_session_socket_artifact_is_not_a_freshness_input` (the
+    // replacement for the retired dead-socket arm: the read-only session's
+    // committed database facts decide, never a socket) and
     // `db_scan_row_diverging_from_the_worktree_git_state_is_unfresh` (the DB
-    // `Scan` row against the worktree git state) — neither authored anew.
+    // `Scan` row against the worktree git state).
     // Retained coverage (NOT duplicated here):
     //   * `dirty_tree_at_same_sha_is_stale` — the dirty-tree arm;
     //   * `content_identity_byte_edit_invalidates` — the changed-bytes arm;
@@ -1478,15 +2282,18 @@ mod e2e {
     //     the DB↔tree authored-digest arm.
     // ------------------------------------------------------------------
 
-    /// A present-but-dead `session.sock` is a fail-closed freshness arm: the
-    /// on-disk DB reflects only the last saved state while a phantom
-    /// projection may exist, so `is_fresh` is false and `is_stale` true.
-    /// Removing the dead socket restores freshness — which discriminates this
-    /// arm from the recorded `Scan` row (the row and the tree agree throughout).
+    /// Freshness is judged from the per-invocation read-only session's
+    /// **committed** database facts — its own `Scan` row against the worktree's
+    /// git state — and never from a socket: those facts agree throughout, so a
+    /// leftover `session.sock` artifact path under `apg/.trans` (the shape the
+    /// retired daemon's unclean exit used to leave) is not a freshness input at
+    /// all. The graph stays FRESH, and removing the artifact changes nothing.
+    /// This is the per-invocation replacement for the retired dead-socket arm,
+    /// which has no counterpart now that no socket precondition exists.
     #[test]
-    #[ignore = "e2e tier: real I/O (scratch repo/fs/db.lbug/socket); run via cargo test-e2e"]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs/db.lbug); run via cargo test-e2e"]
     #[cfg(unix)]
-    fn dead_session_socket_makes_the_graph_unfresh() {
+    fn retired_session_socket_artifact_is_not_a_freshness_input() {
         let repo = fixture_repo("fresh-dead-socket");
         let sha = repo.head_sha();
         let apg = repo.apg_root();
@@ -1494,26 +2301,29 @@ mod e2e {
         testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
         assert!(is_fresh(&apg), "the agreeing row starts fresh");
 
-        // Bind then drop the listener: the socket PATH survives with no
-        // process behind it — exactly the unclean-exit shape.
-        let socket = apg::session::socket_path(&apg);
+        // A leftover artifact path from the retired daemon — a plain file under
+        // `apg/.trans`, with no process behind it — is not a freshness input.
+        let socket = apg.join(specs::TRANS).join("session.sock");
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-        assert!(socket.exists(), "the dead socket must persist");
+        std::fs::write(&socket, b"retired daemon artifact").unwrap();
         assert!(
-            !apg::session::live_session_at(&socket),
-            "nothing answers the probe"
+            socket.exists(),
+            "the stray daemon artifact path must persist"
         );
         assert!(
-            !is_fresh(&apg),
-            "a present-but-dead session socket must fail closed"
+            is_fresh(&apg),
+            "a stray socket artifact is not a freshness input: the committed facts decide"
         );
-        assert!(is_stale(&apg), "the gate must refuse on a dead socket");
+        assert!(
+            !is_stale(&apg),
+            "the gate must not refuse on a stray socket path"
+        );
+        assert!(refusal_message(&apg).is_none());
 
         std::fs::remove_file(&socket).unwrap();
         assert!(
             is_fresh(&apg),
-            "removing the dead socket restores freshness (the socket arm fired)"
+            "removing the artifact changes nothing (it was never an input)"
         );
         assert!(!is_stale(&apg));
         testutil::remove(&repo);
@@ -1566,6 +2376,390 @@ mod e2e {
         testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
         assert!(is_fresh(&apg), "an agreeing row is fresh again");
         assert!(!is_stale(&apg));
+        testutil::remove(&repo);
+    }
+
+    /// A database made unreadable is **named contention** — the database path,
+    /// and the waited/budget pair only when the read actually retried — never a
+    /// stale verdict naming a differing input, while a genuine difference in a
+    /// separate fixture still reads `Stale` and names its labels. The two
+    /// fixtures keep the contention split from swallowing the genuine-difference
+    /// arm. The corrupt-DB arm fails terminally on the first read, so its
+    /// refusal names only the database and the underlying cause — no
+    /// waited/budget pair and no contention wording.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs/git/db.lbug); run via cargo test-e2e"]
+    fn contended_database_is_named_contention_never_stale() {
+        // ---- Contended arm: db.lbug is present but unreadable -------------
+        let repo = fixture_repo("freshness-contended");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+
+        // Keep the file in place (its absence is the `"database"` N/A arm) and
+        // overwrite it with bytes no engine can parse: the read-only
+        // `Database::new` returns a terminal `Err`, so this is contention, never
+        // a missing DB. Any WAL/shm sidecar the fixture's last write left is
+        // dropped so the corrupt main file is all the open can see.
+        let db_path = apg.join(specs::TRANS).join("db.lbug");
+        std::fs::write(&db_path, b"not a database").unwrap();
+        for suffix in ["wal", "shm"] {
+            let _ = std::fs::remove_file(format!("{}.{suffix}", db_path.display()));
+        }
+
+        let (waited, budget, cause) = match freshness_snapshot(&apg) {
+            FreshnessSnapshot::Contended {
+                database,
+                waited,
+                budget,
+                cause,
+                ..
+            } => {
+                assert_eq!(
+                    database, db_path,
+                    "the contention snapshot must name the database it could not read"
+                );
+                (waited, budget, cause)
+            }
+            other => panic!("an unreadable database must read Contended, got {other:?}"),
+        };
+        assert_eq!(
+            waited,
+            std::time::Duration::ZERO,
+            "a corrupt database fails terminally on the first read (no retry)"
+        );
+        assert_eq!(
+            budget,
+            std::time::Duration::ZERO,
+            "the read-only session fails on the open, before any retried read — no retry budget is spent"
+        );
+        assert!(
+            !cause.is_empty(),
+            "the snapshot must carry the underlying read failure"
+        );
+        assert!(
+            !is_stale(&apg),
+            "contention is never stale — an unreadable database names no differing input"
+        );
+
+        let db_display = db_path.display().to_string();
+        let msg = refusal_message(&apg).expect("contended must refuse, not pass as fresh");
+        assert!(
+            msg.contains(&db_display),
+            "the contention refusal must name the database path: {msg}"
+        );
+        assert!(
+            msg.contains("unreadable"),
+            "the contention refusal must say unreadable: {msg}"
+        );
+        assert!(
+            msg.contains(&cause),
+            "the refusal must name the underlying cause: {msg}"
+        );
+        for forbidden in ["waited", "budget", "contention", "another process"] {
+            assert!(
+                !msg.to_lowercase().contains(forbidden),
+                "a terminal first read must not claim `{forbidden}`: {msg}"
+            );
+        }
+        assert!(
+            !msg.contains("graph is stale"),
+            "contention must never read as a stale verdict: {msg}"
+        );
+        assert!(
+            !msg.contains("run `apg scan` before mutating"),
+            "a scan is not the contention fix: {msg}"
+        );
+
+        let line = staleness_line(&apg, &git_state(&apg), None);
+        assert!(
+            line.contains("CONTENDED"),
+            "the staleness line must name contention: {line}"
+        );
+        assert!(
+            line.contains(&db_display),
+            "the contention line must name the database path: {line}"
+        );
+        assert!(
+            !line.contains("STALE"),
+            "the contention line must never print STALE: {line}"
+        );
+        testutil::remove(&repo);
+
+        // ---- Genuine-difference arm: a new commit after the scan row -------
+        let repo = fixture_repo("freshness-contended-diff");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        repo.commit_all("second");
+
+        let differing = match freshness_snapshot(&apg) {
+            FreshnessSnapshot::Stale { differing, .. } => differing,
+            other => {
+                panic!("a readable database with a differing input must read Stale, got {other:?}")
+            }
+        };
+        assert!(
+            !differing.is_empty(),
+            "a stale verdict always names at least one differing input"
+        );
+
+        let msg = refusal_message(&apg).expect("a stale verdict must refuse");
+        assert!(
+            msg.contains("graph is stale"),
+            "a genuine difference must read stale: {msg}"
+        );
+        for label in &differing {
+            assert!(
+                msg.contains(*label),
+                "the refusal message must name `{label}`: {msg}"
+            );
+        }
+        let line = staleness_line(&apg, &git_state(&apg), None);
+        assert!(
+            line.contains("→ STALE (differing: "),
+            "a genuine difference must print the stale line: {line}"
+        );
+        assert!(
+            !line.contains("CONTENDED"),
+            "a genuine difference is never contention: {line}"
+        );
+        for label in &differing {
+            assert!(
+                line.contains(*label),
+                "the staleness line must name `{label}`: {line}"
+            );
+        }
+        testutil::remove(&repo);
+    }
+
+    /// The presence probe's absent arm: a missing `db.lbug` is `NotFound`, so it
+    /// is the `"database"` NotApplicable precondition — never a read failure —
+    /// and both the collect-all snapshot and the scan preamble report it as an
+    /// absent scan, not contention. `is_fresh` is false (nothing to reuse) while
+    /// `is_stale` is false (the gate is N/A), the discriminator that this is the
+    /// absence arm and not the fail-closed error arm.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs); run via cargo test-e2e"]
+    fn presence_probe_absent_is_the_database_precondition() {
+        let repo = fixture_repo("freshness-presence-absent");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        let state = git_state(&apg);
+
+        match freshness_differences(&apg, &state) {
+            FreshnessSnapshot::NotApplicable { differing, .. } => assert_eq!(
+                differing,
+                vec!["database"],
+                "a missing db.lbug is the single `database` precondition, not a read failure"
+            ),
+            other => panic!("a missing db.lbug must read NotApplicable, got {other:?}"),
+        }
+
+        let line = staleness_line(&apg, &state, None);
+        assert!(
+            line.contains("no scan yet"),
+            "an absent database reads as no scan yet: {line}"
+        );
+        assert!(
+            line.contains(&format!("current {sha}@true")),
+            "the absence line still names the current state: {line}"
+        );
+        assert!(
+            !line.contains("CONTENDED"),
+            "an absent database is not contention: {line}"
+        );
+
+        assert!(!is_fresh(&apg), "no db.lbug → not fresh (nothing to reuse)");
+        assert!(
+            !is_stale(&apg),
+            "the gate is N/A without a db.lbug (is_stale != !is_fresh)"
+        );
+        testutil::remove(&repo);
+    }
+
+    /// The presence probe's error arm: a metadata error other than `NotFound`
+    /// (here `EACCES`, induced by denying search permission on the parent
+    /// `.trans` directory) is a named read failure, not a silent absence. It
+    /// reaches `freshness_differences` as `Contended` naming `db.lbug` with a
+    /// zero wait/budget (the probe never retries), reaches `staleness_line` as
+    /// `CONTENDED` naming the path and never `no scan yet`, and makes
+    /// `is_fresh` fail closed — distinct from the absent arm, where `is_stale`
+    /// is also false but for the opposite (N/A) reason. `refusal_message`
+    /// names the database and the underlying permission cause and makes **no**
+    /// contention claim: no waited/budget pair, no "another process", no
+    /// retry-the-other-process advice. `is_stale` stays false because
+    /// contention is never a stale verdict.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs); run via cargo test-e2e"]
+    #[cfg(unix)]
+    fn presence_probe_metadata_error_is_named_contention() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = fixture_repo("freshness-presence-eacces");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        assert!(is_fresh(&apg), "the agreeing scan starts fresh");
+
+        let trans = apg.join(specs::TRANS);
+        let db_path = trans.join("db.lbug");
+        let state = git_state(&apg);
+        let original = std::fs::metadata(&trans).unwrap().permissions();
+
+        // `stat` of `db.lbug` needs search permission on `.trans`, so denying it
+        // makes the presence probe fail with `EACCES` — a non-`NotFound`
+        // metadata error. (chmod on `db.lbug` itself never affects `stat`.)
+        std::fs::set_permissions(&trans, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Permissions are not enforced for root: the probe still succeeds and
+        // this arm cannot be exercised, so restore and skip with a reason.
+        if db_presence(&apg).is_ok() {
+            std::fs::set_permissions(&trans, original).unwrap();
+            println!("skipping metadata-error arm: permissions not enforced for this user");
+            testutil::remove(&repo);
+            return;
+        }
+
+        // Capture every projection while `.trans` is unreadable, restoring the
+        // directory mode even if a capture panics, so the fixture always
+        // cleans up.
+        let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let snapshot = freshness_differences(&apg, &state);
+            let refusal = refusal_message(&apg);
+            let line = staleness_line(&apg, &state, None);
+            let fresh = is_fresh(&apg);
+            let stale = is_stale(&apg);
+            (snapshot, refusal, line, fresh, stale)
+        }));
+        std::fs::set_permissions(&trans, original).unwrap();
+        let (snapshot, refusal, line, fresh, stale) = match captured {
+            Ok(captured) => captured,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+
+        match snapshot {
+            FreshnessSnapshot::Contended {
+                database,
+                waited,
+                budget,
+                cause,
+                ..
+            } => {
+                assert_eq!(
+                    database, db_path,
+                    "the contention snapshot must name the db.lbug the probe could not stat"
+                );
+                assert_eq!(
+                    waited,
+                    std::time::Duration::ZERO,
+                    "the presence probe never retries, so the snapshot carries no wait"
+                );
+                assert_eq!(
+                    budget,
+                    std::time::Duration::ZERO,
+                    "the presence probe spends no retry budget, so the snapshot carries none"
+                );
+                assert!(
+                    !cause.is_empty(),
+                    "the snapshot must carry the underlying permission cause"
+                );
+            }
+            other => {
+                panic!("a non-NotFound metadata error must read Contended, got {other:?}")
+            }
+        }
+
+        let db_display = db_path.display().to_string();
+        let msg = refusal.expect("a presence read failure must refuse, not read as absent");
+        assert!(
+            msg.contains(&db_display),
+            "the refusal must name the database path: {msg}"
+        );
+        assert!(
+            msg.contains("unreadable"),
+            "the refusal must say unreadable: {msg}"
+        );
+        let lower = msg.to_lowercase();
+        assert!(
+            lower.contains("permission denied"),
+            "the refusal must name the underlying permission cause: {msg}"
+        );
+        for forbidden in [
+            "waited",
+            "budget",
+            "contention",
+            "another process",
+            "retry once the other process",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "a no-retry presence failure must not claim `{forbidden}`: {msg}"
+            );
+        }
+        assert!(
+            !msg.contains("graph is stale"),
+            "a presence failure is never a stale verdict: {msg}"
+        );
+
+        assert!(
+            line.contains("CONTENDED"),
+            "the staleness line must name contention: {line}"
+        );
+        assert!(
+            line.contains(&db_display),
+            "the contention line must name the database path: {line}"
+        );
+        assert!(
+            !line.contains("no scan yet"),
+            "a read failure is not an absent scan: {line}"
+        );
+
+        assert!(
+            !fresh,
+            "is_fresh must fail closed on a presence read error, not read the database as absent"
+        );
+        assert!(!stale, "contention is never a stale verdict: {stale}");
+        testutil::remove(&repo);
+    }
+
+    /// A held **read-write** database handle produces no contention claim: the
+    /// per-invocation read-only freshness session opens the database beside the
+    /// writer (the engine admits the read), so an agreeing scan still reads
+    /// `Fresh` and the refusal projection is `None`. A concurrent writer — a
+    /// per-invocation durable write's own write-capable handle — must never turn
+    /// the freshness read into a contended or stale refusal.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/fs/db.lbug); run via cargo test-e2e"]
+    fn locked_database_read_stays_fresh_beside_a_held_writer() {
+        let repo = fixture_repo("fresh-held-writer");
+        let sha = repo.head_sha();
+        let apg = repo.apg_root();
+        testutil::touch_db(&apg);
+        testutil::write_scan_meta(&apg, Some(&sha), true, "2026-09-07T00:00:00Z");
+        assert!(is_fresh(&apg), "the agreeing scan starts fresh");
+
+        // Hold a read-write handle on the live database for the whole
+        // evaluation — the shape a concurrent writer has.
+        let db_path = apg.join(specs::TRANS).join("db.lbug");
+        let writer = lbug::Database::new(&db_path, testutil::fixture_db_config())
+            .expect("hold a read-write fixture database");
+
+        match freshness_snapshot(&apg) {
+            FreshnessSnapshot::Fresh { .. } => {}
+            other => panic!(
+                "a held read-write writer must not make the freshness read contended or stale: {other:?}"
+            ),
+        }
+        assert!(
+            refusal_message(&apg).is_none(),
+            "a held read-write writer must produce no refusal claim"
+        );
+
+        drop(writer);
         testutil::remove(&repo);
     }
 }

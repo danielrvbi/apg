@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
-import { runCli, type ToolContext } from "../lib/apg.ts"
+import { resolveProjectWorktree, runInProject, sessionAncestors, type ToolContext } from "../lib/apg.ts"
 
-type ApgReviewInput = { directory?: string; target?: string }
+type ApgReviewInput = { project: string; target?: string }
 
 export default Plugin.define({
   id: "apg_review",
@@ -15,16 +15,16 @@ export default Plugin.define({
         input: {
           type: "object",
           properties: {
-            directory: {
+            project: {
               type: "string",
-              description: "Project root directory (a worktree path to operate on). Defaults to the workspace root.",
+              description: "The registered project name (as recorded by `apg project start` / `apg init`). The tool resolves it to that project's worktree.",
             },
             target: {
               type: "string",
               description: "Only list feedback reviewing this node FQN (a layer node, plan/phase/task, or code).",
             },
           },
-          required: [],
+          required: ["project"],
           additionalProperties: false,
         },
         async execute(raw, context) {
@@ -35,10 +35,13 @@ export default Plugin.define({
             messageID: context.messageID,
             id: context.id,
             location: ctx.location,
+            ancestors: await sessionAncestors(ctx.session, context.sessionID),
           }
+          merged.projectName = input.project
+          merged.worktree = await resolveProjectWorktree(merged, input.project)
           const cli = ["review", "list"]
           if (input.target) cli.push(input.target)
-          return { content: await runCli(merged, cli, input.directory) }
+          return { content: await runInProject(merged, cli) }
         },
       })
     })

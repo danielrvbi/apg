@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "routed-recorded-scan-selection-coverage",
+  "body": "The recorded-scan read runs on a read-only per-invocation session and selects the row by construction-parity with the sibling recorded-scan read; the phase-four e2e conversion exercises that read path.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.git.state.db_recorded_scan_routed",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

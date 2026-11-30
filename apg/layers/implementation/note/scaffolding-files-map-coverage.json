@@ -2,7 +2,7 @@
   "layer": "implementation",
   "type": "note",
   "name": "scaffolding-files-map-coverage",
-  "body": "The module-to-direct-files map is not asserted directly here; the incremental_e2e delta-record test pins the merge against it. An absent files key and an empty Vec are equivalent by design (both take the safe additive fallback). Upgrade with explicit extract assertions if the component grouping that yields an empty entry ever changes.",
+  "body": "The module-to-direct-files map is not asserted directly here; the incremental_e2e delta-record test pins the merge against it. An absent files key and an empty Vec are equivalent by design (both take the safe additive fallback). Upgrade with explicit extract assertions if the component grouping that yields an empty entry ever changes. The file-less-component attribution trusts a module FQN's first dot-segment once it is a `LANGUAGE_ROOTS` member, without additionally requiring a `Language` node for that root in the graph, mirroring the file-anchored path's assumption that the ingestor materialises one root per stream; upgrade to an explicit graph lookup if a frontend ever emits a module FQN under a root with no `Language` node.",
   "properties": {},
   "out": [
     {

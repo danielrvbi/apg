@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "plan-add-refuses-only-on-a-plan-record",
+  "body": "`apg plan add` treats a project's store as an existing plan exactly when the store holds a Plan record, so a store carrying feedback items alone proceeds to create the plan and keeps those items.",
+  "properties": {
+    "feature": "review-integrity"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.feedback-lifecycle",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "source": "requirements.requirement.feedback-follows-its-target",
+      "properties": {}
+    }
+  ]
+}

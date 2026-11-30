@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "departed-fqns-file-identity-needs-repo-root",
+  "body": "`departed_against` and `scan_root_is_identity_base` add a departed `File` FQN only when the scan root is the repository identity base, because a scan-root-relative path is not the repo-relative `File` identity; a whole-tree scan rooted below the git toplevel therefore prunes code-FQN departures but not File-FQN ones. Upgrade by rendering each departed path through the identity base when a subdir-rooted scan must prune File-FQN feedback.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.incremental.prepare.departed_against",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

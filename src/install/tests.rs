@@ -1,7 +1,6 @@
 use super::*;
 
-/// unit tier -- pure in-memory: no filesystem, database, git or process. The
-/// changelog slicer is one pure function (`render_migration_guide`) over a
+/// The changelog slicer is one pure function (`render_migration_guide`) over a
 /// changelog string; the version comparisons and the section extraction are
 /// its private parts, tested through it.
 mod unit {
@@ -159,17 +158,17 @@ Patch only.
         // caps plus 20: it flags aggregate re-pinning, while a single
         // template's growth is caught by its own cap.
         const CAPS: [(&str, usize); 9] = [
-            ("agent-builder.md", 474),
-            ("codebase-navigator.md", 469),
-            ("implementation-phase-reviewer.md", 258),
-            ("spec-writer.md", 169),
-            ("plan-writer.md", 167),
-            ("plan-review.md", 123),
-            ("migration-agent.md", 88),
-            ("spec-review.md", 84),
+            ("agent-builder.md", 464),
+            ("codebase-navigator.md", 460),
+            ("implementation-phase-reviewer.md", 266),
+            ("spec-writer.md", 167),
+            ("plan-writer.md", 190),
+            ("plan-review.md", 137),
+            ("migration-agent.md", 95),
+            ("spec-review.md", 86),
             ("researcher.md", 56),
         ];
-        const CORPUS_CAP: usize = 1_908;
+        const CORPUS_CAP: usize = 1_941;
 
         /// The template's lines, without the empty element a trailing newline
         /// would split out (so the count matches the file's line count).
@@ -696,6 +695,98 @@ Patch only.
         assert!(
             kind_description_checked,
             "apg_edge.ts must list its edge kinds in the `kind` input description"
+        );
+    }
+
+    /// `merge_plugin_pin` rewrites only the `@opencode/plugin` dependency: it
+    /// takes the embedded pin into an existing manifest and leaves every other
+    /// dependency and top-level key alone. Both sides are compared as parsed
+    /// JSON because the function re-serializes (pretty, alphabetical), so raw
+    /// text is not preserved.
+    #[test]
+    fn merge_plugin_pin_sets_the_plugin_version_and_preserves_other_entries() {
+        let existing = r#"{
+  "name": "user-suite",
+  "private": true,
+  "dependencies": {
+    "@opencode/plugin": "2.0.29",
+    "left-pad": "^1.3.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit"
+  }
+}"#;
+        let merged = merge_plugin_pin(existing, OPENCODE_PACKAGE_JSON)
+            .expect("a parseable manifest and an embedded pin yield a merge");
+        let merged: serde_json::Value =
+            serde_json::from_str(&merged).expect("the merged manifest is valid JSON");
+        let expected_pin = serde_json::from_str::<serde_json::Value>(OPENCODE_PACKAGE_JSON)
+            .expect("the embedded manifest is valid JSON")
+            .get("dependencies")
+            .and_then(|d| d.get("@opencode/plugin"))
+            .cloned()
+            .expect("the embedded manifest pins @opencode/plugin");
+
+        assert_eq!(
+            merged["dependencies"]["@opencode/plugin"], expected_pin,
+            "the merged dependency must carry the binary's embedded pin"
+        );
+        assert_eq!(
+            merged["dependencies"]["left-pad"], "^1.3.0",
+            "an unrelated dependency must be preserved"
+        );
+        assert_eq!(
+            merged["name"], "user-suite",
+            "top-level keys must be preserved"
+        );
+        assert_eq!(merged["private"], true, "top-level keys must be preserved");
+        assert_eq!(
+            merged["scripts"]["check"], "tsc --noEmit",
+            "nested top-level keys must be preserved"
+        );
+    }
+
+    /// `merge_plugin_pin` adds the plugin dependency a manifest lacks: the
+    /// embedded pin is inserted under `@opencode/plugin` and the manifest's own
+    /// dependencies survive. Both sides are compared as parsed JSON because the
+    /// function re-serializes.
+    #[test]
+    fn merge_plugin_pin_adds_the_dependency_when_the_manifest_lacks_it() {
+        let existing = r#"{"dependencies":{"left-pad":"1.0.0"}}"#;
+        let merged = merge_plugin_pin(existing, OPENCODE_PACKAGE_JSON)
+            .expect("a parseable manifest and an embedded pin yield a merge");
+        let merged: serde_json::Value =
+            serde_json::from_str(&merged).expect("the merged manifest is valid JSON");
+        let expected_pin = serde_json::from_str::<serde_json::Value>(OPENCODE_PACKAGE_JSON)
+            .expect("the embedded manifest is valid JSON")
+            .get("dependencies")
+            .and_then(|d| d.get("@opencode/plugin"))
+            .cloned()
+            .expect("the embedded manifest pins @opencode/plugin");
+
+        assert_eq!(
+            merged["dependencies"]["@opencode/plugin"], expected_pin,
+            "the absent dependency must be added at the binary's embedded pin"
+        );
+        assert_eq!(
+            merged["dependencies"]["left-pad"], "1.0.0",
+            "an existing unrelated dependency must be preserved"
+        );
+    }
+
+    /// `merge_plugin_pin` returns `None` when the existing manifest cannot be
+    /// merged: unparseable JSON yields no value at all, and a parseable root
+    /// that is not an object has no `dependencies` to rewrite. The caller then
+    /// leaves the user's manifest untouched.
+    #[test]
+    fn merge_plugin_pin_returns_none_for_unparseable_json() {
+        assert!(
+            merge_plugin_pin("{not valid json", OPENCODE_PACKAGE_JSON).is_none(),
+            "unparseable JSON must yield no merge"
+        );
+        assert!(
+            merge_plugin_pin(r#"["not","an","object"]"#, OPENCODE_PACKAGE_JSON).is_none(),
+            "a JSON root that is not an object must yield no merge"
         );
     }
 }

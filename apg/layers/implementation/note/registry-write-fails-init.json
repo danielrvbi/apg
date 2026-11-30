@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "registry-write-fails-init",
+  "body": "`apg init` aborts with the registry path named when the project registry cannot be opened, and treats an undecodable row as absent so a fresh row is written and init proceeds; a failure inside a write transaction surfaces the store's own error, unnamed by the path.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.install.cmd_init",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

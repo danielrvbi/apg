@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "gc-collect-dead-worktree-and-snapshot-window",
+  "body": "A dead worktree's refs/scans/deps rows are never removed - only unreached bodies, units and unaddressed scaffolding rows are collected - so its manifest rows linger; and the read view is taken before the write transaction opens, so a unit another worktree reuses and commits a manifest for in that window can be collected (the next scan re-derives it: a cache miss, never a wrong fact). Scaffolding liveness reads only live worktrees whose manifest is non-empty, so a scaffolding row keyed on an empty file set would never stay live; include empty manifests if an empty-set row can ever be written. Upgrade when `WriteTxn::remove_worktree` should be driven from the collector, or when taking the write transaction before the snapshot is confirmed safe for redb readers.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.cache.gc.collect",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

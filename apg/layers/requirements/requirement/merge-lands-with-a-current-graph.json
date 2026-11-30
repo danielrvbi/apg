@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "merge-lands-with-a-current-graph",
+  "body": "A project merge lands together with the default branch's graph matching its new HEAD, and a rebuild that errors or panics leaves the merge unlanded, the default branch at its pre-merge commit, and the project branch, worktree and retry intact.",
+  "properties": {
+    "feature": "splice-equivalence"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.project-integration",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "source": "requirements.user.navigator-agent",
+      "properties": {}
+    }
+  ]
+}

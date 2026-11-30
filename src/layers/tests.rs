@@ -54,7 +54,6 @@ fn assert_error(nodes: &[NodeFile], fragment: &str) {
     );
 }
 
-/// unit tier -- pure in-memory: no filesystem, database, git or process.
 mod unit {
     use super::*;
 
@@ -571,7 +570,7 @@ mod unit {
     }
 
     /// `implemented-by` accepts a code-FQN target (exempt — `validate_code_refs`
-    /// owns it, task-10) and refuses any non-Component source (SPEC §4.4).
+    /// owns it) and refuses any non-Component source (SPEC §4.4).
     #[test]
     fn implemented_by_accepts_code_fqn_target_and_refuses_non_component_source() {
         assert!(
@@ -1656,11 +1655,11 @@ mod unit {
     /// Transient edges can never reach a committed durable node file: the §5
     /// plan/review/feedback kinds (`reviews`, `gates`, `satisfies`) live
     /// ENTIRELY under `.trans` (both halves there) — [`validate_edges`]
-    /// (task-4) refuses them upstream of any durable write, so a durable node
+    /// refuses them upstream of any durable write, so a durable node
     /// file whose `out` or `in` carries a transient kind is refused at
     /// validation and can never reach a committed file. The full `.trans`-side
-    /// pairing (both halves in `.trans`) is phase-4/task-15 — NOT built here;
-    /// this asserts only the durable-side refusal gate.
+    /// pairing (both halves in `.trans`) is the `.trans`-side job — NOT built
+    /// here; this asserts only the durable-side refusal gate.
     #[test]
     fn durable_node_file_carrying_a_transient_edge_is_refused() {
         for kind in ["reviews", "gates", "satisfies"] {
@@ -1703,15 +1702,15 @@ mod unit {
         }
     }
 
-    /// [`ingest_nodes`] is the in-memory core [`ingest_tree`] delegates to
-    /// (phase-00 task-2): handed a `Vec<NodeFile>` directly — no disk walk — it
+    /// [`ingest_nodes`] is the in-memory core [`ingest_tree`] delegates to:
+    /// handed a `Vec<NodeFile>` directly — no disk walk — it
     /// sorts the set, runs the same validation pipeline, and emits one node
     /// record per node plus one edge record per **out**-edge (out is canonical;
     /// the paired in-edge emits nothing). A pairing-inconsistent set (an
     /// out-edge whose other half is absent) is refused, the same
-    /// [`check_edge_pairing`] gate `ingest_tree` runs. Pure in-memory — the
-    /// scanned/planned universes are empty and no `implemented-by` target is
-    /// present, so no code-ref validation fires.
+    /// [`check_edge_pairing`] gate `ingest_tree` runs. The scanned/planned
+    /// universes are empty and no `implemented-by` target is present, so no
+    /// code-ref validation fires.
     #[test]
     fn ingest_nodes_emits_records_for_an_in_memory_node_set() {
         // A paired authored edge: `a` contains `b` (out in a's file, the
@@ -1770,16 +1769,16 @@ mod unit {
         assert!(msg.contains("BOTH endpoint files"), "{msg}");
     }
 
-    /// [`records_for_nodes`] is the **partial-delta record seam** (phase-05
-    /// task-1): handed a `NodeFile` subset whose authored edge counterpart is
+    /// [`records_for_nodes`] is the **partial-delta record seam**: handed a
+    /// `NodeFile` subset whose authored edge counterpart is
     /// deliberately ABSENT (the exact shape [`check_edge_pairing`] rejects), it
     /// performs **no** full-set validation — it succeeds and emits the node
     /// record followed by exactly one record per out-edge (out is canonical).
     /// The validating full path ([`ingest_nodes`]) run on the SAME partial set
     /// still refuses it, pinning the difference between the validating full
-    /// path and the non-validating partial seam. Pure in-memory — the
-    /// scanned/planned universes are empty and no `implemented-by` target is
-    /// present, so no code-ref validation fires.
+    /// path and the non-validating partial seam. The scanned/planned universes
+    /// are empty and no `implemented-by` target is present, so no code-ref
+    /// validation fires.
     #[test]
     fn records_for_nodes_emits_a_partial_delta_without_full_set_validation() {
         // Node `a` carries two out-edges to `b` and `c`, both deliberately
@@ -1835,9 +1834,9 @@ mod unit {
     }
 
     /// [`records_for_nodes`] carries the authored node's full `properties` map
-    /// into the emitted `Record` unchanged (phase-05 task-1): a known key, an
+    /// into the emitted `Record` unchanged: a known key, an
     /// arbitrary key, and an empty-valued key all survive the partial builder
-    /// verbatim. Pure in-memory.
+    /// verbatim.
     #[test]
     fn records_for_nodes_round_trips_authored_properties() {
         let mut entity = node("domain", "entity", "order");
@@ -1875,7 +1874,7 @@ mod unit {
     /// [`properties_json`] / [`properties_from_json`] are exact inverses over
     /// the full properties map: unknown keys and keys carrying an **empty
     /// value** survive the round-trip verbatim, and the canonical encoding is
-    /// the sorted-key JSON object (phase-04 task-16). Pure in-memory.
+    /// the sorted-key JSON object.
     #[test]
     fn properties_json_round_trips_unknown_and_empty_valued_keys() {
         let mut properties = NodeProperties::new();
@@ -1898,8 +1897,7 @@ mod unit {
 
     /// Equal maps encode to byte-identical canonical strings regardless of
     /// insertion order — [`NodeProperties`] is a [`BTreeMap`], whose iteration
-    /// order is sorted, so the encoding is deterministic (phase-04 task-16).
-    /// Pure in-memory.
+    /// order is sorted, so the encoding is deterministic.
     #[test]
     fn properties_json_is_deterministic_for_equal_maps() {
         let mut a = NodeProperties::new();
@@ -1920,8 +1918,7 @@ mod unit {
 
     /// The empty map encodes as the canonical `"{}"`, and both `"{}"` and the
     /// empty (or whitespace-only) column value decode back to the empty map —
-    /// the projection's representation of an absent/unset property set
-    /// (phase-04 task-16). Pure in-memory.
+    /// the projection's representation of an absent/unset property set.
     #[test]
     fn properties_json_and_from_json_agree_on_the_empty_map() {
         assert_eq!(properties_json(&NodeProperties::new()), "{}");
@@ -1942,7 +1939,7 @@ mod unit {
     /// [`properties_from_json`] refuses malformed input rather than silently
     /// dropping keys: invalid JSON and valid JSON that is **not** a
     /// `string -> string` object (array, number, `null`, string, non-string
-    /// value) are each an `Err` (phase-04 task-16). Pure in-memory.
+    /// value) are each an `Err`.
     #[test]
     fn properties_from_json_rejects_malformed_and_non_string_maps() {
         for raw in [
@@ -2397,49 +2394,6 @@ mod unit {
         assert!(
             validate_cardinalities(&assembled_of(&nodes), None, Context::MergeStrength).is_empty(),
             "one present claim satisfies merge strength"
-        );
-    }
-
-    /// SPEC §8.1: the save boundary enforces edge pairing over the held model
-    /// while the structure rules cover the dirty rows alone — the whole-model
-    /// cardinalities belong to lint and merge, so no cardinality verdict is
-    /// expected. A dirty source whose halves pair against unchanged held rows
-    /// is accepted; a residual half that no held file supplies is refused.
-    #[test]
-    fn save_boundary_refuses_a_pair_invalid_set_and_accepts_a_pair_valid_one() {
-        // Pair-valid cross-endpoint write: the dirty rows are the Service
-        // (whose `driven-by`/`reads`/`writes` halves pair against unchanged
-        // held targets) and a leaf Group with no Service — deliberately a
-        // whole-model cardinality violation this boundary no longer judges.
-        let mut held = valid_model();
-        held.push(node("domain", "group", "standalone"));
-        let dirty: Vec<NodeFile> = held
-            .iter()
-            .filter(|n| n.node_type == "service" || n.name == "standalone")
-            .cloned()
-            .collect();
-        if let Err(err) = validate_save_model(&dirty, &held) {
-            panic!("a pair-valid set is accepted with no cardinality verdict: {err:#}");
-        }
-
-        // Pair-invalid: the Group keeps no `contains` out half for the Service
-        // that still carries the matching in half, so the held model has a
-        // residual half the save refuses.
-        let mut pair_invalid = valid_model();
-        remove_out(
-            &mut pair_invalid,
-            "domain",
-            "group",
-            "ordering",
-            "contains",
-            "domain.service.place-order",
-        );
-        let err = validate_save_model(&pair_invalid, &pair_invalid)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("has no matching out edge"),
-            "the save boundary refuses an unmatched half: {err}"
         );
     }
 

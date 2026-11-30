@@ -2,12 +2,17 @@
   "layer": "solution",
   "type": "component",
   "name": "scan-freshness-guard",
-  "body": "The scan-freshness surface: it reads the database's own scan row, holds the fast path when that row matches the current tree and the pending set is empty, and re-anchors on a durable commit.",
+  "body": "The scan-freshness surface: it reads the database's own scan row, holds the fast path when that row, the tree and the requested module selection agree, and re-anchors on a durable commit while preserving the selection.",
   "properties": {},
   "out": [
     {
       "kind": "implemented-by",
       "target": "rust.apg.artifacts.db.ArtifactDb.refresh_scan_row",
+      "properties": {}
+    },
+    {
+      "kind": "implemented-by",
+      "target": "rust.apg.git.state.db_presence",
       "properties": {}
     },
     {

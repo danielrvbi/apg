@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "cmd-init-e2e-known-versions-only",
+  "body": "The `cmd_init` rerun e2e test covers the known-differ (installs) and known-equal (skips) cases only; the directory-absent (installs) and directory-present-but-version-unknown (skips) branches are not directly asserted — extend if init's install gating changes.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.main_e2e.e2e.cmd_init_reruns_bun_install_when_the_installed_plugin_version_differs",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

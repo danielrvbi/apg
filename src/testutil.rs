@@ -2,8 +2,8 @@
 //! fixtures built entirely with git2 — the git CLI is never shelled out to
 //! anywhere in src (R6), so fixture construction cannot use it either.
 //!
-//! It compiles unconditionally (not only under `cfg(test)`) so the relocated
-//! e2e integration crates can reach it as `apg::testutil`; nothing here is
+//! It compiles unconditionally (not only under `cfg(test)`) so the e2e
+//! integration crates can reach it as `apg::testutil`; nothing here is
 //! ever called by production code.
 //!
 //! R4 consequence: mutation-command tests no longer run against non-git
@@ -17,7 +17,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
 
 use crate::graph::{Location, Node, NodeKind};
 use crate::layers::{InEdge, NodeFile, OutEdge};
@@ -193,7 +192,7 @@ impl Repo {
 ///
 /// The content-identity key is taken from the checkout's CURRENT git state, so
 /// a fixture that records the live sha/clean is genuinely fresh under the
-/// phase-01 content rule. Use [`write_scan_meta_keyed`] to record an explicit
+/// content-identity rule. Use [`write_scan_meta_keyed`] to record an explicit
 /// key (e.g. a stale or pre-hardening one).
 pub fn write_scan_meta(apg_root: &Path, sha: Option<&str>, clean: bool, at: &str) {
     let key = crate::git::git_state(apg_root).content_key;
@@ -227,16 +226,99 @@ pub fn write_scan_meta_keyed(
     }
 }
 
+/// The fixture database's `APG_DB_MAX_SIZE` (see [`fixture_db_config`]).
+const FIXTURE_DB_MAX_SIZE: &str = "1G";
+/// The fixture database's `APG_DB_BUFFER_POOL` byte size.
+const FIXTURE_DB_BUFFER_POOL: u64 = 128 * 1024 * 1024;
+/// The fixture database's `APG_DB_THREADS` count.
+const FIXTURE_DB_THREADS: u64 = 2;
+
+/// The fixture-sized engine config every test-side database open uses: the
+/// engine default with a `1 GiB` ceiling, a `128 MiB` buffer pool and `2`
+/// threads folded in through [`crate::artifacts::db::apply_db_overrides`], built
+/// once per process. A fixture database is tiny, so the engine's ~8 TiB
+/// reservation buys nothing; the small ceiling is what keeps many concurrent
+/// opens (and a spawned child) inside one process's address space.
+///
+/// Built as a value, never through the process environment: `set_var` is
+/// process-wide and would leak across parallel tests (edition 2024).
+pub fn fixture_db_config() -> lbug::SystemConfig {
+    static CONFIG: std::sync::OnceLock<lbug::SystemConfig> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            crate::artifacts::db::apply_db_overrides(
+                lbug::SystemConfig::default(),
+                Some(FIXTURE_DB_MAX_SIZE),
+                Some(FIXTURE_DB_BUFFER_POOL),
+                Some(FIXTURE_DB_THREADS),
+            )
+            .expect("fixture database config")
+        })
+        .clone()
+}
+
+/// The process-wide **schema template**: a file-backed database carrying the
+/// full schema and no rows, built once per process, closed, and returned by
+/// path so every empty-database fixture copies it instead of re-running
+/// `create_schema`. An in-memory database cannot be copied to a `db.lbug`, so
+/// the shape is materialised on disk once, under a pid-keyed temp dir whose
+/// stale `db.lbug`/`wal`/`shm` are discarded first (a reused pid, or an
+/// interrupted earlier build, must not leave a half-database in the way). Opens
+/// at [`fixture_db_config`], not `system_config`: the test process never sets
+/// `APG_DB_*`, so `system_config` would open at the engine default.
+pub fn schema_template_db() -> &'static Path {
+    static TEMPLATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let dir =
+                std::env::temp_dir().join(format!("apg-schema-template-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::session::discard_derived_index(&dir);
+            let path = dir.join("db.lbug");
+            let db = lbug::Database::new(&path, fixture_db_config()).unwrap();
+            let conn = lbug::Connection::new(&db).unwrap();
+            load::create_schema(&conn).unwrap();
+            drop(conn);
+            drop(db);
+            path
+        })
+        .as_path()
+}
+
+/// The schema-initialised fixture database at `path`: the process
+/// [`schema_template_db`] copied into place — parent directories created, then
+/// the destination's own stale file and `.wal`/`.shm` sidecars removed
+/// (`path`, `path.wal`, `path.shm`, not-found ignored) — then opened at
+/// [`fixture_db_config`]. The discard is **destination-scoped**, unlike
+/// `crate::session::discard_derived_index`'s hard-named `db.lbug` in the
+/// directory, so a fixture at `expected.lbug` does not wipe a sibling
+/// `db.lbug` another fixture already published. A fixture gets the full schema
+/// with no rows without running `create_schema` itself, and the open database
+/// is returned so a caller that fills it keeps it for `copy_from` while one
+/// that needs only its shape (e.g. [`touch_db`]) simply drops it. Panics when
+/// the copy or the open fails, like the other fixture builders.
+pub fn schema_db_at(path: &Path) -> lbug::Database {
+    let dir = path.parent().expect("fixture db path has a parent");
+    std::fs::create_dir_all(dir).unwrap();
+    for suffix in ["", ".wal", ".shm"] {
+        let mut stale = path.as_os_str().to_owned();
+        stale.push(suffix);
+        let _ = std::fs::remove_file(stale);
+    }
+    std::fs::copy(schema_template_db(), path).unwrap();
+    lbug::Database::new(path, fixture_db_config()).unwrap()
+}
+
 /// A real, empty `apg/.trans/db.lbug` with the full schema but no rows — the
 /// DB-existence fixture the staleness predicates need (they open the DB to read
 /// its `Scan` row; a raw empty marker is not a database). A test that wants the
-/// DB to carry a `Scan` row pairs this with [`write_scan_meta`].
+/// DB to carry a `Scan` row pairs this with [`write_scan_meta`]. Routes through
+/// [`schema_db_at`], so it copies the process [`schema_template_db`] into place
+/// instead of running `create_schema` per call, and opens at
+/// [`fixture_db_config`], not the engine default.
 pub fn touch_db(apg_root: &Path) {
     let trans = apg_root.join(specs::TRANS);
-    std::fs::create_dir_all(&trans).unwrap();
-    let db = lbug::Database::new(trans.join("db.lbug"), Default::default()).unwrap();
-    let conn = lbug::Connection::new(&db).unwrap();
-    load::create_schema(&conn).unwrap();
+    schema_db_at(&trans.join("db.lbug"));
 }
 
 /// DETACH DELETEs the node at `fqn` from the live `db.lbug` under `apg_root`,
@@ -274,6 +356,61 @@ pub fn detach_node(apg_root: &Path, fqn: &str) -> i64 {
 /// Removes the fixture repo's temp dir (each test cleans up after itself).
 pub fn remove(repo: &Repo) {
     let _ = std::fs::remove_dir_all(&repo.root);
+}
+
+/// Owns a scratch fixture [`Repo`] alongside the live reader threads a test
+/// spawns against it, so the fixture and its readers are torn down on every
+/// exit path. Register each reader immediately after spawning it with
+/// [`register_reader`](Self::register_reader); call
+/// [`stop_and_join`](Self::stop_and_join) before a rendezvous assertion, or let
+/// `Drop` do it — a failed assertion still stops and joins every reader and
+/// removes the fixture, and `Drop` never panics (a panic while unwinding would
+/// abort).
+pub struct ScratchGuard {
+    repo: Repo,
+    readers: Vec<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    )>,
+}
+
+impl ScratchGuard {
+    /// Wraps `repo`, with no readers registered yet.
+    pub fn new(repo: Repo) -> Self {
+        ScratchGuard {
+            repo,
+            readers: Vec::new(),
+        }
+    }
+
+    /// Registers a live reader's stop flag and join handle — one per spawn.
+    pub fn register_reader(
+        &mut self,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: std::thread::JoinHandle<()>,
+    ) {
+        self.readers.push((stop, handle));
+    }
+
+    /// Stops and joins every registered reader; a second call is a no-op.
+    pub fn stop_and_join(&mut self) {
+        for (stop, handle) in self.readers.drain(..) {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // A panicking reader surfaces here as a join error; the teardown
+            // path swallows it rather than panicking itself.
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        // Never panic here: a drop while already unwinding would abort, and a
+        // test's failed rendezvous assertion must still stop/join its reader
+        // and remove the fixture.
+        self.stop_and_join();
+        remove(&self.repo);
+    }
 }
 
 /// A located `Graph` node fixture — the File/Struct/Function shape the
@@ -537,7 +674,7 @@ pub fn valid_model() -> Vec<NodeFile> {
 /// the direct [`write_project`](crate::layers::write_project) path — the shared
 /// whole-model-valid base the SPEC §8.1 save boundary requires of a semantic
 /// fixture (a test then adds its specific nodes/edges on top). A pure I/O
-/// helper shared by the relocated e2e crates; it panics on any write failure so
+/// helper shared by the e2e crates; it panics on any write failure so
 /// a broken fixture is loud.
 pub fn seed_valid_model(apg_root: &Path) {
     crate::layers::write_project(apg_root, &valid_model(), &[]).unwrap();
@@ -652,12 +789,24 @@ impl ApgCommand {
 
     /// The configured `Command`: stdout/stderr captured, so a test can
     /// attribute a failure's lock by message and N parallel children never
-    /// interleave output into the harness log.
+    /// interleave output into the harness log. Every child opens its fixture
+    /// database at [`fixture_db_config`]'s size through the `APG_DB_*`
+    /// variables, unless the parent environment already names one; an explicit
+    /// per-child [`ApgCommand::env`] override still wins.
     pub fn command(self) -> Command {
         let mut c = Command::new(&self.bin);
         c.args(&self.args);
         if let Some(dir) = &self.cwd {
             c.current_dir(dir);
+        }
+        for (k, v) in [
+            ("APG_DB_MAX_SIZE", FIXTURE_DB_MAX_SIZE.to_string()),
+            ("APG_DB_BUFFER_POOL", FIXTURE_DB_BUFFER_POOL.to_string()),
+            ("APG_DB_THREADS", FIXTURE_DB_THREADS.to_string()),
+        ] {
+            if std::env::var_os(k).is_none() {
+                c.env(k, v);
+            }
         }
         for (k, v) in &self.envs {
             c.env(k, v);
@@ -692,54 +841,6 @@ pub fn spawn_apg(args: &[&str], cwd: &Path) -> Output {
     ApgCommand::new(args).cwd(cwd).output()
 }
 
-// ---------------------------------------------------------------------------
-// Session harness (phase-03): drive a real long-running `apg session start`
-// process. The coordinator must be a genuinely separate process — it owns the
-// DB and the extended flock for its life — so session tests spawn it, wait
-// until its socket answers, route mutations/reads through it, and end it (or
-// SIGKILL it, for the crash/reclaim case).
-// ---------------------------------------------------------------------------
-
-/// A live `apg session start` process under test.
-pub struct SessionProcess {
-    pub child: Child,
-}
-
-/// Spawns `apg session start` in `wt` with an isolated `HOME`, then waits until
-/// the session socket answers (or panics, dumping the child's output).
-pub fn start_session_process(wt: &Path, home: &Path) -> SessionProcess {
-    std::fs::create_dir_all(home).unwrap();
-    let apg_root = specs::find_apg_root(wt).expect("fixture layout root");
-    let mut child = ApgCommand::new(&["session", "start"])
-        .cwd(wt)
-        .env("HOME", home.to_str().unwrap())
-        .spawn();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if crate::session::live_session(&apg_root) {
-            return SessionProcess { child };
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            let out = child.wait_with_output().unwrap();
-            panic!(
-                "session exited early ({status}): {}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let out = child.wait_with_output().unwrap();
-            panic!(
-                "session did not become live: {}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
 /// Commits `rels` on `wt`'s current branch (git2 — the same mechanics
 /// `git::commit_files` uses), returning the new branch HEAD sha. The sha is
 /// the handle a caller re-anchors `scan_meta` against so the branch graph
@@ -764,7 +865,7 @@ pub fn wt_commit(wt: &Path, rels: &[&str], msg: &str) -> String {
 /// HEAD sha. Unlike [`wt_commit`] it stages through the index pathspec matcher,
 /// so `rels` may name a directory or a git pathspec — the superset needed by
 /// test setup that deliberately writes outside the commit funnel, before a
-/// scan_meta re-anchor. The single canonical home for the relocated e2e
+/// scan_meta re-anchor. The single canonical home for the e2e
 /// crates' `wt_commit_paths` fixtures.
 pub fn wt_commit_paths(wt: &Path, rels: &[&str], msg: &str) -> String {
     let repo = git2::Repository::open(wt).unwrap();
@@ -794,7 +895,7 @@ pub fn commit_count(dir: &Path) -> usize {
 /// A real project worktree carrying a code graph: main repo + worktree `foo` on
 /// branch `foo` with a committed source payload scanned into
 /// `<wt>/apg/.trans/db.lbug`. Returns `(repo, wt, wt_apg)` — the state a
-/// session coordinator owns.
+/// per-invocation write operates on.
 pub fn project_with_db(tag: &str) -> (Repo, PathBuf, PathBuf) {
     let repo = Repo::new(tag);
     let wt = repo.start_project("foo");
@@ -895,7 +996,7 @@ pub fn payload_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Runs `f` with the process cwd temporarily set to `dir`, restoring it after.
-/// The single canonical home for the relocated e2e crates' cwd-scoped fixtures
+/// The single canonical home for the e2e crates' cwd-scoped fixtures
 /// (`apg::testutil::with_cwd`); serialized behind [`CWD_LOCK`] so a chdir never
 /// interleaves with [`scan_checkout`], which also mutates the process-global
 /// cwd.
@@ -910,7 +1011,7 @@ pub fn with_cwd<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
 
 /// The `Vec<String>` CLI-argv shape the node/plan command dispatchers take
 /// (positionals + repeatable flags). A pure builder used by BOTH the unit/int
-/// tier and the e2e tier of `node_cmd` (and the sibling `plan_cmd` relocation),
+/// tier and the e2e tier of `node_cmd` and `plan_cmd`,
 /// so it has exactly one definition here per
 /// `solution.constraint.test-layout-shape`.
 pub fn av(args: &[&str]) -> Vec<String> {
@@ -919,7 +1020,7 @@ pub fn av(args: &[&str]) -> Vec<String> {
 
 /// A layers `NodeFile` with the given identity and `(kind, target)` out-edges
 /// — the pure builder for `plan_cmd`'s coverage/spine fixtures. Used by BOTH
-/// the unit/int tier (sibling `src/plan_cmd/tests.rs`) and the relocated e2e
+/// the unit/int tier (sibling `src/plan_cmd/tests.rs`) and the e2e
 /// crate, so it is single-sourced here per
 /// `solution.constraint.test-layout-shape`.
 pub fn nf(
@@ -948,10 +1049,12 @@ pub fn nf(
 
 /// [`task_recs`]'s single-task plan record plus the operation edge its verb
 /// names — `creates` → `<kind>_create` to the planned destination,
-/// `modifies`/`deletes` → `<kind>_{modify,delete}` to the live target,
-/// `renames`/`moves` → `<kind>_{rename,move}` to the live source plus a
-/// `target` edge to the planned destination — and no edge for a target-less
-/// task. Shared by the plan/edge tiers so fixtures are single-sourced.
+/// `modifies` → `<kind>_modify` to the live target or a planned node licensed
+/// at verify by an earlier `creates` of the same FQN, `deletes` →
+/// `<kind>_delete` to the live target only, `renames`/`moves` →
+/// `<kind>_{rename,move}` to the live source plus a `target` edge to the
+/// planned destination — and no edge for a target-less task. Shared by the
+/// plan/edge tiers so fixtures are single-sourced.
 pub fn task_recs(
     kind: &str,
     verb: &str,
@@ -1108,6 +1211,7 @@ pub fn scan_checkout_locked(project_dir: &Path) -> anyhow::Result<()> {
         git_sha: state.sha.clone(),
         git_clean: state.sha.as_ref().map(|_| state.clean),
         content_key: state.content_key.clone(),
+        modules: String::new(),
         scanned_at: crate::git::now_iso8601(),
     });
     for p in payload_files(project_dir) {
@@ -1188,7 +1292,22 @@ pub fn scan_checkout_locked(project_dir: &Path) -> anyhow::Result<()> {
     std::env::set_current_dir(&trans_dir)?;
     let result = {
         let mut log = crate::Log::new();
-        crate::run_pipeline(records, &[], &[], "go", None, None, None, &mut log, None);
+        // The fixture-sized config: the test process never sets `APG_DB_*`
+        // (process-wide `set_var` is banned), so `system_config` alone would
+        // open at the engine default here.
+        crate::pipeline::run_pipeline_with(
+            records,
+            &[],
+            &[],
+            "go",
+            None,
+            None,
+            None,
+            &mut log,
+            None,
+            Some(fixture_db_config()),
+        )
+        .expect("run_pipeline_with");
         Ok(())
     };
     std::env::set_current_dir(old)?;

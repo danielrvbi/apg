@@ -1,6 +1,8 @@
 use super::*;
 use crate::classify::{ApgConfig, CodeTypeRule, StructuralScope};
 use crate::graph::Graph;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 fn located_node(kind: NodeKind, path: &str) -> Node {
     Node {
@@ -41,6 +43,57 @@ fn structural_scope() -> StructuralScope {
         code_type: Some("config".to_string()),
         json: None,
     }
+}
+
+/// A body id whose 32 bytes are all `byte` — one distinct id per byte value.
+fn body_id(byte: u8) -> BodyId {
+    [byte; 32]
+}
+
+/// One stored unit row plus its key, with the format/config/lang
+/// parts fixed so the caller varies only the identity a manifest matches on.
+fn unit(rel: &str, oid: &str, body: u8, writer_root: &str) -> (UnitKey, UnitRow) {
+    (
+        UnitKey {
+            format: FACTS_FORMAT_VERSION,
+            jsonl_schema: JSONL_SCHEMA_VERSION.into(),
+            projection: PROJECTION_RULES_VERSION.into(),
+            config_digest: "cfg".into(),
+            lang: "go".into(),
+            rel: rel.into(),
+            oid: oid.into(),
+        },
+        UnitRow {
+            body: body_id(body),
+            inputs: String::new(),
+            writer_root: writer_root.into(),
+        },
+    )
+}
+
+/// One language's stored module-scaffolding row, addressed by the digest of the
+/// live worktree manifest `entries` observes for that language.
+fn scaffolding(
+    lang: &str,
+    entries: &BTreeMap<String, String>,
+    body: u8,
+) -> (ScaffoldingKey, BodyId) {
+    (
+        ScaffoldingKey {
+            format: FACTS_FORMAT_VERSION,
+            jsonl_schema: JSONL_SCHEMA_VERSION.into(),
+            projection: PROJECTION_RULES_VERSION.into(),
+            config_digest: "cfg".into(),
+            lang: lang.into(),
+            inputs_digest: ModuleScaffolding::inputs_digest(lang, entries),
+        },
+        body_id(body),
+    )
+}
+
+/// A live worktree manifest with one `repo-relative path -> blob OID` entry.
+fn manifest(rel: &str, oid: &str) -> BTreeMap<String, String> {
+    [(rel.to_string(), oid.to_string())].into_iter().collect()
 }
 
 /// A pure in-memory fixture graph for the single-pass index property: one
@@ -119,11 +172,10 @@ fn index_fixture() -> Graph {
     g
 }
 
-/// unit tier -- pure in-memory: no filesystem, database, git or process.
 mod unit {
     use super::*;
 
-    /// fix-module-identity task-13: `rebase` promotes the checkout-relative
+    /// `rebase` promotes the checkout-relative
     /// cache model to the repo-relative identity base. A stored identity
     /// (the form the cache now writes) passes through verbatim regardless of
     /// the reading worktree; a legacy ABSOLUTE path is stripped of its
@@ -157,6 +209,11 @@ mod unit {
         );
     }
 
+    /// The cache key is the version/format/config identity: the store's
+    /// explicit facts format version beside the JSONL schema, the ingestor
+    /// projection rules and the scan-config digest. A format change alone moves
+    /// the token; a binary version bump cannot, because the running package
+    /// version is not a key input.
     #[test]
     fn cache_key_tracks_version_schema_projection_and_config() {
         let base = ScanConfigKey {
@@ -167,8 +224,12 @@ mod unit {
             cobol_dialect: None,
         };
         let k = CacheKey::compute(&base);
-        // The binary version is folded in.
-        assert_eq!(k.binary_version, env!("CARGO_PKG_VERSION"));
+        // The store's explicit facts format version is folded in, beside the
+        // pinned schema/projection versions and the config digest.
+        assert_eq!(k.format, FACTS_FORMAT_VERSION);
+        assert_eq!(k.jsonl_schema, JSONL_SCHEMA_VERSION);
+        assert_eq!(k.projection, PROJECTION_RULES_VERSION);
+        assert!(!k.config.is_empty());
         // A config drift (an added exclude) changes the key.
         let mut cfg2 = base.clone();
         cfg2.excludes.push("vendor".into());
@@ -188,9 +249,22 @@ mod unit {
         );
         // Identical configs render identical keys.
         assert!(CacheKey::compute(&base).matches(&CacheKey::compute(&base)));
+        // A format-version change alone moves the token and the identity.
+        let mut format_bumped = k.clone();
+        format_bumped.format += 1;
+        assert_ne!(format_bumped.token(), k.token());
+        assert!(!format_bumped.matches(&k));
+        // The key carries no binary-version component, so a package version
+        // bump can never move the token: `compute` (the only production
+        // constructor) supplies the facts format version.
+        let rendered = serde_json::to_value(&k).unwrap();
+        for part in ["format", "jsonl_schema", "projection", "config"] {
+            assert!(rendered.get(part).is_some(), "missing key part {part}");
+        }
+        assert!(rendered.get("binary_version").is_none());
     }
 
-    /// phase-03 task-4 (Defect B): the loaded classification config
+    /// The loaded classification config
     /// (`apg/config.json`) is part of the global cache key. `classify_code_type`
     /// runs at ingest and only a FULL load reclassifies, so a classification
     /// change must force a full scan rather than silently reuse cached
@@ -204,11 +278,13 @@ mod unit {
             default: "src".into(),
             types: vec![code_type_rule("test", "**/tests/**")],
             structural: Some(structural_scope()),
+            cache: None,
         };
         let a_again = ApgConfig {
             default: "src".into(),
             types: vec![code_type_rule("test", "**/tests/**")],
             structural: Some(structural_scope()),
+            cache: None,
         };
         let key = |cfg: Option<&ApgConfig>| {
             CacheKey::compute(&ScanConfigKey {
@@ -238,12 +314,14 @@ mod unit {
             default: "src".into(),
             types: vec![code_type_rule("test", "**/spec/**")],
             structural: Some(structural_scope()),
+            cache: None,
         };
         assert!(!ka.matches(&key(Some(&glob_changed))));
         let name_changed = ApgConfig {
             default: "src".into(),
             types: vec![code_type_rule("generated", "**/tests/**")],
             structural: Some(structural_scope()),
+            cache: None,
         };
         assert!(!ka.matches(&key(Some(&name_changed))));
         let names_changed = ApgConfig {
@@ -253,6 +331,7 @@ mod unit {
                 ..code_type_rule("test", "**/tests/**")
             }],
             structural: Some(structural_scope()),
+            cache: None,
         };
         assert!(!ka.matches(&key(Some(&names_changed))));
         let ordered = |first: (&str, &str), second: (&str, &str)| ApgConfig {
@@ -262,6 +341,7 @@ mod unit {
                 code_type_rule(second.0, second.1),
             ],
             structural: Some(structural_scope()),
+            cache: None,
         };
         assert!(
             !key(Some(&ordered(
@@ -278,6 +358,7 @@ mod unit {
             default: "lib".into(),
             types: vec![code_type_rule("test", "**/tests/**")],
             structural: Some(structural_scope()),
+            cache: None,
         };
         assert!(!ka.matches(&key(Some(&default_changed))));
         // Structural scope: include, exclude, code_type, and absence vs presence.
@@ -288,6 +369,7 @@ mod unit {
                 include: vec!["**/*.yaml".into()],
                 ..structural_scope()
             }),
+            cache: None,
         };
         assert!(!ka.matches(&key(Some(&include_changed))));
         let exclude_changed = ApgConfig {
@@ -297,6 +379,7 @@ mod unit {
                 exclude: vec!["third_party/**".into()],
                 ..structural_scope()
             }),
+            cache: None,
         };
         assert!(!ka.matches(&key(Some(&exclude_changed))));
         let code_type_changed = ApgConfig {
@@ -306,6 +389,7 @@ mod unit {
                 code_type: Some("cfg".into()),
                 ..structural_scope()
             }),
+            cache: None,
         };
         assert!(!ka.matches(&key(Some(&code_type_changed))));
         let json_changed = ApgConfig {
@@ -315,12 +399,14 @@ mod unit {
                 json: Some(serde_json::json!({"max_depth": 5})),
                 ..structural_scope()
             }),
+            cache: None,
         };
         assert!(!ka.matches(&key(Some(&json_changed))));
         let no_structural = ApgConfig {
             default: "src".into(),
             types: vec![code_type_rule("test", "**/tests/**")],
             structural: None,
+            cache: None,
         };
         assert!(!ka.matches(&key(Some(&no_structural))));
 
@@ -347,7 +433,7 @@ mod unit {
         assert!(built.matches(&CacheKey::compute(&base)));
     }
 
-    /// cobol-frontend phase-02 task-23: the effective COBOL dialect is part of
+    /// The effective COBOL dialect is part of
     /// the key only when set, so a dialect change rebuilds the COBOL facts while
     /// a non-COBOL key stays exactly as it was.
     #[test]
@@ -388,7 +474,7 @@ mod unit {
         assert!(d2.added.is_empty());
     }
 
-    /// phase-04 task-20: the single-pass per-file index is falsifiably ONE
+    /// The single-pass per-file index is falsifiably ONE
     /// traversal (its visit counters equal the graph's own sizes and do not
     /// grow as fragments are derived) and byte-identical to the unchanged
     /// pre-fix `from_graph` per-file scan oracle.
@@ -485,7 +571,7 @@ mod unit {
         assert!(sfrag.nodes.is_empty() && sfrag.edges.is_empty() && sfrag.modules.is_empty());
     }
 
-    /// phase-03 task-16: an Agent node is a *located* node of its definition
+    /// An Agent node is a *located* node of its definition
     /// file's fact unit — both extraction paths keep the `agent.<file-stem>`
     /// row, whose `kind_str` is `agent` — and a unit that round-trips through
     /// the cache's serde shape projects that row back to `NodeKind::Agent`
@@ -549,7 +635,7 @@ mod unit {
         assert_eq!(node.code_type, "docs");
     }
 
-    /// csharp-projects phase-04 task-24: a namespace-less file's
+    /// A namespace-less file's
     /// Language→File containment rides its own fact unit (both extraction
     /// paths agree), the Language root never enters `modules`, and the
     /// Language→Module scaffolding edge rides no file's unit.
@@ -612,7 +698,7 @@ mod unit {
         }
     }
 
-    /// sql-frontend phase-08 task-12: a `uses` edge's properties ride its
+    /// A `uses` edge's properties ride its
     /// fact unit — both extraction paths, the serde round-trip and `project`
     /// keep them; a property-less edge (or a stored edge predating the
     /// field) carries the empty map.
@@ -686,5 +772,282 @@ mod unit {
             serde_json::from_str(r#"{"kind":"uses","from":"a","to":"b","target_type":""}"#)
                 .expect("a legacy edge deserializes");
         assert!(legacy.properties.is_empty());
+    }
+
+    /// A mixed file-bearing and
+    /// intermediate hierarchy records its `Language` root and a
+    /// `Language -> Module` edge for **every** module — the intermediate one
+    /// included, though no file of its own anchors it — and a file-rooted
+    /// language (files carried directly by its root, no `Module` at all)
+    /// records a root-only entry.
+    #[test]
+    fn module_scaffolding_records_a_language_root_for_every_module() {
+        let (root, mid, leaf) = ("godemo", "godemo/mid", "godemo/mid/leaf");
+        let (a, b) = ("/x/go/a.go", "/x/go/mid/leaf/b.go");
+        let mut g = Graph::default();
+        g.nodes.insert(
+            "go".into(),
+            Node {
+                kind: NodeKind::Language,
+                ..Node::default()
+            },
+        );
+        for m in [root, mid, leaf] {
+            g.nodes.insert(m.into(), module_node());
+        }
+        g.nodes.insert(a.into(), located_node(NodeKind::File, a));
+        g.nodes.insert(b.into(), located_node(NodeKind::File, b));
+        g.contains.insert((root.into(), mid.into()));
+        g.contains.insert((mid.into(), leaf.into()));
+        g.contains.insert((root.into(), a.into()));
+        g.contains.insert((leaf.into(), b.into()));
+        // A file-rooted language: its root carries the file, with no Module.
+        g.nodes.insert(
+            "csharp".into(),
+            Node {
+                kind: NodeKind::Language,
+                ..Node::default()
+            },
+        );
+        g.nodes.insert(
+            "/x/csharp/Program.cs".into(),
+            located_node(NodeKind::File, "/x/csharp/Program.cs"),
+        );
+        g.contains
+            .insert(("csharp".into(), "/x/csharp/Program.cs".into()));
+
+        let by_lang = ModuleScaffolding::extract(&g, Path::new("/x"));
+
+        let go = &by_lang["go"];
+        assert_eq!(go.languages, vec!["go".to_string()]);
+        assert_eq!(
+            go.modules,
+            vec![root.to_string(), mid.to_string(), leaf.to_string()]
+        );
+        assert_eq!(
+            go.language_edges,
+            vec![
+                ("go".to_string(), root.to_string()),
+                ("go".to_string(), mid.to_string()),
+                ("go".to_string(), leaf.to_string()),
+            ]
+        );
+        // The file-rooted language has no component to walk: root only.
+        let csharp = &by_lang["csharp"];
+        assert_eq!(csharp.languages, vec!["csharp".to_string()]);
+        assert!(csharp.modules.is_empty(), "{csharp:?}");
+        assert!(csharp.language_edges.is_empty(), "{csharp:?}");
+    }
+
+    /// The toolchain cache root is the
+    /// checkout's own `apg/.trans/cache`, resolved from the apg root alone —
+    /// two distinct checkouts therefore resolve two distinct roots, and no
+    /// part of the path comes from the git common dir.
+    #[test]
+    fn toolchain_cache_root_is_the_checkout_apg_trans_cache() {
+        let checkout = cache_root(Path::new("/checkout/apg"));
+        assert_eq!(checkout, Path::new("/checkout/apg/.trans/cache"));
+        // A trailing separator on the apg root changes nothing.
+        assert_eq!(cache_root(Path::new("/checkout/apg/")), checkout);
+        // A different checkout yields a different root.
+        let other = cache_root(Path::new("/other-checkout/apg"));
+        assert_eq!(other, Path::new("/other-checkout/apg/.trans/cache"));
+        assert_ne!(checkout, other);
+        // The root is checkout-local: no git common dir, no fact-store root.
+        assert!(!checkout.to_string_lossy().contains(".git"));
+        assert!(!checkout.to_string_lossy().contains("facts"));
+    }
+
+    /// Each language's directory is a direct
+    /// child of the cache root — `<root>/<language>`, with no cache-key or
+    /// version segment — so the Go, Java and TypeScript caches sit side by
+    /// side under one checkout-local root.
+    #[test]
+    fn toolchain_language_dir_is_a_direct_child_with_no_cache_key() {
+        let root = cache_root(Path::new("/checkout/apg"));
+        for language in ["go", "java", "ts"] {
+            let dir = language_dir(&root, language);
+            assert_eq!(dir, root.join(language));
+            assert!(dir.starts_with(&root));
+            // Exactly one segment below the root: no cache-key segment.
+            assert_eq!(dir.components().count(), root.components().count() + 1);
+        }
+        assert_eq!(
+            language_dir(&root, "go"),
+            Path::new("/checkout/apg/.trans/cache/go")
+        );
+        assert_eq!(
+            language_dir(&root, "java").join("surface.tsv"),
+            Path::new("/checkout/apg/.trans/cache/java/surface.tsv")
+        );
+        assert_eq!(
+            language_dir(&root, "ts").join("tsconfig.tsbuildinfo"),
+            Path::new("/checkout/apg/.trans/cache/ts/tsconfig.tsbuildinfo")
+        );
+    }
+
+    /// The grace window is inclusive at its
+    /// boundary (`now - at == grace` is still live, one second more is not),
+    /// a brand-new intent is live, and an `at` later than the clock (worktree
+    /// clock skew) counts as unexpired rather than as an ancient intent.
+    #[test]
+    fn intent_grace_cutoff_is_inclusive_and_clock_skew_is_live() {
+        assert_eq!(INTENT_GRACE_SECS, 15 * 60);
+        let grace = INTENT_GRACE_SECS;
+        let at = 1_000_000;
+        // Zero elapsed age: a brand-new intent is live.
+        assert!(intent_live(at, at, grace));
+        // The boundary is included; one second past it expires.
+        assert!(intent_live(at, at + grace, grace));
+        assert!(!intent_live(at, at + grace + 1, grace));
+        // A timestamp ahead of the clock is skew, not age: saturating
+        // subtraction keeps it inside the window.
+        assert!(intent_live(at, at - 1, grace));
+        assert!(intent_live(u64::MAX, 0, grace));
+        // A zero window admits only the same instant (and the future).
+        assert!(intent_live(at, at, 0));
+        assert!(!intent_live(at, at + 1, 0));
+    }
+
+    /// A live manifest reaches the unit whose
+    /// `(rel, oid)` it records, and that unit roots its body. Every other unit
+    /// is collected whatever its body does — a manifest entry for the same path
+    /// with a different OID reaches nothing.
+    #[test]
+    fn manifest_roots_its_unit_and_body_while_unreached_rows_are_collected() {
+        let (a_key, a_row) = unit("src/a.go", "oid-a", 1, "/wt");
+        let (b_key, b_row) = unit("src/b.go", "oid-b", 2, "/wt");
+        let view = View {
+            bodies: vec![body_id(1), body_id(2)],
+            units: vec![(a_key, a_row), (b_key.clone(), b_row)],
+            scaffolding: vec![],
+            manifests: vec![manifest("src/a.go", "oid-a"), manifest("src/b.go", "stale")],
+            intent_roots: BTreeSet::new(),
+        };
+        assert_eq!(
+            collectable(&view),
+            Collection {
+                bodies: vec![body_id(2)],
+                units: vec![b_key],
+                scaffolding: vec![],
+            }
+        );
+    }
+
+    /// Live module scaffolding is global, not per worktree: a row some live
+    /// worktree's observed file set addresses roots the body it references, so no
+    /// scaffolding row is collected while it is still advertised.
+    #[test]
+    fn scaffolding_roots_its_body_and_no_scaffolding_row_is_collected() {
+        let files = manifest("src/live.go", "oid-live");
+        let view = View {
+            bodies: vec![body_id(1), body_id(2)],
+            units: vec![],
+            scaffolding: vec![scaffolding("go", &files, 1)],
+            manifests: vec![files],
+            intent_roots: BTreeSet::new(),
+        };
+        assert_eq!(
+            collectable(&view),
+            Collection {
+                bodies: vec![body_id(2)],
+                units: vec![],
+                scaffolding: vec![],
+            }
+        );
+    }
+
+    /// A superseded scaffolding row — one no live worktree's observed file set
+    /// addresses — is collected even when the body it references survives under
+    /// a live row: the live worktree's record is kept, and the shared body is
+    /// not collected.
+    #[test]
+    fn superseded_scaffolding_row_is_collected_while_a_live_record_is_kept() {
+        let live_files = manifest("src/live.go", "oid-live");
+        let stale_files = manifest("src/stale.go", "oid-stale");
+        let (live_key, live_body) = scaffolding("go", &live_files, 1);
+        let (stale_key, stale_body) = scaffolding("go", &stale_files, 1);
+        let view = View {
+            bodies: vec![body_id(1)],
+            units: vec![],
+            // Both rows reference the same body, so collecting the stale row
+            // must not collect the body the live row still reaches.
+            scaffolding: vec![(live_key, live_body), (stale_key.clone(), stale_body)],
+            manifests: vec![live_files],
+            intent_roots: BTreeSet::new(),
+        };
+        assert_eq!(
+            collectable(&view),
+            Collection {
+                bodies: vec![],
+                units: vec![],
+                scaffolding: vec![stale_key],
+            }
+        );
+    }
+
+    /// A body shared on content can survive
+    /// under another root while the unit row that recorded it is collected —
+    /// that row still cannot be reused, so it is deleted with no dangling body.
+    #[test]
+    fn unreached_unit_is_collected_even_when_its_body_survives() {
+        let (key, row) = unit("src/a.go", "oid-a", 1, "/wt");
+        let files = manifest("src/other.go", "oid-other");
+        let view = View {
+            bodies: vec![body_id(1)],
+            units: vec![(key.clone(), row)],
+            scaffolding: vec![scaffolding("go", &files, 1)],
+            manifests: vec![files],
+            intent_roots: BTreeSet::new(),
+        };
+        let collection = collectable(&view);
+        assert!(collection.bodies.is_empty());
+        assert_eq!(collection.units, vec![key]);
+        assert!(collection.scaffolding.is_empty());
+    }
+
+    /// An unexpired intent roots only the
+    /// units whose recorded `writer_root` is that worktree's checkout root —
+    /// the store knows the writing root per unit, never per body.
+    #[test]
+    fn unexpired_intent_roots_the_units_its_worktree_wrote() {
+        let (mine, mine_row) = unit("src/a.go", "oid-a", 1, "/wt-a");
+        let (theirs, theirs_row) = unit("src/b.go", "oid-b", 2, "/wt-b");
+        let view = View {
+            bodies: vec![body_id(1), body_id(2)],
+            units: vec![(mine, mine_row), (theirs.clone(), theirs_row)],
+            scaffolding: vec![],
+            manifests: vec![],
+            intent_roots: BTreeSet::from(["/wt-a".to_string()]),
+        };
+        assert_eq!(
+            collectable(&view),
+            Collection {
+                bodies: vec![body_id(2)],
+                units: vec![theirs],
+                scaffolding: vec![],
+            }
+        );
+    }
+
+    /// The two degenerate views collect
+    /// nothing — an empty store, and one where every stored row is reached.
+    #[test]
+    fn empty_and_fully_reached_views_collect_nothing() {
+        let empty = collectable(&View::default());
+        assert!(empty.is_empty());
+        assert_eq!(empty, Collection::default());
+
+        let (key, row) = unit("src/a.go", "oid-a", 1, "/wt");
+        let files = manifest("src/a.go", "oid-a");
+        let all_reached = View {
+            bodies: vec![body_id(1)],
+            units: vec![(key, row)],
+            scaffolding: vec![scaffolding("go", &files, 1)],
+            manifests: vec![files],
+            intent_roots: BTreeSet::new(),
+        };
+        let collection = collectable(&all_reached);
+        assert!(collection.is_empty(), "{collection:?}");
     }
 }

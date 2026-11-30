@@ -2,7 +2,7 @@
   "layer": "solution",
   "type": "component",
   "name": "node-removal-feedback-notice",
-  "body": "The node-removal feedback notice: it selects the project's feedback items whose reviewed target is the node being removed and whose status is open or actioned, reports them, and lets the removal proceed.",
+  "body": "The node-removal feedback notice: it selects every review item whose reviewed target is the node being removed, deletes them with their reviewed-target references, and reports the count.",
   "properties": {},
   "out": [
     {

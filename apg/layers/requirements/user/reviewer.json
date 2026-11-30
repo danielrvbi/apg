@@ -7,11 +7,6 @@
   "out": [
     {
       "kind": "requires",
-      "target": "requirements.requirement.feedback-survives-target-removal",
-      "properties": {}
-    },
-    {
-      "kind": "requires",
       "target": "requirements.requirement.reviewer-reviews-notes",
       "properties": {}
     },
@@ -28,6 +23,11 @@
     {
       "kind": "requires",
       "target": "requirements.requirement.review-mutations-guard-before-target-resolution",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "target": "requirements.requirement.feedback-follows-its-target",
       "properties": {}
     }
   ],

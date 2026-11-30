@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "fact-reuse-is-oid-only",
+  "body": "A per-file fact unit is keyed by the facts format, JSONL schema and projection versions, the config digest, language, repo-relative path and blob OID, so a version-only binary bump reuses every unit and the inputs stay diagnostic.",
+  "properties": {
+    "feature": "scan-cache"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.fact-store-persistence",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "source": "requirements.stakeholder.multi-user-repo-team",
+      "properties": {}
+    }
+  ]
+}

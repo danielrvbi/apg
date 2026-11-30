@@ -5,7 +5,8 @@ use apg::layers::{NodeProperties, properties_from_json, properties_json};
 use apg::load;
 use apg::schema::SCAN_HEAD;
 use apg::splice::*;
-use lbug::{Connection, Database, SystemConfig};
+use apg::testutil::{fixture_db_config, schema_db_at};
+use lbug::{Connection, Database};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -95,16 +96,16 @@ fn fixture_graph() -> Graph {
     g
 }
 
-/// Builds a real on-disk DB at `path` through the same
-/// `create_schema + copy_from` full load the scan path uses, so the seed
-/// under test sees a genuine previous database.
+/// Builds a real on-disk DB at `path`: the schema half is the process
+/// [`schema_db_at`] template copy (not a per-call `create_schema`), and the
+/// data half is the same `build_load_files + copy_from` full load the scan
+/// path uses, so the seed under test sees a genuine previous database.
 fn build_db(path: &Path, graph: &Graph) {
     let ldir = path.parent().unwrap().join("load");
     std::fs::create_dir_all(&ldir).unwrap();
     load::build_load_files(graph, &ldir).unwrap();
-    let db = Database::new(path, SystemConfig::default()).unwrap();
+    let db = schema_db_at(path);
     let conn = Connection::new(&db).unwrap();
-    load::create_schema(&conn).unwrap();
     load::copy_from(&conn, &ldir).unwrap();
     drop(conn);
     drop(db);
@@ -157,7 +158,7 @@ fn seed_temps(target: &Path) -> Vec<PathBuf> {
 /// (`row_counts` walks every table `show_tables()` reports, nodes and RELs
 /// alike).
 fn table_counts(path: &Path) -> BTreeMap<String, i64> {
-    let db = Database::new(path, SystemConfig::default().read_only(true)).unwrap();
+    let db = Database::new(path, fixture_db_config().read_only(true)).unwrap();
     let counts = row_counts(&db);
     drop(db);
     counts
@@ -166,7 +167,7 @@ fn table_counts(path: &Path) -> BTreeMap<String, i64> {
 /// The `UnresolvedTarget` rows as `(fqn, category)` — the oracle's unresolved
 /// set by FQN WITH its category (folded per-category counts come from this).
 fn unresolved_rows(path: &Path) -> BTreeSet<(String, String)> {
-    let db = Database::new(path, SystemConfig::default().read_only(true)).unwrap();
+    let db = Database::new(path, fixture_db_config().read_only(true)).unwrap();
     let conn = Connection::new(&db).unwrap();
     let (names, rows) = query_rows(
         &conn,
@@ -193,7 +194,7 @@ fn category_counts(rows: &BTreeSet<(String, String)>) -> BTreeMap<String, usize>
 /// The single `Scan` row of a DB file opened read-only, as
 /// `(git_sha, git_clean, content_key, scanned_at)`.
 fn scan_row_of(path: &Path) -> (String, String, String, String) {
-    let db = Database::new(path, SystemConfig::default().read_only(true)).unwrap();
+    let db = Database::new(path, fixture_db_config().read_only(true)).unwrap();
     let conn = Connection::new(&db).unwrap();
     let (_, rows) = query_rows(
         &conn,
@@ -357,7 +358,7 @@ fn previous_graph(a: &str, b: &str, c: &str) -> Graph {
     g
 }
 
-/// The new tree — the win-B assembled graph: `a.go` re-emitted with a new
+/// The new tree — the assembled graph: `a.go` re-emitted with a new
 /// body (same FQNs) plus a new function `m.A.h`, now referencing `ext.New`
 /// instead of `ext.Old`; `b.go` is a cached (unchanged) unit; `c.go` (and its
 /// module `m.C`) is gone, so `m.C` is not in the graph. The new `Scan` row is
@@ -407,7 +408,7 @@ fn assembled_graph(a: &str, b: &str) -> Graph {
     g
 }
 
-/// A wide fixture tree for the batched-DML regression (phase-04 task-22):
+/// A wide fixture tree for the batched-DML regression:
 /// one module `w`, `n` `/w/f{i}.go` file/struct/function triples, a chain of
 /// `Calls` between the functions, a `Uses` per function, and one shared
 /// external `UnresolvedTarget` per file. `drop` omits file index `drop` and
@@ -492,7 +493,7 @@ fn seed_or_panic(prev: &Path) -> SeededDb {
     }
 }
 
-/// One wide-tree splice run's oracle data (phase-04 task-22): the splice
+/// One wide-tree splice run's oracle data: the splice
 /// report, the spliced DB's code snapshot / per-table counts / unresolved
 /// set / Scan row, the full rebuild's counterparts, and whether the abandon
 /// path left the previous DB byte-identical.
@@ -727,13 +728,13 @@ fn multi_lang_previous(changed: &str, skipped: &str) -> Graph {
     g
 }
 
-/// The win-B ASSEMBLED graph a partial scan produces when the changed
+/// The ASSEMBLED graph a partial scan produces when the changed
 /// language spawns and the skipped language does not: the changed language's
 /// full hierarchy is re-emitted, and the skipped language's cached per-file
 /// facts arrive (its leaf module is the reused File's direct parent) but its
 /// global scaffolding — the two pure-intermediate modules and every
 /// `Module -> Module` hierarchy edge — is MISSING. This is exactly the
-/// assembled graph the feedback names.
+/// assembled graph the partial-skip oracle expects.
 fn multi_lang_assembled(changed: &str, skipped: &str) -> Graph {
     let module = |_: &str| Node {
         kind: NodeKind::Module,
@@ -941,7 +942,7 @@ fn seed_and_splice(prev_path: &Path, a: &str, b: &str, c: &str) -> (SeededDb, Gr
 
 /// Reads the current `db.lbug` snapshot through the code oracle.
 fn published_snapshot(path: &Path) -> BTreeSet<String> {
-    let db = Database::new(path, SystemConfig::default().read_only(true)).unwrap();
+    let db = Database::new(path, fixture_db_config().read_only(true)).unwrap();
     let snap = code_snapshot(&db);
     drop(db);
     snap
@@ -1037,7 +1038,7 @@ fn agent_assembled() -> Graph {
 /// The `Agent` rows of a DB file opened read-only, as
 /// `(fqn, path, start_line, end_line, code_type)`.
 fn agent_rows(path: &Path) -> BTreeSet<(String, String, u64, u64, String)> {
-    let db = Database::new(path, SystemConfig::default().read_only(true)).unwrap();
+    let db = Database::new(path, fixture_db_config().read_only(true)).unwrap();
     let conn = Connection::new(&db).unwrap();
     let (names, rows) = query_rows(
         &conn,
@@ -1091,6 +1092,7 @@ fn cs_records(
             git_sha: Some(sha.into()),
             git_clean: Some(true),
             content_key: Some(format!("{sha}-key")),
+            modules: String::new(),
             scanned_at: "2026-01-02T00:00:00Z".into(),
         },
         Record::LangSwitch {
@@ -1211,7 +1213,7 @@ fn sql_uses_rows(dir: &Path, home: &str) -> Vec<String> {
 fn located_code_graph(dir: &Path) -> BTreeSet<String> {
     let db = Database::new(
         dir.join("apg/.trans/db.lbug"),
-        SystemConfig::default().read_only(true),
+        fixture_db_config().read_only(true),
     )
     .unwrap();
     let mut out = code_snapshot(&db);
@@ -1312,6 +1314,135 @@ fn ps_label_change_splices_like_force(
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The authored/transient rows of a DB file in the row identity the authored
+/// digest folds: one `N:<table>:<cells>` line per non-code node row (its
+/// `properties`/`updated` columns excluded — exactly the columns
+/// `seed_authored_identity` projects) and one `E:<table>:<from>-><to>` line per
+/// rel row whose SOURCE FQN is an authored node. The digest functions yield only
+/// the folded value, so this recovers the individual rows the fallback oracle
+/// prints when a published DB diverges from a `--force` rebuild.
+fn authored_snapshot(path: &Path) -> BTreeSet<String> {
+    /// The code / engine-bookkeeping node labels — never authored rows.
+    const CODE_LABELS: &[&str] = &[
+        "Module",
+        "File",
+        "Struct",
+        "Function",
+        "UnresolvedTarget",
+        "Language",
+        "Agent",
+        "Scan",
+        "PendingRemoval",
+    ];
+    /// The code-only rel tables: no authored source can appear in them.
+    const CODE_RELS: &[&str] = &["UnresolvedCall", "UnresolvedUse"];
+
+    let db = Database::new(path, fixture_db_config().read_only(true)).unwrap();
+    let conn = Connection::new(&db).unwrap();
+    let (names, tables) = query_rows(&conn, "CALL show_tables() RETURN name, type").unwrap();
+    let name_i = column_index(&names, "name").unwrap();
+    let type_i = column_index(&names, "type").unwrap();
+    let mut authored: BTreeSet<String> = BTreeSet::new();
+    let mut rows: BTreeSet<String> = BTreeSet::new();
+    let mut rels: Vec<String> = Vec::new();
+    for table_row in &tables {
+        let table = cell(table_row, name_i);
+        if cell(table_row, type_i) == "REL" {
+            if !CODE_RELS.contains(&table.as_str()) {
+                rels.push(table);
+            }
+            continue;
+        }
+        if CODE_LABELS.contains(&table.as_str()) {
+            continue;
+        }
+        let (col_names, col_rows) =
+            query_rows(&conn, &format!("CALL table_info('{table}') RETURN *")).unwrap();
+        let col_i = column_index(&col_names, "name").unwrap();
+        let projected: Vec<String> = col_rows
+            .iter()
+            .map(|r| cell(r, col_i))
+            .filter(|c| c != "properties" && c != "updated")
+            .collect();
+        let fqn_i = projected
+            .iter()
+            .position(|c| c == "fqn")
+            .expect("an authored node table is keyed on fqn");
+        let selection = projected
+            .iter()
+            .map(|c| format!("n.`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (_, node_rows) =
+            query_rows(&conn, &format!("MATCH (n:{table}) RETURN {selection}")).unwrap();
+        for node in node_rows {
+            authored.insert(cell(&node, fqn_i));
+            let cells: Vec<String> = (0..projected.len()).map(|i| cell(&node, i)).collect();
+            rows.insert(format!("N:{table}:{}", cells.join("|")));
+        }
+    }
+    for table in rels {
+        let (_, edge_rows) = query_rows(
+            &conn,
+            &format!("MATCH (a)-[:{table}]->(b) RETURN a.fqn, b.fqn"),
+        )
+        .unwrap();
+        for edge in edge_rows {
+            let from = cell(&edge, 0);
+            if authored.contains(&from) {
+                rows.insert(format!("E:{table}:{from}->{}", cell(&edge, 1)));
+            }
+        }
+    }
+    drop(conn);
+    drop(db);
+    rows
+}
+
+/// The symmetric difference of two row snapshots as bounded `only in …` lines
+/// (multiplicity-insensitive is enough for the oracle: a changed value shows up
+/// once per side).
+fn row_diff(
+    left: &BTreeSet<String>,
+    right: &BTreeSet<String>,
+    left_name: &str,
+    right_name: &str,
+) -> Vec<String> {
+    let mut out: Vec<String> = left
+        .symmetric_difference(right)
+        .map(|row| {
+            if left.contains(row) {
+                format!("only {left_name}: {row}")
+            } else {
+                format!("only {right_name}: {row}")
+            }
+        })
+        .collect();
+    out.sort();
+    out.truncate(40);
+    out
+}
+
+/// Reclaims the shared fact store's per-file units for the worktree at `wt`
+/// while leaving the store's per-worktree manifest and scan rows intact — the
+/// store's own **documented cache-miss path**: a registered root that is no
+/// longer a live checkout makes every unit unreachable to the collector, and
+/// the next scan re-derives them. An UNCHANGED file is not a re-emission
+/// target, though, so a scan that falls back to a full re-assembly has no facts
+/// to splice for it. Returns the number of units reclaimed.
+fn reclaim_cached_units(apg_root: &Path, wt: &Path) -> usize {
+    let store = apg::cache::FactStore::resolve(apg_root).expect("resolve the shared fact store");
+    let id = apg::cache::worktree_id(wt);
+    store
+        .register_worktree(id, "/nonexistent/apg-fact-cache-miss")
+        .expect("park the worktree root so its units are collectable");
+    store.save_index().expect("commit the parked root");
+    apg::cache::gc::collect(&store.root, apg::cache::gc::unix_now(), 0)
+        .expect("collect the unreachable units")
+        .units
+        .len()
+}
+
 /// e2e tier -- real I/O: every test here builds/copies real `db.lbug` files
 /// and writes node files under the temp dir. Each is
 /// `#[ignore]`d, so a plain `cargo test` never runs one; the only entry
@@ -1329,12 +1460,12 @@ mod e2e {
         build_db(&prev, &fixture_graph());
 
         let before_schema = {
-            let db = Database::new(&prev, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(&prev, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             extract_schema(&conn).unwrap()
         };
         let before_counts = {
-            let db = Database::new(&prev, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(&prev, fixture_db_config().read_only(true)).unwrap();
             row_counts(&db)
         };
 
@@ -1415,7 +1546,7 @@ mod e2e {
         let dir = scratch("schema");
         let prev = dir.join("db.lbug");
         {
-            let db = Database::new(&prev, SystemConfig::default()).unwrap();
+            let db = Database::new(&prev, fixture_db_config()).unwrap();
             let conn = Connection::new(&db).unwrap();
             // Deliberately wrong: one table, none of the expected ones.
             conn.query("CREATE NODE TABLE Widget(fqn STRING PRIMARY KEY, extra INT64)")
@@ -1532,8 +1663,7 @@ mod e2e {
 
         let spliced = code_snapshot(&seeded.db);
         let expected = {
-            let db =
-                Database::new(&expected_path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(&expected_path, fixture_db_config().read_only(true)).unwrap();
             let snap = code_snapshot(&db);
             drop(db);
             snap
@@ -1570,9 +1700,10 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// feedback-101: the splice seeds the LOCAL `db.lbug` while the
-    /// manifest/delta live in the SHARED store (`<git-common-dir>/apg/facts`).
-    /// When another worktree scans in between, the shared `scan.json`/manifest
+    /// The splice seeds the LOCAL `db.lbug` while the
+    /// manifest/delta live in the shared redb store
+    /// (`<git-common-dir>/apg/facts.db`), scoped to this worktree's id. When
+    /// another worktree scans in between, this worktree's store scan row
     /// advances past this worktree's DB; the empty-target case then upserts no
     /// code unit and the stale seeded rows survive — the published DB is NOT a
     /// full rebuild, and the next freshness fast-path reuses it. The
@@ -1616,12 +1747,15 @@ mod e2e {
         ScanRecord {
             sha: "newsha".into(),
             cache_key: key,
-            manifest: Manifest::default(),
+            manifest: Manifest {
+                root: dir.to_string_lossy().into_owned(),
+                entries: Default::default(),
+            },
             content_key: Some("newkey".into()),
         }
         .save(&store)
         .unwrap();
-        let recorded = ScanRecord::load(&store).unwrap();
+        let recorded = ScanRecord::load(&store, &dir).unwrap();
 
         // The unguarded splice — the pre-fix behaviour — applies the
         // empty-target delta: no code unit is upserted, so the stale seeded
@@ -1700,16 +1834,16 @@ mod e2e {
 
     /// A spec-only change-set: the assembled graph carries the SAME code as the
     /// seed DB but DIFFERENT authored/transient rows (an extra `Requirement`).
-    /// The win-C splice writes no authored row, so seeding this DB would
-    /// publish a `db.lbug` that diverges from the assembled authored rows the
-    /// full load projects. The phase-01 authored-identity
-    /// guard must refuse the seed and hand the caller to the full load, which
+    /// The splice writes no authored row, so seeding this DB would publish a
+    /// `db.lbug` that diverges from the assembled authored rows the full load
+    /// projects. The authored-identity guard must refuse the seed and hand the
+    /// caller to the full load, which
     /// projects exactly the assembled authored/transient tables — so a spec-only
     /// splice can never diverge from a full rebuild.
     ///
-    /// Pre-fix `seed_checked` had no authored-identity parameter; with a matching
-    /// content key it returned `Seed`, so the step-3 assertion below (an
-    /// `UnrepresentedAuthored` fallback) could not hold.
+    /// The guard keys on the assembled authored identity: a matching content
+    /// key alone does not return `Seed`, so the step-3 assertion below (an
+    /// `UnrepresentedAuthored` fallback) holds.
     #[test]
     #[ignore = "e2e tier: real I/O (db.lbug/fs); run via cargo test-e2e"]
     fn spec_only_delta_cannot_diverge_from_full_rebuild() {
@@ -1776,7 +1910,7 @@ mod e2e {
             "the full load must project exactly the assembled authored rows"
         );
         let full_counts = {
-            let db = Database::new(&full_path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(&full_path, fixture_db_config().read_only(true)).unwrap();
             row_counts(&db)
         };
         assert_eq!(full_counts.get("Requirement"), Some(&2));
@@ -1787,28 +1921,30 @@ mod e2e {
     }
 
     /// The recovery proof for
-    /// `requirements.requirement.freshness-fast-path-cannot-mask-divergence` (and
-    /// the observable completion of feedback-3): a re-anchored, agreeing
-    /// `Scan`-row pair cannot declare a DB that dropped an authored row fresh.
+    /// `requirements.requirement.freshness-fast-path-cannot-mask-divergence`: a
+    /// re-anchored, agreeing `Scan`-row pair cannot declare a DB that dropped an
+    /// authored row fresh.
     ///
     /// 1. A scratch project worktree carries an authored `Requirement` under
     ///    `apg/layers/**`; a hermetic scan builds `db.lbug` in sync with it.
-    /// 2. A durable commit through a live-session save re-anchors the DB's own
-    ///    `Scan` row to the current state — the pre-fix trap.
+    /// 2. A durable write completes inside its own invocation — under the
+    ///    blocking worktree lock it writes the node file, makes exactly one
+    ///    commit and projects into `db.lbug` — re-anchoring the DB's own `Scan`
+    ///    row to the current state: the trap the guard must catch.
     /// 3. Re-anchoring done, the authored row is dropped from `db.lbug` ONLY
     ///    (the tree still carries it), producing a DB the tree contradicts while
     ///    the re-anchored Scan row still names the current git state. The drop must
-    ///    FOLLOW the save: a routed session mutation re-projects the whole
-    ///    effective node set at admission, so an earlier drop would be healed.
+    ///    FOLLOW that write: each write re-projects the whole effective node set,
+    ///    so an earlier drop would be healed.
     /// 4. `is_fresh(apg_root)` is FALSE — the DB's ACTUAL authored digest is
     ///    compared to the on-disk tree, never to the refreshed Scan row — so the
     ///    next scan does NOT fast-path: it rebuilds and restores the row.
     ///
-    /// Pre-fix (before the authored/transient reconciliation) step 4's
-    /// `!is_fresh` assertion fails: the re-anchored, agreeing Scan-row pair made
-    /// the diverged DB look fresh and it was reused.
+    /// Without the authored/transient reconciliation, step 4's `!is_fresh`
+    /// assertion fails: the re-anchored, agreeing Scan-row pair would make the
+    /// diverged DB look fresh and it would be reused.
     #[test]
-    #[ignore = "e2e tier: real I/O (scratch repo/db.lbug/git/live-session process); run via cargo test-e2e"]
+    #[ignore = "e2e tier: real I/O (scratch repo/db.lbug/git); run via cargo test-e2e"]
     fn diverged_authored_rows_are_not_fast_pathed() {
         use apg::artifacts::ArtifactDb;
         use apg::testutil::{self, Repo};
@@ -1895,23 +2031,23 @@ mod e2e {
             "a scan carrying an authored row must be fresh"
         );
 
-        // 2. A durable commit through a live-session save re-anchors the DB's
-        //    own `Scan` row to the current (post-commit) state.
-        let home = repo.root.join("home");
-        let session = testutil::start_session_process(&wt, &home);
+        // 2. A durable write completes inside its own invocation: under the
+        //    blocking worktree lock it writes the node file, makes exactly one
+        //    commit and projects into `db.lbug`, then exits — re-anchoring the
+        //    DB's own `Scan` row to the current (post-commit) state. There is no
+        //    session to start, save or end.
         let add =
             testutil::ApgCommand::new(&["node", "add", "requirements", "requirement", "req2"])
                 .cwd(&wt)
-                .env("HOME", home.to_str().unwrap())
                 .output();
         assert!(
             add.status.success(),
-            "routed node add: {}",
+            "node add: {}",
             String::from_utf8_lossy(&add.stderr)
         );
         // Root `req2` under `req` (via `contains` decomposition) and drive it
-        // from the seeded Service, keeping the buffered model whole-model-valid
-        // at save (SPEC §8.1/§3.4).
+        // from the seeded Service, keeping the committed model whole-model-valid
+        // at every write (SPEC §8.1/§3.4).
         for edge in [
             &[
                 "edge",
@@ -1928,38 +2064,13 @@ mod e2e {
                 "requirements.requirement.req2",
             ][..],
         ] {
-            let out = testutil::ApgCommand::new(edge)
-                .cwd(&wt)
-                .env("HOME", home.to_str().unwrap())
-                .output();
+            let out = testutil::ApgCommand::new(edge).cwd(&wt).output();
             assert!(
                 out.status.success(),
-                "routed edge add {edge:?}: {}",
+                "edge add {edge:?}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        let save = testutil::spawn_apg(&["session", "save"], &wt);
-        assert!(
-            save.status.success(),
-            "session save: {}",
-            String::from_utf8_lossy(&save.stderr)
-        );
-        let end = testutil::spawn_apg(&["session", "end"], &wt);
-        assert!(
-            end.status.success(),
-            "session end: {}",
-            String::from_utf8_lossy(&end.stderr)
-        );
-        let coord = session.child.wait_with_output().unwrap();
-        assert!(
-            coord.status.success(),
-            "session process: {}",
-            String::from_utf8_lossy(&coord.stderr)
-        );
-        assert!(
-            !apg::session::live_session(&apg_root),
-            "the session must have released the DB"
-        );
 
         // The re-anchor landed: the DB's own Scan row names the post-commit
         // state — the pre-fix trap's fresh-looking recorded state.
@@ -1972,7 +2083,7 @@ mod e2e {
                 db_scan.content_key.clone()
             ),
             (state.sha.clone(), state.clean, state.content_key.clone()),
-            "the durability commit must leave the DB Scan row re-anchored to the current state"
+            "the durability write must leave the DB Scan row re-anchored to the current state"
         );
 
         // 3. Drop the authored `req` row from `db.lbug` ONLY — the tree still
@@ -1988,7 +2099,7 @@ mod e2e {
             );
             assert!(
                 db.has_node("requirements.requirement.req2"),
-                "the durability commit's row must survive the drop"
+                "the durability write's row must survive the drop"
             );
         }
         assert!(req_path.exists(), "the tree must still carry the row");
@@ -2016,15 +2127,15 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// The win-C spawn skip must not delete a skipped language's global module
-    /// scaffolding (feedback-100). The assembled graph is MISSING the skipped
-    /// language's pure-intermediate modules and every `Module -> Module`
-    /// hierarchy edge — exactly what a partial scan that skips that language
-    /// produces — yet the spliced DB must equal a full rebuild of the TRUE tree
-    /// (same node set incl. modules, per-rel-type Contains counts, the
-    /// UnresolvedTarget set, and the Scan row). Before the fix the splice
-    /// treated every seeded module as in scope and `DETACH DELETE`d the
-    /// scaffolding the assembled graph could not vouch for.
+    /// The spawn skip must not delete a skipped language's global module
+    /// scaffolding. The assembled graph is MISSING the skipped language's
+    /// pure-intermediate modules and every `Module -> Module` hierarchy edge —
+    /// exactly what a partial scan that skips that language produces — yet the
+    /// spliced DB must equal a full rebuild of the TRUE tree (same node set
+    /// incl. modules, per-rel-type Contains counts, the UnresolvedTarget set,
+    /// and the Scan row). Treating every seeded module as in scope would
+    /// `DETACH DELETE` the scaffolding the assembled graph could not vouch for;
+    /// the splice must keep it.
     #[test]
     #[ignore = "e2e tier: real I/O (db.lbug/fs); run via cargo test-e2e"]
     fn module_scaffolding_survives_a_partial_scan_that_skips_a_language() {
@@ -2083,8 +2194,7 @@ mod e2e {
         let expected_path = dir.join("expected.lbug");
         build_db(&expected_path, &multi_lang_new(&changed, &skipped));
         let expected = {
-            let db =
-                Database::new(&expected_path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(&expected_path, fixture_db_config().read_only(true)).unwrap();
             let snap = code_snapshot(&db);
             drop(db);
             snap
@@ -2100,15 +2210,14 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The DATABASE half of the partial-skip oracle (feedback-102): the win-B
-    /// assembly a partial scan produces — one language spawned, another
-    /// skipped — must carry the skipped language's global scaffolding —
-    /// pure-intermediate modules and every `Module -> Module` edge, which no
-    /// per-file fact unit carries — so a database built from it has the same
-    /// tables and rows as a full rebuild of the TRUE tree. The scaffolding must
-    /// be replayed from the store into that assembly. Before the fix the
-    /// assembled graph structurally could not carry it and the database
-    /// diverged.
+    /// The DATABASE half of the partial-skip oracle: the assembly a partial scan
+    /// produces — one language spawned, another skipped — must carry the
+    /// skipped language's global scaffolding — pure-intermediate modules and
+    /// every `Module -> Module` edge, which no per-file fact unit carries — so a
+    /// database built from it has the same tables and rows as a full rebuild of
+    /// the TRUE tree. The scaffolding must be replayed from the store into that
+    /// assembly; without the replay the assembled graph cannot carry it and the
+    /// database diverges.
     #[test]
     #[ignore = "e2e tier: real I/O (db.lbug/fs); run via cargo test-e2e"]
     fn partial_scan_export_matches_a_full_rebuild() {
@@ -2133,7 +2242,31 @@ mod e2e {
         );
         store.put(&frag, "/x", &cache_key).unwrap();
         let scaffolding = ModuleScaffolding::extract(&previous, Path::new("/x"));
-        store.put_scaffolding_all(&scaffolding, &cache_key).unwrap();
+        // The record is addressed by the digest of the file set this scan
+        // observed for each language. The skipped language's observed set is
+        // exactly its reused file; the spawned language's is its re-emitted one.
+        let observed: std::collections::BTreeMap<String, String> = [
+            ("csharp/Tests.cs".to_string(), "oid-skipped".to_string()),
+            ("go/changed.go".to_string(), "oid-changed".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let digests: std::collections::BTreeMap<String, String> = scaffolding
+            .keys()
+            .map(|lang| {
+                (
+                    lang.clone(),
+                    ModuleScaffolding::inputs_digest(lang, &observed),
+                )
+            })
+            .collect();
+        for (lang, record) in &scaffolding {
+            store
+                .put_scaffolding(lang, record, &cache_key, &digests[lang])
+                .unwrap();
+        }
+        // Commit the write round: the facade's reads see committed state only.
+        store.save_index().unwrap();
 
         // The win-B assembly: only the changed language re-emits facts; the
         // skipped file comes from the cache and its scaffolding from the store.
@@ -2153,6 +2286,7 @@ mod e2e {
                 git_sha: Some("newsha".into()),
                 git_clean: Some(true),
                 content_key: Some("newkey".into()),
+                modules: String::new(),
                 scanned_at: "2026-01-02T00:00:00Z".into(),
             },
             Record::LangSwitch {
@@ -2264,7 +2398,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// feedback-103: a **spawned** language's global `Module -> Module`
+    /// A **spawned** language's global `Module -> Module`
     /// scaffolding must reach the DATABASE even when its per-file facts are
     /// filtered to a target set. `partial_scan_export_matches_a_full_rebuild`
     /// covers the SKIPPED language (its scaffolding is replayed from the store);
@@ -2273,10 +2407,10 @@ mod e2e {
     /// stream. The condition is Java's: a multi-package tree (`pkg`, `pkg.a`
     /// unchanged, `pkg.b` changed, `pkg.c` unchanged) where the targeted scan
     /// re-emits only `pkg.b`'s per-file facts, yet the walk covers every package.
-    /// The fixed scanner emits the global package hierarchy for every walked
-    /// package; before the fix it emitted only the target package's, so the
-    /// assembled graph lacked `pkg -> pkg.a` while Java was not in
-    /// `skipped_langs`, and the database diverged from a full rebuild.
+    /// The scanner emits the global package hierarchy for every walked package;
+    /// emitting only the target package's would leave the assembled graph
+    /// without `pkg -> pkg.a` while Java is not in `skipped_langs`, and the
+    /// database would diverge from a full rebuild.
     #[test]
     #[ignore = "e2e tier: real I/O (db.lbug/fs); run via cargo test-e2e"]
     fn java_targeted_scan_scaffolding_reaches_the_export() {
@@ -2301,6 +2435,7 @@ mod e2e {
             let frag = FileFragment::from_graph(&reference, abs, rel, oid, "java");
             store.put(&frag, "/x", &cache_key).unwrap();
         }
+        store.save_index().unwrap();
         // Deliberately NO stored scaffolding: pass 2b only replays for a SKIPPED
         // language, and `skipped_langs` below is empty.
 
@@ -2381,6 +2516,7 @@ mod e2e {
             git_sha: Some("newsha".into()),
             git_clean: Some(true),
             content_key: Some("newkey".into()),
+            modules: String::new(),
             scanned_at: "2026-01-02T00:00:00Z".into(),
         };
 
@@ -2803,14 +2939,12 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// phase-04 task-22 — the splice applies its delta in a BOUNDED number
-    /// of DML statements that does NOT grow with the delta's node/edge
-    /// count, while equivalence to a full rebuild is NOT weakened. The
-    /// pre-fix per-row implementation issued one statement per node and per
-    /// edge (`plan.note-87`: ~82 298 on the jgrapht scenario), so it fails
-    /// the bound; the batched implementation reports a small constant, and
-    /// the existing enumerated splice equivalence + rollback oracles stay
-    /// green beside it.
+    /// The splice applies its delta in a BOUNDED number of DML statements that
+    /// does NOT grow with the delta's node/edge count, while equivalence to a
+    /// full rebuild is NOT weakened. A per-row implementation would issue one
+    /// statement per node and per edge (~82 298 on the jgrapht scenario), so it
+    /// fails the bound; the batched implementation reports a small constant, and
+    /// the enumerated splice equivalence + rollback oracles stay green beside it.
     #[test]
     #[ignore = "e2e tier: real I/O (db.lbug/fs); run via cargo test-e2e"]
     fn batched_dml_statement_count_is_bounded_and_size_independent() {
@@ -2888,7 +3022,7 @@ mod e2e {
         );
     }
 
-    /// feedback-90 — the incoming-edge invariant. A body-only change to a
+    /// The incoming-edge invariant. A body-only change to a
     /// widely-referenced unit whose CALLERS ARE NOT re-emitted must keep every
     /// incoming Calls/Uses edge from those callers (the persisting FQN is
     /// UPSERTed, never DETACH DELETEd); a removed FQN disappears and leaves no
@@ -3146,7 +3280,7 @@ mod e2e {
 
     /// The DATABASE leg: the published `db.lbug` equals a full rebuild's (both
     /// are the same assembled graph loaded whole), and its single `Scan` row
-    /// records the delta's `ScanRow` (feedback-91).
+    /// records the delta's `ScanRow`.
     #[test]
     #[ignore = "e2e tier: real I/O (db.lbug/fs); run via cargo test-e2e"]
     fn published_database_equals_a_full_rebuild() {
@@ -3184,14 +3318,13 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// feedback-118 (phase-03 task-2): an ADD is the mirror of a removal. A
-    /// scan that adds a NEW FILE to an existing package AND a NEW PACKAGE (a
-    /// Module absent from the seed) must land exactly what a full rebuild
-    /// lands. The previous revision gated the module re-decide on the SEED
-    /// subtree (`reached`), so a module absent from the seed was never
-    /// inserted and the `Contains` edges a SEEDED module authors to the added
-    /// children (`Module -> File`, `Module -> Module`) were silently skipped —
-    /// the spliced DB then missed a `Module` row and `Contains` rels a full
+    /// An ADD is the mirror of a removal. A scan that adds a NEW FILE to an
+    /// existing package AND a NEW PACKAGE (a Module absent from the seed) must
+    /// land exactly what a full rebuild lands. Gating the module re-decide on
+    /// the SEED subtree (`reached`) would leave a module absent from the seed
+    /// uninserted and silently skip the `Contains` edges a SEEDED module authors
+    /// to the added children (`Module -> File`, `Module -> Module`) — the
+    /// spliced DB would then miss a `Module` row and `Contains` rels a full
     /// rebuild keeps (`domain.constraint.db-splice-equivalence`).
     #[test]
     #[ignore = "e2e tier: real I/O (db.lbug/fs); run via cargo test-e2e"]
@@ -3319,8 +3452,7 @@ mod e2e {
         // The full structural set oracle (the Module set included).
         let spliced = code_snapshot(&seeded.db);
         let expected = {
-            let db =
-                Database::new(&expected_path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(&expected_path, fixture_db_config().read_only(true)).unwrap();
             let snap = code_snapshot(&db);
             drop(db);
             snap
@@ -3347,7 +3479,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// schema-alignment phase-03 task-17: a spliced incremental scan carries
+    /// A spliced incremental scan carries
     /// exactly the tier-4 `Agent` row set a full rebuild produces — a persisting
     /// definition re-emitted with a changed span, a removed definition gone, and
     /// a new definition added — in the database's `Agent` table.
@@ -3413,17 +3545,17 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Phase-01 task-2 / phase-06 task-2 (e2e): the SPLICE realization matrix
+    /// The SPLICE realization matrix
     /// for a ROOT crate and a NESTED non-root cargo package. A planned `File`,
     /// `Struct` and `Function` each declared at its own FQN must be REALIZED by
     /// the next incremental splice — the
     /// seeded placeholder replaced by the scanned declaration: `status` cleared,
     /// the location filled, and the FQN kept. The location-less planned `Module`
-    /// (SPEC §4) realizes through the Phase-7 seed-row heal
-    /// (plan.phase-07.task-4): the assembled graph holds the real declaration
-    /// and the heal upserts the seed row, so it too clears its status — while a
+    /// (SPEC §4) realizes through the seed-row heal: the assembled graph holds
+    /// the real declaration and the heal upserts the seed row, so it too clears
+    /// its status — while a
     /// planned Module with NO code keeps its row and `planned` status verbatim
-    /// under the Phase-4 exclusion gate
+    /// under the exclusion gate
     /// (`requirements.requirement.still-planned-node-keeps-node-and-edges`).
     ///
     /// The nested package sits at `src/agentlib` with cargo PACKAGE name
@@ -3478,7 +3610,7 @@ mod e2e {
                      n.path AS path, n.start_line AS sl, n.end_line AS el"
                 ),
             };
-            let db = Database::new(db_path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(db_path, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             let (_, rows) = query_rows(&conn, &query).unwrap();
             let row = rows.into_iter().next();
@@ -3716,7 +3848,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Phase-03 task-1 (e2e): the INCIDENT-EDGE realization matrix. Every
+    /// The INCIDENT-EDGE realization matrix. Every
     /// FQN-keyed edge family incident to a planned Implementation node must
     /// still resolve at that FQN after the incremental splice:
     ///
@@ -3733,20 +3865,21 @@ mod e2e {
     /// post-splice miss is a DROP, never a fixture that never authored it) and
     /// after: every kind's node is realized (`status: planned` cleared) — the
     /// located kinds through the path-based selection, the location-less Module
-    /// through the Phase-7 seed-row heal once the assembled graph holds the real
+    /// through the seed-row heal once the assembled graph holds the real
     /// declaration — so each family must resolve to the REAL node, never to a
     /// leftover placeholder.
     /// The kept-vs-dropped verdict is printed per family per kind; a dropping
-    /// family fails with the whole matrix in the panic message, so the Phase-3
-    /// source tasks (filter_task_ops / finalize_graph) decide what to fix from
-    /// evidence rather than suspicion.
+    /// family fails with the whole matrix in the panic message, so the
+    /// filter_task_ops / finalize_graph seam decides what to fix from evidence
+    /// rather than suspicion.
     ///
     /// The transient plan rows are authored through the candidate binary's
     /// `apg plan add` surface (which projects them into the branch DB exactly as
     /// an agent authoring the plan would); the durable Component/Note rows are
     /// written under `apg/layers/` and projected through the same
-    /// `artifacts::reingest_layers` seam the session's admission path uses — a
-    /// whole-model `session save` is out of scope here, and the fixture's
+    /// `artifacts::reingest_layers` seam the write-through path uses — this
+    /// fixture applies the whole model directly rather than through a node
+    /// invocation, and the fixture's
     /// authored rows are byte-identical to the scan's own `ingest_tree`
     /// records.
     ///
@@ -3776,7 +3909,7 @@ mod e2e {
 
         /// `count(*)` over `query` on the DB at `db_path`, read-only.
         fn count_rows(db_path: &Path, query: &str) -> i64 {
-            let db = Database::new(db_path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(db_path, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             let (_, rows) = query_rows(&conn, query).unwrap();
             let n = rows
@@ -3926,7 +4059,8 @@ mod e2e {
 
         // --- Author the durable incident families against the same planned
         // FQNs: a Component `implemented-by` each kind and a Note `details`
-        // each kind, projected through the session's own reingest seam.
+        // each kind, projected through the same reingest seam the write-through
+        // path uses.
         let solution = apg::layers::NodeFile {
             layer: "solution".into(),
             node_type: "component".into(),
@@ -4172,7 +4306,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Phase-04 task-3 (e2e): a still-planned node the graph never realizes is
+    /// A still-planned node the graph never realizes is
     /// not touched by EITHER build path. A planned `Module` at an FQN with no
     /// code anywhere (`rust.never-landed.ghost`) holds every incident
     /// family — `Language —Contains→ Module`, `Task —ModuleCreate→ Module`,
@@ -4194,12 +4328,12 @@ mod e2e {
     /// proving the still-planned exclusion did not overreach into the
     /// location-based kinds.
     ///
-    /// Phase-7 task-4 landed the seed-row heal: a planned `Module` whose code
-    /// DOES land now realizes (the assembled graph holds the real declaration),
-    /// so the landing FQN here stays a `Function` (a located kind) to keep this
-    /// test's subject — a Module NO code ever realizes — unambiguous. THIS
-    /// test's no-code still-planned Module assertion stays asserted verbatim
-    /// and is never weakened by the heal.
+    /// The seed-row heal realizes a planned `Module` whose code DOES land (the
+    /// assembled graph holds the real declaration), so the landing FQN here
+    /// stays a `Function` (a located kind) to keep this test's subject — a
+    /// Module NO code ever realizes — unambiguous. THIS test's no-code
+    /// still-planned Module assertion stays asserted verbatim and is never
+    /// weakened by the heal.
     ///
     /// Scratch /tmp repo + candidate binary only
     /// (`global.constraint.no-real-project-test`); a real rust-frontend build +
@@ -4222,7 +4356,7 @@ mod e2e {
 
         /// `count(*)` over `query` on the DB at `db_path`, read-only.
         fn count_rows(db_path: &Path, query: &str) -> i64 {
-            let db = Database::new(db_path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(db_path, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             let (_, rows) = query_rows(&conn, query).unwrap();
             let n = rows
@@ -4242,7 +4376,7 @@ mod e2e {
         /// every family incident to the FQN is in the snapshot — including one
         /// the fixture does not explicitly assert.
         fn snapshot(db_path: &Path, fqn: &str) -> Vec<String> {
-            let db = Database::new(db_path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(db_path, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             let mut out = Vec::new();
             for (tag, query) in [
@@ -4403,7 +4537,7 @@ mod e2e {
 
         // --- Author the durable incident families against the same FQN: a
         // Component `implemented-by` and a Note `details`, projected through
-        // the session's own reingest seam.
+        // the same reingest seam the write-through path uses.
         let solution = apg::layers::NodeFile {
             layer: "solution".into(),
             node_type: "component".into(),
@@ -4586,7 +4720,7 @@ mod e2e {
         // --- The same splice must still realize the landed LOCATED FQN: the
         // planned placeholder is gone, the real node keeps the FQN with its
         // status cleared and its location filled.
-        let db = Database::new(&db_path, SystemConfig::default().read_only(true)).unwrap();
+        let db = Database::new(&db_path, fixture_db_config().read_only(true)).unwrap();
         let conn = Connection::new(&db).unwrap();
         let (_, rows) = query_rows(
             &conn,
@@ -4628,17 +4762,17 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Phase-07 task-5 (e2e): the SPLICE-side seed-row heal — the assembled
+    /// The SPLICE-side seed-row heal — the assembled
     /// graph holds the real declaration in a NON-target file, and the splice
     /// realizes the planned seed row anyway.
     ///
-    /// The heal arm (`rust.apg.splice.apply.apply`, phase-07 task-4) selects a
+    /// The heal arm (`rust.apg.splice.apply.apply`) selects a
     /// seeded `status: planned` row by FQN when the assembled graph carries the
     /// REAL declaration at that FQN (`assembled_real` plus a filled location for
     /// the located kinds); the path-based selection can never reach a
     /// location-less placeholder, so this is the only arm that can heal one. A
     /// still-planned FQN with no code keeps its row and every incident edge
-    /// under the Phase-4 exclusion gate
+    /// under the exclusion gate
     /// (`requirements.requirement.still-planned-node-keeps-node-and-edges`), and
     /// a FQN the assembled graph lacks entirely is left to `removed_fqns` —
     /// which never deletes a `planned` row either (`db_code_label` excludes the
@@ -4652,7 +4786,7 @@ mod e2e {
     /// through the normal path-based selection; and a sibling worktree that
     /// warms the shared facts first leaves THIS worktree's seed DB on the
     /// previous content key, which `splice::seed_checked` refuses (StaleSeed) in
-    /// favour of the full-load assembly (the realization task-2's matrix pins).
+    /// favour of the full-load assembly (the realization matrix pins).
     /// The heal is therefore the legacy-seed defense-in-depth arm, and its exact
     /// input is constructed over a real scratch `db.lbug` with the same
     /// `build_db`/`seed`/`apply`/`publish` machinery every other splice e2e
@@ -4710,7 +4844,7 @@ mod e2e {
                      n.path AS path, n.start_line AS sl, n.end_line AS el"
                 ),
             };
-            let db = Database::new(db_path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(db_path, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             let (_, rows) = query_rows(&conn, &query).unwrap();
             let row = rows.into_iter().next();
@@ -4724,7 +4858,7 @@ mod e2e {
         /// family incident to the FQN is in the snapshot — including one the
         /// fixture does not explicitly assert.
         fn snapshot(db_path: &Path, label: &str, fqn: &str) -> Vec<String> {
-            let db = Database::new(db_path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(db_path, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             let mut out = Vec::new();
             for (tag, query) in [
@@ -5061,7 +5195,7 @@ mod e2e {
 
         // The healed rows keep their FQN-keyed `Contains` edges (the heal is an
         // in-place upsert, and the delta re-emits the assembled `Contains`).
-        let db = Database::new(&seeded.temp_path, SystemConfig::default().read_only(true)).unwrap();
+        let db = Database::new(&seeded.temp_path, fixture_db_config().read_only(true)).unwrap();
         let conn = Connection::new(&db).unwrap();
         for matched in [
             format!(
@@ -5145,7 +5279,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Task-55 (e2e): a re-scan SPLICE keeps a program Struct's Struct-to-File
+    /// A re-scan SPLICE keeps a program Struct's Struct-to-File
     /// `copy` Uses edge to a statement-only copybook. `lib/STMTS.cpy` holds
     /// procedure statements only (no declarations), so `CODE_REL_PAIRS` must
     /// admit the Struct→File pair for the edge to survive the splice. Both
@@ -5325,7 +5459,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Task 8.14 (e2e): a program Struct's Struct-to-File `copy` Uses edge to
+    /// A program Struct's Struct-to-File `copy` Uses edge to
     /// a statement-only copybook survives the cached-fact reassembly: a
     /// spec-only delta skips the cobol frontend, the splice guard refuses, and
     /// the full-load fallback (`ingest_with_reuse` → `splice_cached`) restores
@@ -5430,7 +5564,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Task 8.13 (e2e): SQL Uses-edge `kind` properties survive a splice
+    /// SQL Uses-edge `kind` properties survive a splice
     /// re-scan and the warm cached-fact reassembly (`splice_cached` behind a
     /// missing seed db.lbug), each equal to the full scan and a `--force`
     /// rebuild; and a property-less Rust Uses edge stores exactly `"{}"`
@@ -5592,7 +5726,7 @@ mod e2e {
         }
     }
 
-    /// Phase-01 task-13 (e2e): the CROSS-CUT reference lifecycle. A delta scan
+    /// The CROSS-CUT reference lifecycle. A delta scan
     /// re-emits only the changed crate, so a re-emitted unit's call to a symbol
     /// that lives only in the seeded (unchanged) crate is emitted by the
     /// frontend as a `Calls`/`UnresolvedCall` naming the target's canonical FQN.
@@ -5917,7 +6051,7 @@ mod e2e {
             .unwrap();
         publish(seeded).unwrap();
 
-        let db = Database::new(&prev_path, SystemConfig::default().read_only(true)).unwrap();
+        let db = Database::new(&prev_path, fixture_db_config().read_only(true)).unwrap();
         let conn = Connection::new(&db).unwrap();
         let (names, rows) = query_rows(
             &conn,
@@ -5989,7 +6123,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Phase-01 task-14 (e2e): an UNCHANGED authored spec that targets
+    /// An UNCHANGED authored spec that targets
     /// SEED-ONLY code must survive the target-only delta splice, with no full
     /// load.
     ///
@@ -6379,7 +6513,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Phase-03 task-1 (e2e): applying a **target-only** delta graph to a
+    /// Applying a **target-only** delta graph to a
     /// seeded copy must equal a full rebuild of the same tree **row by row on
     /// every table** — every code, authored and transient node table and every
     /// rel table, a lost or duplicated row included.
@@ -6407,7 +6541,7 @@ mod e2e {
         /// duplicated row fails; the cells are the table's full property tuple
         /// in a stable (sorted) column order — never the internal storage id.
         fn every_table_snapshot(path: &Path) -> BTreeMap<String, usize> {
-            let db = Database::new(path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(path, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             let (names, tables) =
                 query_rows(&conn, "CALL show_tables() RETURN name, type").unwrap();
@@ -6825,7 +6959,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Phase-03 task-8 (e2e): the module re-decide gate (`fully_reached`). A
+    /// The module re-decide gate (`fully_reached`). A
     /// seeded Module whose file subtree is only PARTIALLY re-emitted keeps its
     /// seed row and every outgoing `Module -> File` / `Module -> Module`
     /// `Contains` rel: re-emitting one child file must merge additively, never
@@ -6839,7 +6973,7 @@ mod e2e {
         /// The `Contains` rows of a DB file opened read-only, as
         /// `(parent_fqn, child_fqn)`.
         fn contains_rows(path: &Path) -> BTreeSet<(String, String)> {
-            let db = Database::new(path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(path, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             let (_, rows) = query_rows(
                 &conn,
@@ -7068,7 +7202,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Phase-03 task-6 (e2e): a DELETED agent definition on a one-file delta
+    /// A DELETED agent definition on a one-file delta
     /// rescan must publish the same graph a full rebuild does, once the
     /// full-load fallback re-assembles the full graph.
     ///
@@ -7356,7 +7490,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Phase-04 task-5 (e2e): the SEED-SIDE unresolved lifecycle.
+    /// The SEED-SIDE unresolved lifecycle.
     ///
     /// The splice copies the previous scan's `db.lbug` whole and applies the
     /// target-only delta as DML. An UNCHANGED file the delta never re-emits
@@ -7378,7 +7512,7 @@ mod e2e {
     ///   keeping its `UnresolvedTarget` row;
     /// * the delta graph carries NO unresolved reference and no `b.go` row, so
     ///   every flipped edge above is SEED-resident, never delta-emitted — the
-    ///   delta-emitted case is phase-1's
+    ///   delta-emitted case is covered by
     ///   `delta_cross_cut_reference_publishes_a_resolved_calls_edge`.
     ///
     /// Real `db.lbug` files (seed copy → DML → publish) are real I/O, so this is
@@ -7547,7 +7681,7 @@ mod e2e {
 
         // The published DB: the seed-resident edges flipped, the GC removed the
         // now-real targets' rows, and the two controls survived.
-        let db = Database::new(&prev_path, SystemConfig::default().read_only(true)).unwrap();
+        let db = Database::new(&prev_path, fixture_db_config().read_only(true)).unwrap();
         let conn = Connection::new(&db).unwrap();
 
         let (names, rows) = query_rows(
@@ -7634,7 +7768,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// csharp-projects task-26: a namespace-less csharp file's `Language ⊃
+    /// A namespace-less csharp file's `Language ⊃
     /// File` rel loads, survives a reuse splice that takes the file's unit from
     /// the FactStore, and never goes stale when a file gains or loses its
     /// namespace — each spliced DB equals a full rebuild of the same tree.
@@ -7682,6 +7816,7 @@ mod e2e {
                 )
                 .unwrap();
         }
+        store.save_index().unwrap();
 
         // Seeds the v1 DB, splices the target-only spool + the reused unit, and
         // proves the published DB equals a full rebuild of the new tree.
@@ -7786,10 +7921,10 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Task 8.22: `function ps1.C` in `f/b.ps1` holds `ps.f.b.ps1.ps1.C`;
-    /// the new `f/b.ps1.ps1` declares `class C`, so the FQN becomes a Struct
-    /// and the function re-renders to its `//f/b.ps1` form. The splice must
-    /// drop the old Function row (the pre-task-21 splice kept it).
+    /// `function ps1.C` in `f/b.ps1` holds `ps.f.b.ps1.ps1.C`; the new
+    /// `f/b.ps1.ps1` declares `class C`, so the FQN becomes a Struct and the
+    /// function re-renders to its `//f/b.ps1` form. The splice must drop the old
+    /// Function row.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch repo, spawned apg/psfrontend, db.lbug); run via cargo test-e2e"]
     fn ps_function_to_struct_label_change_splices_like_a_full_rebuild() {
@@ -7803,10 +7938,9 @@ mod e2e {
         );
     }
 
-    /// Task 8.22: script `s/b.ps1` is Struct `ps.s.b.ps1`; a `.ps1` in the new
-    /// directory `s.b.ps1/` renders directory Module `ps.s.b.ps1`, and the
-    /// script Struct takes its unique `//` form. The splice must drop the old
-    /// Struct row (the pre-task-21 splice kept it).
+    /// Script `s/b.ps1` is Struct `ps.s.b.ps1`; a `.ps1` in the new directory
+    /// `s.b.ps1/` renders directory Module `ps.s.b.ps1`, and the script Struct
+    /// takes its unique `//` form. The splice must drop the old Struct row.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch repo, spawned apg/psfrontend, db.lbug); run via cargo test-e2e"]
     fn ps_struct_to_module_label_change_splices_like_a_full_rebuild() {
@@ -7818,5 +7952,1574 @@ mod e2e {
             "Struct",
             "Module",
         );
+    }
+
+    /// The delta re-emits a target file whose function was
+    /// RENAMED AWAY, so a CACHED (non-re-emitted) unit's `Calls` edge names a
+    /// vanished FQN. The splice closes the graph: the vanished node is detached
+    /// with its incoming edge, no `UnresolvedTarget` is fabricated for it, and
+    /// the cached unit's LIVE unresolved-target edge survives.
+    #[test]
+    #[ignore = "e2e tier: real I/O (db.lbug/fs); run via cargo test-e2e"]
+    fn cached_edge_to_a_renamed_away_fqn_is_dropped_without_a_fabricated_target() {
+        let dir = scratch("renamed-away-edge");
+        let prev_path = dir.join("db.lbug");
+        let a = "/x/a.go".to_string();
+        let b = "/x/b.go".to_string();
+
+        let module = || Node {
+            kind: NodeKind::Module,
+            ..Node::default()
+        };
+        let target = |cat: &str| Node {
+            kind: NodeKind::UnresolvedTarget,
+            category: Some(cat.to_string()),
+            ..Node::default()
+        };
+
+        // prev: a.go declares `m.A.f`; b.go's unit calls it and also references
+        // a live external target.
+        let mut prev = Graph::default();
+        prev.nodes.insert("m".into(), module());
+        prev.nodes
+            .insert(a.clone(), located(NodeKind::File, &a, 1, 80));
+        prev.nodes
+            .insert(b.clone(), located(NodeKind::File, &b, 1, 40));
+        prev.nodes
+            .insert("m.A".into(), located(NodeKind::Struct, &a, 1, 50));
+        prev.nodes
+            .insert("m.A.f".into(), located(NodeKind::Function, &a, 2, 20));
+        prev.nodes
+            .insert("m.B.g".into(), located(NodeKind::Function, &b, 2, 30));
+        prev.nodes.insert("ext.Keep".into(), target("stdlib"));
+        prev.contains.insert(("m".into(), a.clone()));
+        prev.contains.insert(("m".into(), b.clone()));
+        prev.contains.insert((a.clone(), "m.A".into()));
+        prev.contains.insert((a.clone(), "m.A.f".into()));
+        prev.contains.insert(("m.A".into(), "m.A.f".into()));
+        prev.contains.insert((b.clone(), "m.B.g".into()));
+        prev.calls.insert(("m.B.g".into(), "m.A.f".into()));
+        prev.unresolved_calls
+            .insert(("m.B.g".into(), "ext.Keep".into(), String::new()));
+        prev.nodes.insert(
+            SCAN_HEAD.into(),
+            scan_node("oldsha", "oldkey", "2026-01-01T00:00:00Z"),
+        );
+        build_db(&prev_path, &prev);
+
+        // The delta re-emits ONLY a.go: `m.A.f` is renamed `m.A.f2`, so the old
+        // FQN vanishes while b.go stays a cached, non-re-emitted unit holding
+        // the old `m.B.g -> m.A.f` edge in the seed.
+        let mut new = Graph::default();
+        new.nodes.insert("m".into(), module());
+        new.nodes
+            .insert(a.clone(), located(NodeKind::File, &a, 1, 90));
+        new.nodes
+            .insert("m.A".into(), located(NodeKind::Struct, &a, 1, 55));
+        new.nodes
+            .insert("m.A.f2".into(), located(NodeKind::Function, &a, 2, 22));
+        new.contains.insert(("m".into(), a.clone()));
+        new.contains.insert((a.clone(), "m.A".into()));
+        new.contains.insert((a.clone(), "m.A.f2".into()));
+        new.contains.insert(("m.A".into(), "m.A.f2".into()));
+        new.nodes.insert(
+            SCAN_HEAD.into(),
+            scan_node("newsha", "newkey", "2026-01-02T00:00:00Z"),
+        );
+
+        let seeded = seed_or_panic(&prev_path);
+        let targets: BTreeSet<String> = [a.clone()].into_iter().collect();
+        let removed: BTreeSet<String> = BTreeSet::new();
+        seeded
+            .apply(&SpliceDelta {
+                graph: &new,
+                targets: &targets,
+                removed_fqns: &removed,
+                scan: ScanRow {
+                    git_sha: Some("newsha".into()),
+                    git_clean: Some(true),
+                    content_key: Some("newkey".into()),
+                    scanned_at: "2026-01-02T00:00:00Z".into(),
+                },
+            })
+            .unwrap();
+
+        let conn = Connection::new(&seeded.db).unwrap();
+        let count = |query: &str| -> i64 {
+            let (_, rows) = query_rows(&conn, query).unwrap();
+            rows.first()
+                .and_then(|r| r.first())
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(-1)
+        };
+        // The renamed-away FQN is gone from both node and edge space...
+        assert_eq!(
+            count("MATCH (n:Function) WHERE n.fqn = 'm.A.f' RETURN count(*)"),
+            0,
+            "the renamed-away function is gone"
+        );
+        assert_eq!(
+            count("MATCH (n:Function) WHERE n.fqn = 'm.A.f2' RETURN count(*)"),
+            1,
+            "the renamed function landed"
+        );
+        for table in [
+            "Contains",
+            "Calls",
+            "Uses",
+            "UnresolvedCall",
+            "UnresolvedUse",
+        ] {
+            assert_eq!(
+                count(&format!(
+                    "MATCH (a)-[:{table}]->(b) WHERE a.fqn = 'm.A.f' \
+                     OR b.fqn = 'm.A.f' RETURN count(*)"
+                )),
+                0,
+                "no {table} edge names the renamed-away FQN"
+            );
+        }
+        // ...and no UnresolvedTarget was fabricated for it.
+        assert_eq!(
+            count("MATCH (n:UnresolvedTarget) WHERE n.fqn = 'm.A.f' RETURN count(*)"),
+            0,
+            "a vanished real FQN is never recycled into an unresolved target"
+        );
+        // The cached unit's live unresolved-target edge survives.
+        assert_eq!(
+            count(
+                "MATCH (a:Function)-[:UnresolvedCall]->(u:UnresolvedTarget) \
+                 WHERE a.fqn = 'm.B.g' AND u.fqn = 'ext.Keep' RETURN count(*)"
+            ),
+            1,
+            "the cached unit's live unresolved-target edge survives"
+        );
+        assert_eq!(
+            count("MATCH (n:UnresolvedTarget) WHERE n.fqn = 'ext.Keep' RETURN count(*)"),
+            1,
+            "the live unresolved target row survives"
+        );
+
+        // The closed-graph invariant: every surviving edge endpoint is a real
+        // node or a live unresolved target.
+        let mut live: BTreeSet<String> = BTreeSet::new();
+        for label in [
+            "Language",
+            "Module",
+            "File",
+            "Struct",
+            "Function",
+            "Agent",
+            "UnresolvedTarget",
+        ] {
+            let (_, rows) = query_rows(&conn, &format!("MATCH (n:{label}) RETURN n.fqn")).unwrap();
+            live.extend(rows.into_iter().map(|r| cell(&r, 0)));
+        }
+        for table in [
+            "Contains",
+            "Calls",
+            "Uses",
+            "UnresolvedCall",
+            "UnresolvedUse",
+        ] {
+            let (_, rows) = query_rows(
+                &conn,
+                &format!("MATCH (a)-[:{table}]->(b) RETURN a.fqn, b.fqn"),
+            )
+            .unwrap();
+            for row in rows {
+                for i in [0, 1] {
+                    let endpoint = cell(&row, i);
+                    assert!(
+                        live.contains(&endpoint),
+                        "a {table} edge has a dangling endpoint {endpoint:?}: {live:?}"
+                    );
+                }
+            }
+        }
+
+        let temp = seeded.temp_path.clone();
+        drop(conn);
+        drop(seeded);
+        std::fs::remove_file(&temp).ok();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `SeedFallback::UnrepresentedAuthored`
+    /// full-load fallback must publish the TREE's authored/transient rows —
+    /// `seed_authored_identity(db) == tree_authored_identity(apg_root)` — and
+    /// leave the worktree mutable.
+    ///
+    /// The failure this pins: after a source commit and a plain `apg scan` that
+    /// lands on the full-load fallback, the NEXT bookkeeping mutation is refused
+    /// with `differing: authored digest` at a matching HEAD, while a
+    /// `--force` rebuild clears it. The fixture reproduces the failure's
+    /// observed order: a plan mutation plus a durable authored row the last scan
+    /// never saw, then a source commit, then a plain `apg scan`. The scratch
+    /// `/tmp` project worktree carries real Go code, one `.opencode/agents/`
+    /// definition, durable Components whose `implemented-by` and a Note's
+    /// `details` name a real Function, and a branch-local plan with two
+    /// assigned tasks, a real-code `function modify`, and a planned `function
+    /// create`.
+    ///
+    /// The mechanism the fallback fails on is an ASSEMBLY GAP: the full-load
+    /// fallback rebuilds the database from the target spool plus the shared
+    /// fact store's cached facts, and the store's documented cache-miss path
+    /// (its units reclaimed for a worktree whose registered root is no longer a
+    /// live checkout — the H3 shared-store class) leaves an UNCHANGED file with
+    /// no cached facts. Its code nodes and the authored→code edges naming them
+    /// then vanish from the published DB, so `tree_authored_identity` cannot
+    /// reconcile the orphaned `implemented-by` (spec drift) and the freshness
+    /// check reports `authored digest`; `--force` re-runs every frontend and
+    /// recovers. The splice path keeps the seed's code, so the failure tracks
+    /// the fallback.
+    ///
+    /// Mechanism-agnostic in its verdict — the oracle captures the fallback DB's
+    /// digest, the TREE digest (an `Err` names the lost code ref), the
+    /// freshness verdict, then a `--force` rebuild's digest and ROW SET, and
+    /// prints the diverging authored/transient rows (the digest functions fold
+    /// only a value) plus the fallback DB's plan rows against the plan JSONL.
+    /// The oracle fails on an assembly gap in the fallback and passes once the
+    /// fallback assembly carries the tree's authored/transient rows.
+    ///
+    /// Scratch `/tmp` repo + candidate binary only
+    /// (`global.constraint.no-real-project-test`); a real Go frontend scan, real
+    /// `db.lbug` files and a real git checkout are real I/O, so this is
+    /// `#[ignore]`d e2e (`global.constraint.test-tier-boundaries`).
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/go frontend/db.lbug/git); run via cargo test-e2e"]
+    fn full_load_fallback_publishes_the_tree_authored_digest() {
+        use apg::schema::Record;
+        use apg::testutil::{ApgCommand, Repo, wt_commit_paths};
+
+        const PROJECT: &str = "adf";
+        /// The real Function the authored edges and the task's `modify` name
+        /// (`go.mod` module `scratch`, package `b`).
+        const TARGET: &str = "go.scratch/b.Foo";
+        /// The plan's planned `creates` target.
+        const PLANNED: &str = "go.scratch/a.New";
+        const COMPONENT: &str = "solution.component.foo-cmp";
+        const AGENT: &str = "agent.implementer";
+        const TASK1: &str = "adf/plan.phase-01.task-1";
+        const TASK2: &str = "adf/plan.phase-01.task-2";
+
+        /// One `apg` invocation in `dir` with an isolated `HOME`; fails loudly on
+        /// a non-zero exit.
+        fn apg_cli(dir: &Path, home: &str, args: &[&str]) -> std::process::Output {
+            let out = ApgCommand::new(args).cwd(dir).env("HOME", home).output();
+            assert!(
+                out.status.success(),
+                "{args:?} in {}: {}{}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        }
+
+        /// `apg scan .` (plus `extra`) in `dir`; returns its stderr log (the
+        /// `[scan]`/`[load]` decision lines).
+        fn scan_log(dir: &Path, home: &str, extra: &[&str]) -> String {
+            let mut args = vec!["scan", "."];
+            args.extend_from_slice(extra);
+            String::from_utf8_lossy(&apg_cli(dir, home, &args).stderr).into_owned()
+        }
+
+        /// The JSON rows of one `apg query`.
+        fn query_json(dir: &Path, home: &str, cypher: &str) -> Vec<serde_json::Value> {
+            let out = apg_cli(dir, home, &["query", "--json", cypher]);
+            serde_json::from_slice(&out.stdout).expect("json rows")
+        }
+
+        let repo = Repo::new("authored-digest-fallback");
+        // The project worktree (`apg/.worktrees/<project>` on branch `<project>`)
+        // is what gives `apg plan done` its membership context.
+        let wt = repo.start_project(PROJECT);
+        let apg_root = repo.project_apg_root(PROJECT);
+        let home = sibling_home(&repo, "authored-digest-fallback");
+        let home_s = home.to_str().unwrap().to_string();
+
+        let write = |rel: &str, content: &str| {
+            let path = wt.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+        };
+        write("go.mod", "module scratch\n\ngo 1.21\n");
+        write(
+            "a/a.go",
+            "package a\n\n// Leaf is the edited leaf.\nfunc Leaf() int { return 1 }\n",
+        );
+        write(
+            "b/b.go",
+            "package b\n\n// Foo is the untouched seed-only target.\nfunc Foo() int { return 2 }\n",
+        );
+        write(
+            ".opencode/agents/implementer.md",
+            "# Implementer\n\nCore implementation.\n",
+        );
+
+        // The unchanged durable spec: an implementation-layer Note `details`
+        // and a solution Component `implemented-by`, both onto the real
+        // `b.Foo`. Code endpoints have no node file, so each edge carries only
+        // its spec-side half.
+        let mut note = apg::testutil::node("implementation", "note", "foo-note");
+        note.body = "the note that details the seed-only target".to_string();
+        note.out = vec![apg::testutil::out_edge("details", TARGET)];
+        apg::layers::write_node(&apg_root, &note).unwrap();
+        let mut component = apg::testutil::node("solution", "component", "foo-cmp");
+        component.body = "the component that implements the seed-only target".to_string();
+        component.out = vec![apg::testutil::out_edge("implemented-by", TARGET)];
+        apg::layers::write_node(&apg_root, &component).unwrap();
+
+        // The branch-local plan store (gitignored, so not part of the git delta
+        // between the scans): two Agent-assigned tasks, a real-code `modify`, a
+        // planned `create`, and one `implements` onto the Component.
+        let plan_records = [
+            Record::Plan {
+                fqn: "adf/plan".into(),
+                title: "Authored-digest fallback".into(),
+                strategy: "s".into(),
+            },
+            Record::PlanPhase {
+                fqn: "adf/plan.phase-01".into(),
+                number: 1,
+                title: "P1".into(),
+                deliverable: "d".into(),
+                status: "pending".into(),
+            },
+            Record::Contains {
+                from: "adf/plan".into(),
+                to: "adf/plan.phase-01".into(),
+                properties: NodeProperties::default(),
+            },
+            Record::Task {
+                fqn: TASK1.into(),
+                title: "Reproduce".into(),
+                status: "pending".into(),
+            },
+            Record::Contains {
+                from: "adf/plan.phase-01".into(),
+                to: TASK1.into(),
+                properties: NodeProperties::default(),
+            },
+            Record::Task {
+                fqn: TASK2.into(),
+                title: "Verify".into(),
+                status: "pending".into(),
+            },
+            Record::Contains {
+                from: "adf/plan.phase-01".into(),
+                to: TASK2.into(),
+                properties: NodeProperties::default(),
+            },
+            Record::AssignedTo {
+                from: TASK1.into(),
+                to: AGENT.into(),
+            },
+            Record::AssignedTo {
+                from: TASK2.into(),
+                to: AGENT.into(),
+            },
+            Record::Implements {
+                from: TASK1.into(),
+                to: COMPONENT.into(),
+            },
+            Record::FunctionModify {
+                from: TASK1.into(),
+                to: TARGET.into(),
+            },
+            Record::PlannedNode {
+                fqn: PLANNED.into(),
+                kind: "function".into(),
+                name: "New".into(),
+                parent: "go.scratch/a".into(),
+            },
+            Record::FunctionCreate {
+                from: TASK2.into(),
+                to: PLANNED.into(),
+            },
+        ];
+        let plan_path = apg_root
+            .join(".trans")
+            .join("plans")
+            .join(format!("{PROJECT}.jsonl"));
+        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plan_path,
+            plan_records
+                .iter()
+                .map(|r| serde_json::to_string(r).unwrap() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        wt_commit_paths(&wt, &["."], "fixture: source, spec and the branch plan");
+
+        // (1) Cold full scan: the seed DB carries every authored row and its
+        // real-code edges.
+        let cold_log = scan_log(&wt, &home_s, &[]);
+        assert!(
+            cold_log.contains("[load] writing parquet load files"),
+            "the cold scan must full-load: {cold_log}"
+        );
+        assert!(
+            !cold_log.contains("full load skipped"),
+            "the cold scan has no seed to splice: {cold_log}"
+        );
+
+        // (2) The plan mutation the last scan never saw (the bug's step 1).
+        let _ = apg_cli(&wt, &home_s, &["plan", "done", PROJECT, TASK1]);
+        let done_status: Vec<serde_json::Value> = query_json(
+            &wt,
+            &home_s,
+            &format!("MATCH (t:Task {{fqn: '{TASK1}'}}) RETURN t.status AS status"),
+        );
+        assert_eq!(
+            done_status.first().and_then(|r| r["status"].as_str()),
+            Some("done"),
+            "the plan mutation must project its task status into the live DB"
+        );
+
+        // (3) The spec-writer cadence — a durable authored row the last scan
+        // never saw (the seal that makes the seed unrepresentable) — then a
+        // source commit (the bug's step 2).
+        let mut late = apg::testutil::node("solution", "component", "late-cmp");
+        late.body = "the component the last scan never saw".to_string();
+        late.out = vec![apg::testutil::out_edge("implemented-by", TARGET)];
+        apg::layers::write_node(&apg_root, &late).unwrap();
+        write(
+            "a/a.go",
+            "package a\n\n// Leaf is the edited leaf.\nfunc Leaf() int { return 42 }\n",
+        );
+        wt_commit_paths(&wt, &["."], "spec row, source edit");
+
+        // The assembly gap: the shared fact store reclaims this worktree's
+        // per-file units (its documented cache-miss path — a registered root
+        // that is no longer a live checkout makes every unit unreachable to the
+        // collector) while its manifest/scan rows survive, so the next scan
+        // still takes the delta dispatch but has no cached facts to splice for
+        // the UNCHANGED files. A cache miss is supposed to be harmless; here it
+        // silently drops the unchanged code from the fallback's re-assembly.
+        let reclaimed = reclaim_cached_units(&apg_root, &wt);
+        assert!(
+            reclaimed > 0,
+            "the fixture must reclaim the cached units for the unchanged files"
+        );
+
+        // (4) The plain scan (the bug's step 3): the new spec row refuses the
+        // seed, the full-load fallback re-assembles from the target spool +
+        // the (now empty) cached facts.
+        let fallback_log = scan_log(&wt, &home_s, &[]);
+
+        // Diagnostics first (no panic): the fallback DB's digest + rows, the
+        // tree's digest (an `Err` here is itself the defect — the tree assembly
+        // cannot reconcile a code ref the published DB lost), the freshness
+        // verdict, then the `--force` reference.
+        let db_path = apg_root.join(".trans").join("db.lbug");
+        let fallback_digest = seed_authored_identity(&db_path).expect("fallback db digest");
+        let fallback_tree = tree_authored_identity(&apg_root);
+        let fallback_rows = authored_snapshot(&db_path);
+        let refusal = apg::git::refusal_message(&apg_root);
+        let force_log = scan_log(&wt, &home_s, &["--force"]);
+        let force_digest = seed_authored_identity(&db_path).expect("--force db digest");
+        let force_tree = tree_authored_identity(&apg_root);
+        let force_rows = authored_snapshot(&db_path);
+
+        let diverging = row_diff(&fallback_rows, &force_rows, "fallback", "--force");
+        // H1/H2 falsifier: the plan rows the fallback PUBLISHED vs the rows the
+        // plan JSONL (the tree) carries.
+        let mut tree_plan_rows: BTreeSet<String> = BTreeSet::new();
+        for record in apg::specs::read_jsonl(&plan_path).expect("plan jsonl") {
+            match record {
+                Record::Plan {
+                    fqn,
+                    title,
+                    strategy,
+                } => {
+                    tree_plan_rows.insert(format!("N:Plan:{fqn}|{title}|{strategy}"));
+                }
+                Record::PlanPhase {
+                    fqn,
+                    number,
+                    title,
+                    deliverable,
+                    status,
+                } => {
+                    tree_plan_rows.insert(format!(
+                        "N:PlanPhase:{fqn}|{number}|{title}|{deliverable}|{status}"
+                    ));
+                }
+                Record::Task { fqn, title, status } => {
+                    tree_plan_rows.insert(format!("N:Task:{fqn}|{title}|{status}"));
+                }
+                _ => {}
+            }
+        }
+        let published_plan_rows: BTreeSet<String> = fallback_rows
+            .iter()
+            .filter(|row| {
+                row.starts_with("N:Plan:")
+                    || row.starts_with("N:PlanPhase:")
+                    || row.starts_with("N:Task:")
+            })
+            .cloned()
+            .collect();
+        let transient_diverging = row_diff(
+            &published_plan_rows,
+            &tree_plan_rows,
+            "published fallback DB",
+            "plan JSONL (tree)",
+        );
+
+        let diff_report = format!(
+            "fallback db digest {fallback_digest}, tree digest {fallback_tree:?}, \
+             --force db digest {force_digest}, --force tree digest {force_tree:?}\n\
+             refusal: {refusal:?}\n\
+             diverging authored/transient rows (fallback vs --force):\n{}\n\
+             plan rows (published fallback DB vs plan JSONL):\n{}",
+            if diverging.is_empty() {
+                "(none)".to_string()
+            } else {
+                diverging.join("\n")
+            },
+            if transient_diverging.is_empty() {
+                "(none)".to_string()
+            } else {
+                transient_diverging.join("\n")
+            }
+        );
+
+        // The state under test: the plain scan took the UnrepresentedAuthored
+        // full-load fallback.
+        assert!(
+            fallback_log.contains("[scan] incremental:"),
+            "the commit + edit must take the delta dispatch: {fallback_log}"
+        );
+        assert!(
+            fallback_log
+                .contains("does not represent the assembled graph's authored/transient rows"),
+            "the seed must be refused as UnrepresentedAuthored: {fallback_log}"
+        );
+        assert!(
+            fallback_log.contains("[load] full-load fallback: re-assembling the full graph"),
+            "the refusal must re-assemble the full graph: {fallback_log}"
+        );
+        assert!(
+            !fallback_log.contains("full load skipped"),
+            "the delta graph must never be published: {fallback_log}"
+        );
+        assert!(
+            force_log.contains("[load] writing parquet load files")
+                && !force_log.contains("full load skipped"),
+            "the reference must be a from-scratch full rebuild: {force_log}"
+        );
+
+        // The oracle: the fallback's published rows are the tree's. The tree
+        // digest must be COMPUTABLE first — `tree_authored_identity` validates
+        // every `implemented-by` against the published DB's code universe, so an
+        // Err names exactly the code ref the fallback dropped.
+        let fallback_tree_digest = match &fallback_tree {
+            Ok(digest) => digest.clone(),
+            Err(err) => panic!(
+                "the full-load fallback must publish a DB the tree's authored digest can be \
+                 computed against: {err:#}\n{diff_report}"
+            ),
+        };
+        assert_eq!(
+            fallback_digest, fallback_tree_digest,
+            "the full-load fallback must publish the tree's authored digest\n{diff_report}"
+        );
+        assert_eq!(
+            fallback_digest, force_digest,
+            "the full-load fallback's authored digest must equal a --force rebuild's\n{diff_report}"
+        );
+        assert!(
+            fallback_rows == force_rows,
+            "the full-load fallback's authored/transient rows must equal a --force rebuild's\n{diff_report}"
+        );
+        // The `--force` rebuild is the correctness reference: it re-runs every
+        // frontend, so its published DB and the tree agree again.
+        assert_eq!(
+            force_tree.as_deref().ok(),
+            Some(force_digest.as_str()),
+            "the --force reference must recover a consistent authored digest\n{diff_report}"
+        );
+        assert!(
+            refusal.is_none(),
+            "the next bookkeeping mutation must be admitted, not refused: {refusal:?}\n{diff_report}"
+        );
+
+        // End-to-end: the worktree stays mutable — a real plan mutation lands.
+        let _ = apg_cli(&wt, &home_s, &["plan", "done", PROJECT, TASK2]);
+
+        let _ = std::fs::remove_dir_all(&repo.root);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The guard-preserving e2e verification of the
+    /// `SeedFallback::UnrepresentedAuthored` authored-digest guard and the
+    /// assembly fix.
+    ///
+    /// Three things are pinned on a scratch `/tmp` repo, never this one:
+    ///
+    /// 1. The refusal still FIRES. With a matching content key but a seed DB
+    ///    that does not represent the tree's authored/transient rows,
+    ///    `seed_checked` returns `UnrepresentedAuthored` — asserted directly at
+    ///    the seed seam on the REAL seed DB and the tree's own digest, so the
+    ///    assembly change cannot have weakened the comparison.
+    /// 2. BOTH reuse paths publish a DB equal to a `--force` rebuild of the
+    ///    same tree, in the authored DIGEST and the authored/transient ROW SET:
+    ///    a content-key-aligned splice (`[load] splice: … full load skipped`)
+    ///    and an `UnrepresentedAuthored` full-load fallback — the latter with
+    ///    the shared store's units reclaimed for the unchanged files (the
+    ///    assembly gap), so the fallback's promotion is exercised.
+    /// 3. A diverged DB is still declared stale. Dropping one authored row from
+    ///    `db.lbug` alone makes `freshness_differences` name `authored digest`,
+    ///    and the next plain scan restores it so the DB equals the tree and the
+    ///    `--force` reference again.
+    ///
+    /// Scratch `/tmp` repo + candidate binary only
+    /// (`global.constraint.no-real-project-test`); real Go frontend scans, real
+    /// `db.lbug` files and a real git checkout are real I/O, so this is
+    /// `#[ignore]`d e2e (`global.constraint.test-tier-boundaries`).
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/go frontend/db.lbug/git); run via cargo test-e2e"]
+    fn authored_digest_fallback_and_splice_paths_match_a_force_rebuild() {
+        use apg::schema::Record;
+        use apg::testutil::{Repo, node, out_edge, wt_commit_paths};
+
+        const PROJECT: &str = "adfm";
+        /// The real Function the authored edges name (`go.mod` module
+        /// `scratch`, package `b`).
+        const TARGET: &str = "go.scratch/b.Foo";
+        /// The plan's planned `creates` target.
+        const PLANNED: &str = "go.scratch/a.New";
+        const COMPONENT: &str = "solution.component.foo-cmp";
+        const AGENT: &str = "agent.implementer";
+        const TASK1: &str = "adfm/plan.phase-01.task-1";
+        const TASK2: &str = "adfm/plan.phase-01.task-2";
+
+        let repo = Repo::new("authored-digest-matrix");
+        let wt = repo.start_project(PROJECT);
+        let apg_root = repo.project_apg_root(PROJECT);
+        let home = sibling_home(&repo, "authored-digest-matrix");
+        let home_s = home.to_str().unwrap();
+        let db = apg_root.join(".trans").join("db.lbug");
+
+        let write = |rel: &str, content: &str| {
+            let path = wt.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+        };
+        write("go.mod", "module scratch\n\ngo 1.21\n");
+        write(
+            "a/a.go",
+            "package a\n\n// Leaf is the edited leaf.\nfunc Leaf() int { return 1 }\n",
+        );
+        write(
+            "b/b.go",
+            "package b\n\n// Foo is the untouched seed-only target.\nfunc Foo() int { return 2 }\n",
+        );
+        write(
+            ".opencode/agents/implementer.md",
+            "# Implementer\n\nCore implementation.\n",
+        );
+
+        // The unchanged durable spec: an implementation-layer Note `details`
+        // and a solution Component `implemented-by`, both onto the real
+        // `b.Foo`. Code endpoints have no node file, so each edge carries only
+        // its spec-side half.
+        let mut note = node("implementation", "note", "foo-note");
+        note.body = "the note that details the seed-only target".to_string();
+        note.out = vec![out_edge("details", TARGET)];
+        apg::layers::write_node(&apg_root, &note).unwrap();
+        let mut component = node("solution", "component", "foo-cmp");
+        component.body = "the component that implements the seed-only target".to_string();
+        component.out = vec![out_edge("implemented-by", TARGET)];
+        apg::layers::write_node(&apg_root, &component).unwrap();
+
+        // The branch-local plan store (gitignored, so outside the git delta):
+        // two Agent-assigned tasks, a real-code `modify`, a planned `create`,
+        // and one `implements` onto the Component.
+        let plan_records = [
+            Record::Plan {
+                fqn: "adfm/plan".into(),
+                title: "Authored-digest matrix".into(),
+                strategy: "s".into(),
+            },
+            Record::PlanPhase {
+                fqn: "adfm/plan.phase-01".into(),
+                number: 1,
+                title: "P1".into(),
+                deliverable: "d".into(),
+                status: "pending".into(),
+            },
+            Record::Contains {
+                from: "adfm/plan".into(),
+                to: "adfm/plan.phase-01".into(),
+                properties: NodeProperties::default(),
+            },
+            Record::Task {
+                fqn: TASK1.into(),
+                title: "Splice".into(),
+                status: "pending".into(),
+            },
+            Record::Contains {
+                from: "adfm/plan.phase-01".into(),
+                to: TASK1.into(),
+                properties: NodeProperties::default(),
+            },
+            Record::Task {
+                fqn: TASK2.into(),
+                title: "Fallback".into(),
+                status: "pending".into(),
+            },
+            Record::Contains {
+                from: "adfm/plan.phase-01".into(),
+                to: TASK2.into(),
+                properties: NodeProperties::default(),
+            },
+            Record::AssignedTo {
+                from: TASK1.into(),
+                to: AGENT.into(),
+            },
+            Record::AssignedTo {
+                from: TASK2.into(),
+                to: AGENT.into(),
+            },
+            Record::Implements {
+                from: TASK1.into(),
+                to: COMPONENT.into(),
+            },
+            Record::FunctionModify {
+                from: TASK1.into(),
+                to: TARGET.into(),
+            },
+            Record::PlannedNode {
+                fqn: PLANNED.into(),
+                kind: "function".into(),
+                name: "New".into(),
+                parent: "go.scratch/a".into(),
+            },
+            Record::FunctionCreate {
+                from: TASK2.into(),
+                to: PLANNED.into(),
+            },
+        ];
+        let plan_path = apg_root
+            .join(".trans")
+            .join("plans")
+            .join(format!("{PROJECT}.jsonl"));
+        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plan_path,
+            plan_records
+                .iter()
+                .map(|r| serde_json::to_string(r).unwrap() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        wt_commit_paths(&wt, &["."], "fixture: source, spec and the branch plan");
+
+        // One `apg scan .` (plus `extra`) in the worktree; returns its stderr
+        // log (the `[scan]`/`[load]` decision lines).
+        let scan = |extra: &[&str]| {
+            let mut args = vec!["scan", "."];
+            args.extend_from_slice(extra);
+            String::from_utf8_lossy(&apg_ok(&wt, home_s, &args).stderr).into_owned()
+        };
+        // The published DB's authored digest and authored/transient row set.
+        let published = || {
+            (
+                seed_authored_identity(&db).expect("published db authored digest"),
+                authored_snapshot(&db),
+            )
+        };
+
+        // The cold scan full-loads: the seed every later path starts from.
+        let cold_log = scan(&[]);
+        assert!(
+            cold_log.contains("[load] writing parquet load files")
+                && !cold_log.contains("full load skipped"),
+            "the cold scan must full-load: {cold_log}"
+        );
+
+        // ---- (2a) The SPLICE path ------------------------------------------
+        // A same-FQN body change commits; the shared recorded key and the seed
+        // DB's own key still name the same old tree, so the seed is eligible and
+        // the delta is applied as DML.
+        write(
+            "a/a.go",
+            "package a\n\n// Leaf is the edited leaf.\nfunc Leaf() int { return 11 }\n",
+        );
+        wt_commit_paths(&wt, &["a/a.go"], "splice: leaf body change");
+        let splice_log = scan(&[]);
+        assert!(
+            splice_log.contains("[load] splice:") && splice_log.contains("full load skipped"),
+            "the content-key-aligned re-scan must splice: {splice_log}"
+        );
+        assert!(
+            !splice_log.contains("[load] full-load fallback:"),
+            "a splice must not fall back: {splice_log}"
+        );
+        let splice_tree = tree_authored_identity(&apg_root).expect("tree digest after the splice");
+        let (splice_digest, splice_rows) = published();
+        assert_eq!(
+            splice_digest, splice_tree,
+            "the splice must publish the tree's authored digest"
+        );
+
+        let force1_log = scan(&["--force"]);
+        assert!(
+            force1_log.contains("[load] writing parquet load files")
+                && !force1_log.contains("full load skipped"),
+            "the reference must be a from-scratch full rebuild: {force1_log}"
+        );
+        let (force1_digest, force1_rows) = published();
+        let force1_tree = tree_authored_identity(&apg_root).expect("tree digest after --force");
+        let splice_diff = row_diff(&splice_rows, &force1_rows, "splice", "--force");
+        assert_eq!(
+            splice_digest,
+            force1_digest,
+            "the splice's authored digest must equal a --force rebuild's\n{}",
+            splice_diff.join("\n")
+        );
+        assert!(
+            splice_rows == force1_rows,
+            "the splice's authored/transient rows must equal a --force rebuild's\n{}",
+            splice_diff.join("\n")
+        );
+        assert_eq!(
+            force1_tree, force1_digest,
+            "the --force reference must agree with the tree"
+        );
+
+        // ---- (1) The refusal still fires, (2b) the full-load fallback -------
+        // A durable spec row the last scan never saw plus a source edit: the
+        // seed DB cannot represent the tree's authored rows.
+        let mut late = node("solution", "component", "late-cmp");
+        late.body = "the component the last scan never saw".to_string();
+        late.out = vec![out_edge("implemented-by", TARGET)];
+        apg::layers::write_node(&apg_root, &late).unwrap();
+        write(
+            "a/a.go",
+            "package a\n\n// Leaf is the edited leaf.\nfunc Leaf() int { return 42 }\n",
+        );
+        wt_commit_paths(&wt, &["."], "fallback: late spec row, source edit");
+
+        // The guard's own verdict, on the real seed DB with the tree's digest:
+        // matching content key, differing authored rows → refusal.
+        let seed_digest = seed_authored_identity(&db).expect("seed db authored digest");
+        let tree_digest = tree_authored_identity(&apg_root).expect("pre-scan tree digest");
+        assert_ne!(
+            seed_digest, tree_digest,
+            "the fixture must genuinely leave the seed unrepresenting the tree"
+        );
+        let seed_key = recorded_content_key(&db).expect("seed content key");
+        match seed_checked(&db, seed_key.as_deref(), &tree_digest) {
+            SeedDecision::FullLoad(SeedFallback::UnrepresentedAuthored { assembled, seed }) => {
+                assert_eq!(assembled, tree_digest);
+                assert_eq!(seed, seed_digest);
+            }
+            SeedDecision::FullLoad(other) => {
+                panic!("expected UnrepresentedAuthored, got: {}", other.describe())
+            }
+            SeedDecision::Seed(_) => {
+                panic!("an unrepresented seed must never splice: the DB would diverge")
+            }
+        }
+
+        // The phase-1 bug's assembly gap: the shared store reclaims this
+        // worktree's per-file units (its documented cache-miss path) while the
+        // manifest/scan rows survive, so the fallback must re-emit the affected
+        // unchanged files rather than silently drop their code.
+        let reclaimed = reclaim_cached_units(&apg_root, &wt);
+        assert!(
+            reclaimed > 0,
+            "the fixture must reclaim the cached units for the unchanged files"
+        );
+
+        let fallback_log = scan(&[]);
+        assert!(
+            fallback_log
+                .contains("does not represent the assembled graph's authored/transient rows"),
+            "the seed must be refused as UnrepresentedAuthored: {fallback_log}"
+        );
+        assert!(
+            fallback_log.contains("[load] full-load fallback: re-assembling the full graph"),
+            "the refusal must re-assemble the full graph: {fallback_log}"
+        );
+        assert!(
+            !fallback_log.contains("full load skipped"),
+            "the delta graph must never be published: {fallback_log}"
+        );
+        let (fallback_digest, fallback_rows) = published();
+        let fallback_tree = tree_authored_identity(&apg_root).expect("fallback tree digest");
+
+        let force2_log = scan(&["--force"]);
+        assert!(
+            force2_log.contains("[load] writing parquet load files")
+                && !force2_log.contains("full load skipped"),
+            "the reference must be a from-scratch full rebuild: {force2_log}"
+        );
+        let (force2_digest, force2_rows) = published();
+        let fallback_diff = row_diff(&fallback_rows, &force2_rows, "fallback", "--force");
+        assert_eq!(
+            fallback_digest,
+            fallback_tree,
+            "the full-load fallback must publish the tree's authored digest\n{}",
+            fallback_diff.join("\n")
+        );
+        assert_eq!(
+            fallback_digest,
+            force2_digest,
+            "the full-load fallback's authored digest must equal a --force rebuild's\n{}",
+            fallback_diff.join("\n")
+        );
+        assert!(
+            fallback_rows == force2_rows,
+            "the full-load fallback's authored/transient rows must equal a --force rebuild's\n{}",
+            fallback_diff.join("\n")
+        );
+
+        // ---- (3) A diverged DB is still declared stale and recovers ---------
+        // Drop one authored row from `db.lbug` ONLY; the tree still carries it.
+        let deleted = apg::testutil::detach_node(&apg_root, "solution.component.late-cmp");
+        assert_eq!(deleted, 1, "exactly one authored row must be dropped");
+        let state = apg::git::git_state(&apg_root);
+        let differing = match apg::git::freshness_differences(&apg_root, &state) {
+            apg::git::FreshnessSnapshot::Stale { differing, .. } => differing,
+            apg::git::FreshnessSnapshot::Fresh { .. } => {
+                panic!("a diverged DB must never read fresh")
+            }
+            apg::git::FreshnessSnapshot::NotApplicable { differing, .. } => {
+                panic!(
+                    "a diverged DB in an existing repo must not be not-applicable: {differing:?}"
+                )
+            }
+            apg::git::FreshnessSnapshot::Contended { .. } => {
+                panic!("a readable fixture must never read contended")
+            }
+        };
+        assert!(
+            !differing.is_empty(),
+            "a stale verdict always names at least one differing input"
+        );
+        assert!(
+            differing.contains(&"authored digest"),
+            "a diverged DB must still be declared stale by the authored digest: {differing:?}"
+        );
+        assert!(
+            !apg::git::is_fresh(&apg_root),
+            "a diverged DB must not be reused by the freshness fast path"
+        );
+
+        let recover_log = scan(&[]);
+        let (recovered_digest, recovered_rows) = published();
+        assert_eq!(
+            recovered_digest, force2_digest,
+            "the next scan must restore the dropped authored row: {recover_log}"
+        );
+        assert!(
+            recovered_rows == force2_rows,
+            "the recovered DB's rows must equal the --force reference's"
+        );
+        assert!(
+            apg::git::is_fresh(&apg_root),
+            "the recovered DB must be fresh again: {recover_log}"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo.root);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A non-warm full scan REPLACES a present-but-poisoned module
+    /// scaffolding record instead of keeping it.
+    ///
+    /// The store's full-scan `record` guard (`is_none()`) exists to protect a
+    /// warm replay, not a present record from a genuine full rebuild; the
+    /// non-warm full-scan gate (`warm == false`, empty target set) therefore
+    /// calls `replace_scaffolding` immediately before `record`, whose guard then
+    /// keeps the fresh row. This test seeds a deliberately poisoned record under
+    /// exactly the digest the scan will compute, runs the candidate binary's real
+    /// `apg scan . --force`, and asserts the record now holds the complete
+    /// module set again — then replays it through the warm/reuse assembly.
+    ///
+    /// Arm 1 (CLI, real binary): a scratch `/tmp` Go repo (`go.mod` module
+    /// `scratch`, packages `a` and `b`) whose extraction carries the
+    /// pure-intermediate module `go.scratch` — a module with no `File` child,
+    /// expressible only by the scaffolding record. The cold scan records the
+    /// complete record; the test drops `go.scratch` from it through the
+    /// `FactStore` API and commits. `apg scan . --force` must heal it: the
+    /// record equals the cold scan's complete record again, and a replay of the
+    /// healed record publishes `go.scratch` (the module and its `Language`
+    /// edge), so the warm universe an `implemented-by` validation reads no
+    /// longer omits it.
+    ///
+    /// Arm 2 (seam, no C# frontend spawn): an in-memory graph carrying the
+    /// file-less C# namespace chain (`csharp.Apg` →
+    /// `csharp.Apg.CsharpFrontend` → `csharp.Apg.CsharpFrontend.Tests`) gets a
+    /// chain-less `csharp` record; the chain-less record's replay publishes no
+    /// `csharp.Apg`, the production `replace_scaffolding` (the non-warm
+    /// full-scan replacement path) restores the record, and the next replay
+    /// publishes every namespace `Module`, its `Language` edge and the
+    /// `Module -> Module` hierarchy.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/go frontend/db.lbug/git); run via cargo test-e2e"]
+    fn forced_scan_heals_a_poisoned_scaffolding_record() {
+        use apg::cache::{CacheKey, FactStore, Manifest, ModuleScaffolding, ScanConfigKey};
+        use apg::delta::ScanRecord;
+        use apg::ingest::{IngestOptions, Reuse, ingest_with_reuse};
+        use apg::schema::Record;
+        use apg::testutil::Repo;
+
+        // ---- Arm 1: the candidate binary's real `apg scan . --force` --------
+        let repo = Repo::new("poisoned-scaffolding");
+        repo.write("go.mod", "module scratch\n\ngo 1.21\n");
+        repo.write("a/a.go", "package a\n\nfunc A() int { return 1 }\n");
+        repo.write("b/b.go", "package b\n\nfunc B() int { return 2 }\n");
+        repo.write("README.md", "# scratch\n");
+        repo.commit_all("fixture");
+        let home = sibling_home(&repo, "poisoned-scaffolding");
+        let home_s = home.to_str().unwrap().to_string();
+
+        // The cold full scan records the complete scaffolding (a full scan's
+        // graph is complete), the baseline this fixture poisons.
+        let _ = apg_ok(&repo.root, &home_s, &["scan", "."]);
+
+        let store = FactStore::resolve(&repo.apg_root()).expect("resolve the shared fact store");
+        let store_root = store.root.clone();
+        let record: ScanRecord = postcard::from_bytes(
+            &store
+                .scan(apg::cache::worktree_id(&repo.root))
+                .expect("the cold scan records this worktree's scan row"),
+        )
+        .expect("decode the scan record");
+        let manifest = Manifest::build(&repo.root);
+        let digest = ModuleScaffolding::inputs_digest("go", &manifest.entries);
+        let correct = store
+            .scaffolding("go", &record.cache_key, &digest)
+            .expect("the cold scan records the go scaffolding under the observed inputs");
+        assert!(
+            correct.modules.len() >= 3,
+            "the Go fixture must carry the module and its two package modules: {:?}",
+            correct.modules
+        );
+        // A pure-intermediate module has no direct `File` child, so only the
+        // scaffolding record can carry it.
+        let intermediate = correct
+            .modules
+            .iter()
+            .find(|m| !correct.files.contains_key(*m))
+            .expect("the Go fixture carries a pure-intermediate module")
+            .clone();
+
+        // The poisoned record: the same inputs digest, missing the
+        // pure-intermediate module (and every edge naming it).
+        let mut poisoned = correct.clone();
+        poisoned
+            .modules
+            .retain(|m| m.as_str() != intermediate.as_str());
+        poisoned
+            .language_edges
+            .retain(|(_, m)| m.as_str() != intermediate.as_str());
+        poisoned.edges.retain(|(a, b)| {
+            a.as_str() != intermediate.as_str() && b.as_str() != intermediate.as_str()
+        });
+        poisoned.files.remove(&intermediate);
+        assert_ne!(poisoned, correct, "the poison must genuinely omit a module");
+        assert!(!poisoned.modules.contains(&intermediate));
+
+        store
+            .put_scaffolding("go", &poisoned, &record.cache_key, &digest)
+            .unwrap();
+        store.save_index().unwrap();
+        assert_eq!(
+            store
+                .scaffolding("go", &record.cache_key, &digest)
+                .expect("the poisoned record is present"),
+            poisoned,
+            "the fixture must seed the poisoned record before the scan"
+        );
+        // Release the store's lock before the child opens it.
+        drop(store);
+
+        let force_log =
+            String::from_utf8_lossy(&apg_ok(&repo.root, &home_s, &["scan", ".", "--force"]).stderr)
+                .into_owned();
+        assert!(
+            force_log.contains("[load] writing parquet load files")
+                && !force_log.contains("full load skipped"),
+            "--force must be a from-scratch full rebuild: {force_log}"
+        );
+        assert!(
+            !force_log.contains("scaffolding replacement skipped"),
+            "the replacement must commit: {force_log}"
+        );
+
+        // (a) The record was REPLACED, not kept: it equals the complete cold
+        // scan's record, so the omission is healed.
+        let healed = FactStore::at(store_root.clone())
+            .load()
+            .scaffolding("go", &record.cache_key, &digest)
+            .expect("the forced scan rewrites the record under the same inputs digest");
+        assert_eq!(
+            healed, correct,
+            "the non-warm full scan must replace the poisoned record with the complete extraction"
+        );
+        assert!(
+            healed.modules.contains(&intermediate),
+            "the healed record must carry the pure-intermediate module: {:?}",
+            healed.modules
+        );
+
+        // (b) The healed record's warm/reuse replay publishes the module, so
+        // the universe an `implemented-by` validation reads no longer omits it.
+        let go_langs: BTreeSet<String> = ["go".to_string()].into_iter().collect();
+        let universe =
+            apg::warm::warm_universe(&store_root, &record.cache_key, &manifest, &go_langs);
+        assert!(
+            universe.contains(&intermediate),
+            "the warm universe must carry the healed module (no false spec drift): {universe:?}"
+        );
+        let go_files: Vec<(String, String, String)> = manifest
+            .entries
+            .iter()
+            .filter(|(rel, _)| apg::incremental::language_of(rel.as_str()) == "go")
+            .map(|(rel, oid)| (rel.clone(), "go".to_string(), oid.clone()))
+            .collect();
+        let replay_store = FactStore::at(store_root.clone()).load();
+        let reuse = Reuse {
+            store: &replay_store,
+            cache_key: &record.cache_key,
+            files: go_files,
+            reader_root: repo.root.to_string_lossy().into_owned(),
+            skipped_langs: ["go".to_string()].into_iter().collect(),
+        };
+        let records = vec![Record::ScanMeta {
+            git_sha: Some("force-sha".into()),
+            git_clean: Some(true),
+            content_key: Some("force-key".into()),
+            modules: String::new(),
+            scanned_at: "2026-01-02T00:00:00Z".into(),
+        }];
+        let (assembled, _) = ingest_with_reuse(
+            records,
+            &IngestOptions {
+                blacklist: &[],
+                language: "go",
+                config: None,
+                base: None,
+            },
+            Some(&reuse),
+            None,
+        );
+        assert_eq!(
+            assembled.nodes.get(&intermediate).map(|n| n.kind),
+            Some(NodeKind::Module),
+            "the replay must publish the healed pure-intermediate module: {:?}",
+            assembled.nodes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            assembled
+                .contains
+                .contains(&("go".to_string(), intermediate.clone())),
+            "the replay must publish the module's Language edge"
+        );
+        for (a, b) in &correct.edges {
+            assert!(
+                assembled.contains.contains(&(a.clone(), b.clone())),
+                "the replay must publish the healed hierarchy edge {a} -> {b}"
+            );
+        }
+        drop(replay_store);
+
+        // ---- Arm 2: the seam-level C# namespace chain -----------------------
+        let dir = scratch("poisoned-csharp");
+        let changed = "/x/go/changed.go".to_string();
+        let skipped = "/x/csharp/Tests.cs".to_string();
+        let graph = multi_lang_previous(&changed, &skipped);
+        let manifest = Manifest {
+            root: "/x".to_string(),
+            entries: [
+                ("go/changed.go".to_string(), "oid-changed".to_string()),
+                ("csharp/Tests.cs".to_string(), "oid-skipped".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let key = CacheKey::compute(&ScanConfigKey {
+            languages: vec!["go".into(), "csharp".into()],
+            ..Default::default()
+        });
+        let digest = ModuleScaffolding::inputs_digest("csharp", &manifest.entries);
+        let extracted = ModuleScaffolding::extract(&graph, Path::new("/x"));
+        let correct = extracted
+            .get("csharp")
+            .expect("the graph carries the csharp namespace chain")
+            .clone();
+        for m in ["csharp.Apg", "csharp.Apg.CsharpFrontend"] {
+            assert!(
+                correct.modules.contains(&m.to_string()),
+                "the extraction must carry the file-less namespace module {m}: {:?}",
+                correct.modules
+            );
+        }
+        // The chain-less record: only the file-anchored leaf module survives.
+        let leaf = "csharp.Apg.CsharpFrontend.Tests";
+        let mut poisoned = correct.clone();
+        poisoned.modules.retain(|m| m.as_str() == leaf);
+        poisoned.language_edges.retain(|(_, m)| m.as_str() == leaf);
+        poisoned.edges.clear();
+        poisoned.files.retain(|m, _| m.as_str() == leaf);
+        assert_ne!(poisoned, correct);
+        assert!(!poisoned.modules.contains(&"csharp.Apg".to_string()));
+
+        let store_root = dir.join("facts");
+        {
+            let store = FactStore::at(store_root.clone()).load();
+            store
+                .put_scaffolding("csharp", &poisoned, &key, &digest)
+                .unwrap();
+            store.save_index().unwrap();
+            assert_eq!(
+                store.scaffolding("csharp", &key, &digest).unwrap(),
+                poisoned,
+                "the fixture must seed the chain-less csharp record"
+            );
+        }
+        let records = || {
+            vec![Record::ScanMeta {
+                git_sha: Some("newsha".into()),
+                git_clean: Some(true),
+                content_key: Some("newkey".into()),
+                modules: String::new(),
+                scanned_at: "2026-01-02T00:00:00Z".into(),
+            }]
+        };
+        let opts = IngestOptions {
+            blacklist: &[],
+            language: "csharp",
+            config: None,
+            base: None,
+        };
+        // The chain-less record cannot publish the namespace chain.
+        {
+            let store = FactStore::at(store_root.clone()).load();
+            let (before, _) = ingest_with_reuse(
+                records(),
+                &opts,
+                Some(&Reuse {
+                    store: &store,
+                    cache_key: &key,
+                    files: vec![(
+                        "csharp/Tests.cs".to_string(),
+                        "csharp".to_string(),
+                        "oid-skipped".to_string(),
+                    )],
+                    reader_root: "/x".to_string(),
+                    skipped_langs: ["csharp".to_string()].into_iter().collect(),
+                }),
+                None,
+            );
+            assert!(
+                !before.nodes.contains_key("csharp.Apg"),
+                "a chain-less record must not publish the file-less namespace module: {:?}",
+                before.nodes.keys().collect::<Vec<_>>()
+            );
+            assert!(!before.contains.contains(&(
+                "csharp.Apg".to_string(),
+                "csharp.Apg.CsharpFrontend".to_string()
+            )));
+        }
+
+        // The production non-warm full-scan replacement path (empty target set,
+        // `warm = false`): it overwrites every language's record.
+        apg::incremental::replace_scaffolding(
+            &store_root,
+            &key,
+            Path::new("/x"),
+            &graph,
+            &manifest,
+        )
+        .unwrap();
+        {
+            let store = FactStore::at(store_root.clone()).load();
+            let healed = store
+                .scaffolding("csharp", &key, &digest)
+                .expect("the replacement writes the csharp record");
+            assert_eq!(
+                healed, correct,
+                "the replacement must overwrite the chain-less record with the full extraction"
+            );
+        }
+
+        // The next warm replay publishes every namespace Module with no drift
+        // abort, and the warm universe (what `implemented-by` validation reads)
+        // carries the chain.
+        let csharp_langs: BTreeSet<String> = ["csharp".to_string()].into_iter().collect();
+        let universe = apg::warm::warm_universe(&store_root, &key, &manifest, &csharp_langs);
+        assert!(
+            universe.contains("csharp.Apg"),
+            "the warm universe must carry the healed namespace chain: {universe:?}"
+        );
+        {
+            let store = FactStore::at(store_root.clone()).load();
+            let (after, _) = ingest_with_reuse(
+                records(),
+                &opts,
+                Some(&Reuse {
+                    store: &store,
+                    cache_key: &key,
+                    files: vec![(
+                        "csharp/Tests.cs".to_string(),
+                        "csharp".to_string(),
+                        "oid-skipped".to_string(),
+                    )],
+                    reader_root: "/x".to_string(),
+                    skipped_langs: ["csharp".to_string()].into_iter().collect(),
+                }),
+                None,
+            );
+            for m in &correct.modules {
+                assert_eq!(
+                    after.nodes.get(m).map(|n| n.kind),
+                    Some(NodeKind::Module),
+                    "the replay must publish the namespace module {m}: {:?}",
+                    after.nodes.keys().collect::<Vec<_>>()
+                );
+                assert!(
+                    after.contains.contains(&("csharp".to_string(), m.clone())),
+                    "the replay must publish the Language edge for {m}"
+                );
+            }
+            for (a, b) in &correct.edges {
+                assert!(
+                    after.contains.contains(&(a.clone(), b.clone())),
+                    "the replay must publish the namespace hierarchy edge {a} -> {b}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&repo.root);
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fallback and warm reuse paths publish the same five code tables —
+    /// every `Language`, `Module`, `File`, `Struct` and `Function` row — a
+    /// `--force` rebuild of the same scratch tree publishes.
+    ///
+    /// A `/tmp` Go + Markdown tree gives the reused streams both module shapes:
+    /// Go's pure-intermediate `go.scratch` Module (no `File` child, expressible
+    /// only by the scaffolding record) and Markdown's file-anchored root
+    /// Module. After one cold full load:
+    ///
+    /// 1. the non-warm full-load fallback: the shared store's unchanged-file
+    ///    units are reclaimed, a durable spec row the seed never saw is written
+    ///    and one Go file is edited — the seed is refused
+    ///    `UnrepresentedAuthored` and the fallback re-assembles the full graph
+    ///    (the Go frontend still runs for the edited target);
+    /// 2. the warm replay: the seed `db.lbug` is dropped with the tree
+    ///    unchanged, so the scan re-assembles from the shared fact store with no
+    ///    frontend run at all;
+    /// 3. the reference: `apg scan . --force`.
+    ///
+    /// Each reuse path's five tables must equal the reference's row for row (a
+    /// diff names the arm, the table and the missing/extra FQN), so a reuse path
+    /// that drops a `Language`, a file-less namespace `Module` or any located
+    /// row cannot pass on counts alone.
+    ///
+    /// Scratch `/tmp` repo + candidate binary + spawned Go/Markdown frontends:
+    /// real I/O, so this is `#[ignore]`d e2e.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/go+md frontends/db.lbug/git); run via cargo test-e2e"]
+    fn reuse_paths_match_a_force_rebuild_on_every_code_table() {
+        use apg::testutil::{Repo, node, out_edge};
+
+        /// The five code tables the reuse paths must reproduce.
+        const TABLES: [&str; 5] = ["Language", "Module", "File", "Struct", "Function"];
+        /// The real Function the late spec row names (`go.mod` module
+        /// `scratch`, package `b`).
+        const TARGET: &str = "go.scratch/b.Foo";
+
+        let repo = Repo::new("reuse-code-tables");
+        let home = sibling_home(&repo, "reuse-code-tables");
+        let home_s = home.to_str().unwrap();
+        let apg_root = repo.apg_root();
+        let db = apg_root.join(".trans").join("db.lbug");
+
+        repo.write("go.mod", "module scratch\n\ngo 1.21\n");
+        repo.write(
+            "a/a.go",
+            "package a\n\n// Leaf is the edited leaf.\nfunc Leaf() int { return 1 }\n",
+        );
+        repo.write(
+            "b/b.go",
+            "package b\n\n// Foo is the untouched seed-only target.\nfunc Foo() int { return 2 }\n\n\
+             // Item is the untouched located Struct.\ntype Item struct{ N int }\n",
+        );
+        repo.write(
+            "README.md",
+            "# scratch\n\nThe Markdown structural stream.\n",
+        );
+        repo.commit_all("fixture: multi-language source");
+
+        let scan = |extra: &[&str]| -> String {
+            let mut args = vec!["scan", "."];
+            args.extend_from_slice(extra);
+            String::from_utf8_lossy(&apg_ok(&repo.root, home_s, &args).stderr).into_owned()
+        };
+        // Every row of the five code tables of the published DB (per table the
+        // FQN and, for the located tables, its line span).
+        let code_tables = |arm: &str| -> BTreeMap<&'static str, BTreeSet<String>> {
+            let published = Database::new(&db, fixture_db_config().read_only(true))
+                .unwrap_or_else(|e| panic!("{arm}: open {}: {e}", db.display()));
+            let conn = Connection::new(&published).unwrap();
+            let mut out: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+            for table in TABLES {
+                let columns = if table == "Language" || table == "Module" {
+                    "n.fqn".to_string()
+                } else {
+                    "n.fqn, n.start_line, n.end_line".to_string()
+                };
+                let (_, rows) =
+                    query_rows(&conn, &format!("MATCH (n:{table}) RETURN {columns}")).unwrap();
+                out.insert(table, rows.iter().map(|row| row.join("|")).collect());
+            }
+            out
+        };
+
+        // The cold scan full-loads: the seed every later path starts from.
+        let cold_log = scan(&[]);
+        assert!(
+            cold_log.contains("[load] writing parquet load files")
+                && !cold_log.contains("full load skipped"),
+            "the cold scan must full-load: {cold_log}"
+        );
+        let cold = code_tables("cold");
+        // The fixture must genuinely carry both languages and both module
+        // shapes, or an equality over empty sets would pass vacuously.
+        for language in ["go", "md"] {
+            assert!(
+                cold["Language"].contains(language),
+                "the fixture must carry the {language} Language row: {:?}",
+                cold["Language"]
+            );
+        }
+        for module in ["go.scratch", "go.scratch/a", "go.scratch/b"] {
+            assert!(
+                cold["Module"].contains(module),
+                "the Go extraction must carry the Module {module}: {:?}",
+                cold["Module"]
+            );
+        }
+        assert!(
+            cold["File"].iter().any(|f| f.starts_with("README.md|")),
+            "the Markdown stream must anchor a File row: {:?}",
+            cold["File"]
+        );
+        assert!(
+            cold["Struct"]
+                .iter()
+                .any(|s| s.starts_with("go.scratch/b.Item|")),
+            "the fixture must carry a located Struct row: {:?}",
+            cold["Struct"]
+        );
+
+        // ---- (1) The non-warm full-load fallback ---------------------------
+        // A durable spec row the last scan never saw plus a source edit: the
+        // seed DB cannot represent the tree's authored rows, and the reclaimed
+        // units make the unchanged files re-emission targets of the fallback.
+        let mut late = node("solution", "component", "late-cmp");
+        late.body = "the component the last scan never saw".to_string();
+        late.out = vec![out_edge("implemented-by", TARGET)];
+        apg::layers::write_node(&apg_root, &late).unwrap();
+        repo.write(
+            "a/a.go",
+            "package a\n\n// Leaf is the edited leaf.\nfunc Leaf() int { return 11 }\n",
+        );
+        repo.commit_all("fallback: late spec row, source edit");
+        assert!(
+            reclaim_cached_units(&apg_root, &repo.root) > 0,
+            "the fixture must reclaim the store's units for the unchanged files"
+        );
+        let fallback_log = scan(&[]);
+        assert!(
+            fallback_log
+                .contains("does not represent the assembled graph's authored/transient rows"),
+            "the seed must be refused as UnrepresentedAuthored: {fallback_log}"
+        );
+        assert!(
+            fallback_log.contains("[load] full-load fallback: re-assembling the full graph"),
+            "the refusal must re-assemble the full graph: {fallback_log}"
+        );
+        assert!(
+            !fallback_log.contains("full load skipped"),
+            "the delta graph must never be published: {fallback_log}"
+        );
+        assert!(
+            fallback_log.contains("[scan] running go frontend"),
+            "the fallback arm must be non-warm (the edited target reruns): {fallback_log}"
+        );
+        let fallback = code_tables("fallback");
+
+        // ---- (2) The warm replay: same tree, no seed, zero frontends --------
+        std::fs::remove_file(&db).unwrap();
+        let warm_log = scan(&[]);
+        assert!(
+            warm_log.contains("[scan] warm cache:")
+                || warm_log.contains("[scan] incremental: 0 target file(s)"),
+            "the unchanged tree must assemble from the warm fact store: {warm_log}"
+        );
+        assert!(
+            warm_log.contains("[load] splice: no previous db.lbug to seed from — full load"),
+            "the dropped seed must force the full load: {warm_log}"
+        );
+        for frontend in ["go", "md"] {
+            assert!(
+                !warm_log.contains(&format!("running {frontend} frontend")),
+                "the warm replay must run no frontend: {warm_log}"
+            );
+        }
+        let warm = code_tables("warm");
+
+        // ---- (3) The reference: a --force rebuild of the same tree ----------
+        let force_log = scan(&["--force"]);
+        assert!(
+            force_log.contains("[load] writing parquet load files")
+                && !force_log.contains("full load skipped"),
+            "the reference must be a from-scratch full rebuild: {force_log}"
+        );
+        let force = code_tables("--force");
+        assert!(
+            force["Module"].contains("go.scratch"),
+            "the reference must carry the file-less module: {:?}",
+            force["Module"]
+        );
+
+        // Per arm, per table: identical row sets, reported per table so the
+        // failure names the arm, the table and the missing/extra FQN.
+        for (arm, rows) in [("fallback", &fallback), ("warm", &warm)] {
+            let mut diffs = Vec::new();
+            for table in TABLES {
+                diffs.extend(row_diff(
+                    &rows[table],
+                    &force[table],
+                    &format!("{arm} {table}"),
+                    &format!("--force {table}"),
+                ));
+            }
+            assert!(
+                diffs.is_empty(),
+                "the {arm} reuse path must publish every code table row a --force rebuild \
+                 publishes\n{}",
+                diffs.join("\n")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&repo.root);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

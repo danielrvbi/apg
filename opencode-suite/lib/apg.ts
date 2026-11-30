@@ -3,7 +3,7 @@
 // auto-discover it as a tool.
 //
 // Each suite tool shells out to `apg query` with a curated, fixed Cypher
-// template. This module owns the project-root discovery, the subprocess call,
+// template. This module owns project/worktree resolution, the subprocess call,
 // and Cypher string-literal escaping (so structured args can never break out
 // of or inject into a query).
 //
@@ -17,8 +17,7 @@
 // field), and fs scope is asserted through `ctx.permission.assert` (never by
 // re-deriving an agent's edit grants here).
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs"
-import net from "node:net"
+import { existsSync, readdirSync, realpathSync } from "node:fs"
 import path from "node:path"
 
 /**
@@ -54,57 +53,60 @@ export interface ToolContext {
    *  `setup` — the source of the project root (`ctx.location.directory` /
    *  `ctx.location.project`). */
   location?: { directory?: string; project?: { id: string; directory?: string; canonical?: string } }
+  /** The required registered project name a project-bound call names (the
+   *  binary's `APG_PROJECT`), resolved through `resolveProjectWorktree`. */
+  projectName?: string
+  /** The resolved worktree path `resolveProjectWorktree` returned for
+   *  `projectName` — the working directory every project-bound spawn runs in,
+   *  and the base stored repo-relative identities rebase against. */
+  worktree?: string
+  /** The caller's session-id ancestor chain, outermost→innermost, exported to
+   *  the binary as `APG_CALLER_ANCESTORS`. Sourced from the plugin's session
+   *  graph: the tools derive it with `sessionAncestors` from the plugin
+   *  context's `session.get`, walking `parentID`. The opencode 2.x
+   *  tool-executor context itself still supplies none. */
+  ancestors?: readonly string[]
 }
-
-/** The `directory` description every bookkeeping mutation tool gives its input:
- *  the mutations are legal only inside a project worktree, so there is no
- *  workspace-root fallback to name. */
-export const PROJECT_WORKTREE_DIRECTORY_DESCRIPTION =
-  "The project worktree the tool acts on (the worktree path printed by `apg project start`); there is no workspace-root default."
 
 /** The apg binary to spawn: APG_BINARY env override, default "apg" on PATH. */
 export function apgBinary(): string {
   return process.env.APG_BINARY || "apg"
 }
 
-/** Walks up looking for the project's `apg/.trans/db.lbug`. In a project
- *  worktree this resolves to the worktree's OWN `apg/` (and its branch DB) —
- *  never the main checkout's — so the tools work unchanged with cwd inside the
- *  worktree.
+/**
+ * Resolves a required registered project's worktree through the binary's
+ * `apg project resolve <projectName>` verb, returning exactly the path it
+ * prints (trimmed). The binary reads the main checkout's registry and refuses
+ * an unregistered name naming the registry path and the registered project
+ * names; that refusal is surfaced as a thrown `Error` naming the
+ * `apg project resolve <name>` command, its exit code, the cwd the lookup ran
+ * against and the binary's stderr verbatim — never a fabricated path and never
+ * a fallback to the caller's cwd.
  *
- *  The walk-up START comes from the plugin instance's V2 load location
- *  (`context.location`, captured from `ctx.location` at `setup`):
- *  `location.directory`, then `location.project.directory`, then
- *  `location.project.canonical` when present, then `process.cwd()` — the only
- *  context source read.
+ * The lookup runs from the caller's context directory chain
+ * (`context.location` / `process.cwd()`), so no new directory selector is
+ * added: `apg project resolve` walks up to the checkout's `apg/` from there.
  *
- *  `directory` (the tools' optional arg) is the caller's project directory and
- *  is AUTHORITATIVE: when given, the walk-up starts there and only there, so
- *  the returned project root is the caller's checkout — the base the curated
- *  tools rebase stored repo-relative identities onto
- *  (`requirements.requirement.absolute-paths-at-tool-boundary`) — never a
- *  project the session merely happens to have cwd in. The load-location/cwd
- *  dirs are fallbacks only when no `directory` is given. */
-export function findApgRoot(context: ToolContext, directory?: string): string | null {
-  const starts = directory
-    ? [directory]
-    : [
-        context.location?.directory,
-        context.location?.project?.directory,
-        context.location?.project?.canonical,
-        process.cwd(),
-      ]
-  for (const s of starts) {
-    if (!s) continue
-    let dir = s
-    while (true) {
-      if (existsSync(path.join(dir, "apg", ".trans", "db.lbug"))) return dir
-      const parent = path.dirname(dir)
-      if (parent === dir) break
-      dir = parent
-    }
+ * Real I/O (a subprocess), so it is covered by the opt-in suite e2e, never the
+ * side-effect-free unit tier.
+ */
+export async function resolveProjectWorktree(context: ToolContext, projectName: string): Promise<string> {
+  const cwd =
+    context.location?.directory ||
+    context.location?.project?.directory ||
+    context.location?.project?.canonical ||
+    process.cwd()
+  const result = await Bun.$`${apgBinary()} project resolve ${projectName}`.cwd(cwd).quiet().nothrow()
+  if (result.exitCode !== 0) {
+    throw new Error(
+      `apg project resolve ${projectName} failed (exit ${result.exitCode}):\ncwd: ${cwd}\n${result.stderr.toString().trim()}`,
+    )
   }
-  return null
+  const worktree = result.stdout.toString().trim()
+  if (!worktree) {
+    throw new Error(`apg project resolve ${projectName}: no worktree path on stdout (cwd: ${cwd})`)
+  }
+  return worktree
 }
 
 /**
@@ -114,18 +116,18 @@ export function findApgRoot(context: ToolContext, directory?: string): string | 
  * The suite runs with cwd inside `<main>/apg/.worktrees/<project>`, but the
  * write boundary the fs tools enforce is anchored to the MAIN checkout — the
  * repo root the worktree shares its `.git` with — so a tool must resolve
- * `<main>` from whatever directory the caller passed, in ANY string form
- * (relative, trailing slash, through a symlink). `root` is that main checkout;
- * `project` is the linked worktree's name `<project>`, or `null` when the
- * caller is in the main checkout itself.
+ * `<main>` from the caller's resolved project worktree. `root` is that main
+ * checkout; `project` is the linked worktree's name `<project>`, or `null` when
+ * the caller is in the main checkout itself.
  *
- * The START directory comes from the plugin instance's V2 load location
- * (`context.location`, captured from `ctx.location` at `setup`):
- * `location.directory`, then `location.project.directory`, then
- * `location.project.canonical` when present, then `process.cwd()` — the only
- * context source read. An explicit `directory` arg (the tools' optional
- * project dir) is AUTHORITATIVE: when given, the start is that path and only
- * that path.
+ * The fs-scope frame is anchored on `context.worktree` ALONE: when a project
+ * was resolved (every fs tool does this before asserting), that worktree is the
+ * sole start, so the frame root is the main checkout it belongs to and never a
+ * directory the session merely has cwd in. With no resolved worktree the START
+ * comes from the plugin instance's V2 load location (`context.location`,
+ * captured from `ctx.location` at `setup`): `location.directory`, then
+ * `location.project.directory`, then `location.project.canonical` when present,
+ * then `process.cwd()` — the only context source read.
  *
  * Resolution is canonical-first and path-first: the caller's directory is made
  * absolute and symlink-resolved, then the documented
@@ -145,10 +147,9 @@ export function findApgRoot(context: ToolContext, directory?: string): string | 
  */
 export async function mainCheckoutRoot(
   context: ToolContext,
-  directory?: string,
 ): Promise<{ root: string; project: string | null } | null> {
-  const starts = directory
-    ? [directory]
+  const starts = context.worktree
+    ? [context.worktree]
     : [
         context.location?.directory,
         context.location?.project?.directory,
@@ -479,44 +480,123 @@ export function findSymbolRebaseColumns(row: string[]): number[] {
  *  the producer and the discriminant cannot silently drift apart. */
 export const QUERY_FAILED_PREFIX = "apg query failed"
 
-/** The error string runCypher returns when no `apg/.trans/db.lbug` is found on
- *  the walk-up. Shared with `isQueryError` so the producer and the discriminant
- *  cannot silently drift apart. */
+/** The refusal the project-bound helpers surface when the caller has no
+ *  resolved project worktree (`context.worktree`): they never walk up from a
+ *  load location or cwd to find a database, so an unresolved project is a hard
+ *  refusal rather than a silent query against another checkout. Distinct from
+ *  `NO_DB_ERROR` and shared with `isQueryError`, so `runCypher`'s returned
+ *  refusal can never be misparsed as CSV. */
+export const MISSING_WORKTREE_ERROR =
+  "Error: no resolved project worktree. Resolve a registered project before running this tool."
+
+/** The no-database failure signal — no `apg/.trans/db.lbug` was found. Kept
+ *  distinct from `MISSING_WORKTREE_ERROR` and shared with `isQueryError` so the
+ *  discriminant and any producer cannot silently drift apart. */
 export const NO_DB_ERROR =
   "Error: no apg/.trans/db.lbug found. Run `apg scan` in the project root first."
 
+/** The narrow slice of opencode 2.x's session API the ancestor walk reads: one
+ *  `get({ sessionID })` lookup returning that session's optional `parentID`.
+ *  Typed structurally so this module never imports `@opencode/plugin` at
+ *  runtime, and the unit tier can inject a fake. */
+export interface SessionLookup {
+  get(input: { sessionID: string }): Promise<{ parentID?: string } | undefined | null>
+}
+
+/** The most session ids `sessionAncestors` will walk — the current session
+ *  plus its ancestors. Bounds the walk against a malformed or adversarial
+ *  session graph. */
+export const SESSION_ANCESTOR_MAX_DEPTH = 16
+
 /**
- * Runs a Cypher query against the project's db and returns CSV text with a
- * header row on success. On failure it returns an error STRING — never a throw,
- * never data — that `isQueryError` recognizes: either `NO_DB_ERROR` (no db
- * found) or a string beginning with `QUERY_FAILED_PREFIX`, carrying `apg
- * query`'s exit code and stderr verbatim. Both failure signals are built from
- * the constants above, which `isQueryError` also tests against, so the failure
- * contract stays structural rather than duplicated string literals.
+ * The caller's session-id chain, outermost→innermost (the current session
+ * last), derived from the plugin's session graph: starting at `sessionID`,
+ * follow each session's `parentID` through `session.get`, then reverse — the
+ * order the binary's `APG_CALLER_ANCESTORS` expects.
+ *
+ * Bounded to `SESSION_ANCESTOR_MAX_DEPTH` ids and cycle-safe: an id already in
+ * the chain ends the walk, so a `parentID` cycle can never loop. Tolerant of a
+ * failed or absent lookup — a throwing accessor, an omitted one, or a session
+ * with no `parentID` keeps what was safely derived instead of throwing, and a
+ * blank `sessionID` yields `[]`.
+ */
+export async function sessionAncestors(
+  session: SessionLookup | undefined,
+  sessionID: string,
+): Promise<string[]> {
+  const chain: string[] = []
+  const seen = new Set<string>()
+  let current = sessionID.trim()
+  while (current.length > 0 && chain.length < SESSION_ANCESTOR_MAX_DEPTH && !seen.has(current)) {
+    seen.add(current)
+    chain.push(current)
+    if (!session) break
+    try {
+      current = ((await session.get({ sessionID: current }))?.parentID ?? "").trim()
+    } catch {
+      break
+    }
+  }
+  return chain.reverse()
+}
+
+/** The caller's project environment for one child process: `APG_PROJECT` (the
+ *  required `context.projectName`), `APG_CALLER_SESSION` (`context.sessionID`)
+ *  and — only when the context carries a session-id chain — `APG_CALLER_ANCESTORS`
+ *  (outermost→innermost, trimmed, empties dropped). `process.env` is copied, never
+ *  mutated, and the caller's own cwd is never changed. Shared by `runCypher`
+ *  and `runInProject`. */
+function callerEnv(context: ToolContext): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    APG_PROJECT: context.projectName,
+    APG_CALLER_SESSION: context.sessionID,
+  }
+  const ancestors = (context.ancestors ?? []).map((id) => id.trim()).filter((id) => id.length > 0)
+  if (ancestors.length > 0) env.APG_CALLER_ANCESTORS = ancestors.join(",")
+  return env
+}
+
+/**
+ * Runs a Cypher query against the resolved project's db and returns CSV text
+ * with a header row on success. On failure it returns an error STRING — never a
+ * throw, never data — that `isQueryError` recognizes: `MISSING_WORKTREE_ERROR`
+ * (the caller has no resolved project worktree) or a string beginning with
+ * `QUERY_FAILED_PREFIX`, carrying `apg query`'s exit code, stderr verbatim and
+ * the resolved worktree it ran against.
+ * Both failure signals are built from the constants above, which `isQueryError`
+ * also tests against, so the failure contract stays structural rather than
+ * duplicated string literals.
+ *
+ * PROJECT BOUND: the query runs in the resolved `context.worktree` (through
+ * `resolveProjectWorktree`) with the caller's project environment set
+ * (`callerEnv`) — never the caller's cwd, and never a walk-up that could reach
+ * another checkout's database. A missing worktree is `MISSING_WORKTREE_ERROR`;
+ * a missing database inside it is the binary's own named refusal, surfaced
+ * through the same `QUERY_FAILED_PREFIX` string.
  *
  * DEFAULT-RAW seam (`requirements.requirement.absolute-paths-at-tool-boundary`):
  * with no `opts`, the stored form is returned verbatim, so raw `apg query` is
  * untouched. A curated tool opts in by naming the CSV columns that carry a
  * stored repo-relative identity; those cells are resolved to absolute paths
- * under the caller's project directory before the CSV is re-serialized. A
- * tool whose identity cell depends on the row's kind (e.g. `apg_find_symbol`,
- * where a File's identity is its fqn cell and a symbol's is its path cell)
- * passes a predicate `(row) => number[]` instead of a fixed column list. The
- * header row is never rebased.
+ * under the RESOLVED WORKTREE (`context.worktree`) before the CSV is
+ * re-serialized. A tool whose identity cell depends on the row's kind (e.g.
+ * `apg_find_symbol`, where a File's identity is its fqn cell and a symbol's is
+ * its path cell) passes a predicate `(row) => number[]` instead of a fixed
+ * column list. The header row is never rebased.
  */
 export async function runCypher(
   context: ToolContext,
   cypher: string,
-  directory?: string,
   opts?: { rebaseColumns?: number[] | ((row: string[]) => number[]) },
 ): Promise<string> {
-  const root = findApgRoot(context, directory)
+  const root = context.worktree
   if (!root) {
-    return NO_DB_ERROR
+    return MISSING_WORKTREE_ERROR
   }
-  const result = await Bun.$`${apgBinary()} query ${cypher}`.cwd(root).quiet().nothrow()
+  const result = await Bun.$`${apgBinary()} query ${cypher}`.cwd(root).env(callerEnv(context)).quiet().nothrow()
   if (result.exitCode !== 0) {
-    return `${QUERY_FAILED_PREFIX} (exit ${result.exitCode}):\n${result.stderr.toString().trim()}`
+    return `${QUERY_FAILED_PREFIX} (exit ${result.exitCode}):\n${result.stderr.toString().trim()}\nworktree: ${root}`
   }
   const out = result.stdout.toString().trim()
   const colsOpt = opts?.rebaseColumns
@@ -570,21 +650,90 @@ export function noteIfEmpty(out: string, note: string): string {
 
 /**
  * Runs an `apg` CLI subcommand (`apg node …` / `apg edge …` / `apg plan …` /
- * `apg review …` / `apg project …`) from the project root, returning its
- * stdout (or an error string prefixed with the subcommand). Authoring tools
- * are thin wrappers over this.
- */
-export async function runCli(context: ToolContext, args: string[], directory?: string): Promise<string> {
-  const root = findApgRoot(context, directory)
+ * `apg review …` / `apg project …`), returning its stdout (or an error string
+ * prefixed with the subcommand). Authoring tools are thin wrappers over this.
+ *
+ * `mainRoot` is the one main-checkout root override: `apg_project`'s `start`
+ * and `merge` are main-checkout operations with no project worktree to resolve,
+ * so they pass `mainCheckoutRoot`'s root. It is never a tool input or a project
+ * selector — every project-bound command runs through `runInProject` in the
+ * resolved worktree. With it omitted, the root is the resolved
+ * `context.worktree`; a caller with neither is refused with
+ * `MISSING_WORKTREE_ERROR`.
+ *
+ * The child environment copies `process.env` and names the caller session
+ * (`APG_CALLER_SESSION` from `context.sessionID`) so `apg project start`
+ * records the registry row's owner. `APG_PROJECT` is deliberately never set:
+ * `start` runs before the row exists, so a project binding would refuse it. */
+export async function runCli(context: ToolContext, args: string[], mainRoot?: string): Promise<string> {
+  const root = mainRoot ?? context.worktree
   if (!root) {
-    return NO_DB_ERROR
+    return MISSING_WORKTREE_ERROR
   }
-  const result = await Bun.$`${apgBinary()} ${args}`.cwd(root).quiet().nothrow()
+  const result = await Bun.$`${apgBinary()} ${args}`
+    .cwd(root)
+    .env({ ...process.env, APG_CALLER_SESSION: context.sessionID })
+    .quiet()
+    .nothrow()
   if (result.exitCode !== 0) {
     const cmd = [apgBinary(), ...args].join(" ")
-    return `${cmd} failed (exit ${result.exitCode}):\n${result.stderr.toString().trim()}`
+    return `${cmd} failed (exit ${result.exitCode}):\n${result.stderr.toString().trim()}\nroot: ${root}`
   }
   return result.stdout.toString().trim()
+}
+
+/**
+ * Runs an `apg` command in a resolved project worktree, with the caller's
+ * project environment set for that one child process: `APG_PROJECT` (the
+ * required `context.projectName`), `APG_CALLER_SESSION` (`context.sessionID`)
+ * and — only when the context carries a session-id chain —
+ * `APG_CALLER_ANCESTORS` (outermost→innermost, trimmed, empties dropped). The
+ * child's cwd is `context.worktree`; the caller's own cwd is never changed
+ * (`process.chdir` is never called).
+ *
+ * A resolved project is required: without `context.worktree` /
+ * `context.projectName` (from `resolveProjectWorktree`) this throws rather
+ * than falling back to the caller's cwd — an unresolved project never
+ * silently runs somewhere else.
+ *
+ * Returns stdout on success and, like `runCli`, the command's error string on
+ * a non-zero exit. When `opts.rebaseColumns` names the CSV columns carrying a
+ * stored repo-relative identity (the same option `runCypher` takes), those
+ * cells are resolved against the RESOLVED WORKTREE through
+ * `resolveProjectPath`, never against the caller's cwd.
+ *
+ * Real I/O (a subprocess), so it is covered by the opt-in suite e2e, never the
+ * side-effect-free unit tier.
+ */
+export async function runInProject(
+  context: ToolContext,
+  args: string[],
+  opts?: { rebaseColumns?: number[] | ((row: string[]) => number[]) },
+): Promise<string> {
+  const { worktree, projectName } = context
+  if (!worktree || !projectName) {
+    throw new Error("runInProject requires a resolved project (call resolveProjectWorktree first)")
+  }
+  const result = await Bun.$`${apgBinary()} ${args}`.cwd(worktree).env(callerEnv(context)).quiet().nothrow()
+  if (result.exitCode !== 0) {
+    const cmd = [apgBinary(), ...args].join(" ")
+    return `${cmd} failed (exit ${result.exitCode}):\n${result.stderr.toString().trim()}\nworktree: ${worktree}`
+  }
+  const out = result.stdout.toString().trim()
+  const colsOpt = opts?.rebaseColumns
+  if (!colsOpt || (Array.isArray(colsOpt) && colsOpt.length === 0)) return out
+  const rebased = csvToRows(out).map((row, i) => {
+    if (i === 0) return row
+    const cols = typeof colsOpt === "function" ? colsOpt(row) : colsOpt
+    return row.map((cell, j) => (cols.includes(j) ? resolveProjectPath(worktree, cell) : cell))
+  })
+  return rebased
+    .map((row) =>
+      row
+        .map((cell) => (/[",\n\r]/.test(cell) ? `"${cell.replace(/"/g, '""')}"` : cell))
+        .join(","),
+    )
+    .join("\n")
 }
 
 /** Extracts the project name from a project-scoped plan/review FQN
@@ -598,10 +747,10 @@ export function projectOf(fqn: string): string | null {
 }
 
 /** Parses `apg query`'s CSV output (header + rows, quoted fields) into rows.
- *  Guards the result first: a `runCypher` error string (query failure or
- *  missing DB) throws verbatim from `expectQueryOk` rather than being
- *  misparsed as data. Calling the parse boundary is therefore sufficient —
- *  callers cannot forget the guard. */
+ *  Guards the result first: a `runCypher` error string (query failure, missing
+ *  DB, or missing project worktree) throws verbatim from `expectQueryOk` rather
+ *  than being misparsed as data. Calling the parse boundary is therefore
+ *  sufficient — callers cannot forget the guard. */
 export function csvToRows(out: string): string[][] {
   const rows: string[][] = []
   for (const line of expectQueryOk(out).split("\n")) {
@@ -612,13 +761,18 @@ export function csvToRows(out: string): string[][] {
 }
 
 /**
- * True when a runCypher result is an error string (query failure or missing
- * DB), not CSV data — checked before it is ever fed to csvToRows. Tests the
- * exact signals runCypher builds (`QUERY_FAILED_PREFIX` / `NO_DB_ERROR`), so
- * the two cannot drift apart.
+ * True when a runCypher result is an error string (query failure, missing DB,
+ * or missing project worktree), not CSV data — checked before it is ever fed
+ * to csvToRows. Tests the exact signals the helpers build
+ * (`QUERY_FAILED_PREFIX` / `NO_DB_ERROR` / `MISSING_WORKTREE_ERROR`), so the
+ * discriminant and the producers cannot drift apart.
  */
 export function isQueryError(out: string): boolean {
-  return out.startsWith(QUERY_FAILED_PREFIX) || out.startsWith(NO_DB_ERROR)
+  return (
+    out.startsWith(QUERY_FAILED_PREFIX) ||
+    out.startsWith(NO_DB_ERROR) ||
+    out.startsWith(MISSING_WORKTREE_ERROR)
+  )
 }
 
 /**
@@ -861,21 +1015,24 @@ async function defaultBranchRef(projectRoot: string): Promise<string | null> {
  *
  * Real I/O — `Bun.$` git subprocesses with cwd at the project root — so it is
  * covered by the opt-in suite e2e, never the side-effect-free unit tier. The
- * pure `scopeProjectRequirements` consumes its result (the returned names feed
- * its `branchAdded` argument). Returns an empty set when no project root is
- * found, when no default branch resolves (a detached/unborn main checkout with
- * no `origin/HEAD`), or when the resolved name has neither a local nor a
- * remote-tracking ref, so the caller falls back to the Satisfies-only scope.
- * Only the first of these mirrors the binary's `default_branch`-None empty-delta
- * fallback; the unresolvable-ref case is an error there, and the suite stays
- * deliberately conservative (empty, not a throw).
+ * project root is the resolved worktree (`context.worktree`), so the delta is
+ * measured on the branch the worktree has checked out; a caller with no
+ * resolved project worktree is refused with `MISSING_WORKTREE_ERROR` (thrown —
+ * this helper returns a Set, so there is no string form to return). The pure
+ * `scopeProjectRequirements` consumes its result (the returned names feed its
+ * `branchAdded` argument). Returns an empty set when no default branch resolves
+ * (a detached/unborn main checkout with no `origin/HEAD`), or when the resolved
+ * name has neither a local nor a remote tracking ref, so the caller falls back
+ * to the Satisfies-only scope. The no-default-branch case mirrors the binary's
+ * `default_branch`-None empty-delta fallback; the unresolvable-ref case is an
+ * error there, and the suite stays deliberately conservative (empty, not a
+ * throw).
  */
 export async function branchAddedRequirementNames(
   context: ToolContext,
-  directory?: string,
 ): Promise<Set<string>> {
-  const root = findApgRoot(context, directory)
-  if (!root) return new Set()
+  const root = context.worktree
+  if (!root) throw new Error(MISSING_WORKTREE_ERROR)
   const branch = await defaultBranchRef(root)
   if (!branch) return new Set()
 
@@ -903,194 +1060,4 @@ export async function branchAddedRequirementNames(
   const added = new Set<string>()
   for (const name of names) if (!present.has(name)) added.add(name)
   return added
-}
-
-// ── Detached session start (apg_session) ───────────────────────────────────
-//
-// `apg session start` is a BLOCKING foreground server: it takes the worktree's
-// `apg/.trans/db.lbug` and the extended `specs.lock` flock for its whole life
-// and serves routed mutations/reads over a Unix socket until `apg session end`
-// (or `abort`) arrives. A suite tool cannot block on it, so
-// `startDetachedSession` spawns it in its OWN session/process group
-// (`detached: true`), waits until its socket answers live, and returns while the
-// coordinator keeps running — the caller (the `apg_session` tool) then routes
-// further `apg node`/`apg edge`/`apg query` calls through it.
-//
-// The socket is NOT re-derived here: a deeply nested worktree path exceeds the
-// OS `SUN_LEN`, so the binary falls back to a deterministic `/tmp` short path
-// the suite cannot reproduce, and it REPORTS whichever path it bound
-// ("apg session: listening on <path>", the same line every client-side resolver
-// keys off). This helper captures that line from the coordinator's stderr log,
-// which it KEEPS at `apg/.trans/session.log` — so a coordinator that exits after
-// the handshake leaves a diagnostic instead of vanishing with the tool call.
-
-/** The `apg session start` stderr prefix naming the socket it bound. */
-const SESSION_LISTENING_PREFIX = "listening on "
-
-/** A unit enum variant serializes as a bare quoted string on the session wire
- *  (serde's externally-tagged form), so the liveness probe is a `"Ping"` line
- *  whose `"Pong"` reply means a live coordinator. */
-const SESSION_PING = '"Ping"'
-const SESSION_PONG = '"Pong"'
-
-/** A live, detached `apg session start` coordinator. */
-export interface DetachedSession {
-  /** The project root — the checkout containing `apg/`. */
-  root: string
-  /** The Unix socket the live coordinator serves (absolute). */
-  socket: string
-  /** The detached coordinator's process id (diagnostics). */
-  pid: number
-  /**
-   * The coordinator's retained stderr log (`apg/.trans/session.log`), absolute —
-   * kept after a successful start so a crash that follows the handshake is
-   * diagnosable.
-   */
-  logPath: string
-}
-
-/** Tunables for `startDetachedSession`. */
-export interface StartSessionOptions {
-  /** How long to wait for the socket to answer live. Default 15000ms. */
-  timeoutMs?: number
-  /** Delay between liveness probes. Default 50ms. */
-  pollMs?: number
-}
-
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
-
-/**
- * True when a live coordinator answers a `Ping` at `socket` within `timeoutMs`.
- * Mirrors the binary's `session::live_session_at`: a stale socket file with no
- * listener behind it fails the connect, so only a genuinely live session reports
- * true. Real I/O (a Unix-socket connection), so it is covered by the opt-in
- * suite e2e, never the side-effect-free unit tier.
- */
-export function sessionLiveAt(socket: string, timeoutMs = 2000): Promise<boolean> {
-  return new Promise((resolve) => {
-    const conn = net.connect(socket)
-    let settled = false
-    // A hard, socket-event-independent deadline. In Bun a `net.connect` to a
-    // removed/nonexistent Unix socket path can leave the connection unsettled
-    // (neither `connect` nor `error` fires), so `conn.setTimeout` alone is not a
-    // guarantee. This timer always fires and `finish` clears it, so the promise
-    // resolves within `timeoutMs` no matter what the socket does.
-    let hardTimer: ReturnType<typeof setTimeout>
-    const finish = (live: boolean) => {
-      if (settled) return
-      settled = true
-      clearTimeout(hardTimer)
-      conn.destroy()
-      resolve(live)
-    }
-    hardTimer = setTimeout(() => finish(false), timeoutMs)
-    conn.setTimeout(timeoutMs, () => finish(false))
-    conn.on("error", () => finish(false))
-    conn.on("connect", () => conn.write(`${SESSION_PING}\n`))
-    conn.on("data", (chunk) => {
-      if (chunk.toString().includes(SESSION_PONG)) finish(true)
-    })
-  })
-}
-
-/**
- * Starts `apg session start` DETACHED for the caller's project and returns once
- * its socket answers live — the detached coordinator keeps running (it owns the
- * worktree DB and the extended flock) while this call returns immediately after
- * the liveness handshake.
- *
- * The INSTALLED binary is used, via the suite's normal `apgBinary()` resolution
- * (`APG_BINARY` override, else `apg` on `PATH`): the helper never builds or
- * points at a change-set. The opt-in suite e2e points `APG_BINARY` at a
- * candidate build the same way every other suite helper does.
- *
- * The coordinator runs in its OWN session/process group (`detached: true`), so
- * it outlives this process and is never signalled with the caller's process
- * group. Its stderr goes to a STABLE, project-local `apg/.trans/session.log`
- * that is KEPT after a successful start (truncated on each start), so a
- * coordinator that exits after the handshake leaves a diagnostic instead of
- * vanishing with the tool call.
- *
- * Returns a `DetachedSession` on success, or an error STRING on failure —
- * mirroring the lib's string-or-data subprocess contract (`runCli`): no DB
- * found (`NO_DB_ERROR`), a `start` that exited early (a second session already
- * owns the worktree, a bad layout, …), or a socket that never answered live
- * within the timeout. A timeout kills the half-started process. The captured
- * `start` output — and the retained log path — are carried in the returned
- * error for diagnosis.
- */
-export async function startDetachedSession(
-  context: ToolContext,
-  directory?: string,
-  options?: StartSessionOptions,
-): Promise<DetachedSession | string> {
-  const root = findApgRoot(context, directory)
-  if (!root) return NO_DB_ERROR
-  const timeoutMs = options?.timeoutMs ?? 15000
-  const pollMs = options?.pollMs ?? 50
-
-  // The coordinator's stderr log: a stable, project-local, gitignored path we
-  // read the bound-socket line from AND keep afterwards. A unique temp name
-  // would be undiscoverable once this process exits — exactly when a
-  // post-handshake crash needs the log.
-  const transDir = path.join(root, "apg", ".trans")
-  mkdirSync(transDir, { recursive: true })
-  const logFile = path.join(transDir, "session.log")
-  const fd = openSync(logFile, "w")
-  let proc: ReturnType<typeof Bun.spawn>
-  try {
-    proc = Bun.spawn([apgBinary(), "session", "start"], {
-      cwd: root,
-      // A truly detached coordinator: `detached: true` calls setsid() on POSIX,
-      // so the child starts a new session/process group and outlives this
-      // process, independent of its process group.
-      detached: true,
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: fd,
-    })
-  } catch (e) {
-    closeSync(fd)
-    return `apg session start failed to spawn: ${e instanceof Error ? e.message : String(e)}`
-  }
-  closeSync(fd)
-  proc.unref()
-
-  const log = (): string => {
-    try {
-      return readFileSync(logFile, "utf8")
-    } catch {
-      return ""
-    }
-  }
-
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const line = log()
-      .split("\n")
-      .find((l) => l.includes(SESSION_LISTENING_PREFIX))
-    if (line) {
-      const socket = line
-        .slice(line.indexOf(SESSION_LISTENING_PREFIX) + SESSION_LISTENING_PREFIX.length)
-        .trim()
-      if (socket) {
-        // Bound the probe by what remains of the overall deadline so the
-        // loop can never overshoot it, even if a single liveness probe is
-        // slow to settle.
-        const remaining = deadline - Date.now()
-        if (remaining <= 0) break
-        if (await sessionLiveAt(socket, remaining)) {
-          return { root, socket, pid: proc.pid, logPath: logFile }
-        }
-      }
-    }
-    // A start that exited early (already-live refusal, bad layout, …) never
-    // binds a socket: report its output instead of waiting out the deadline.
-    if (proc.exitCode !== null) {
-      return `apg session start failed (exit ${proc.exitCode}):\n${log().trim()}\nlog: ${logFile}`
-    }
-    await sleep(pollMs)
-  }
-  proc.kill()
-  return `apg session start did not become live within ${timeoutMs}ms:\n${log().trim()}\nlog: ${logFile}`
 }

@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "incomplete-record-promotion-test-config-reconstruction",
+  "body": "The fixture rebuilds the scan's `ScanConfigKey` from the cold scan's `Languages:` stderr line plus `classification_digest`, so a scan-log wording change or a new non-empty config dimension needs that reconstruction updated (the `CacheKey` equality assert fails loudly rather than passing vacuously); upgrade if the CLI's config becomes readable from the store. Like its sibling, the test needs the staged `gofrontend` and `go` on PATH, so it is a full-selection (`--e2e-full`) scenario and is not in the hermetic `--e2e` exclusion list; add the new scenario FQNs to `HERMETIC_E2E_EXCLUDES` when the hermetic selection must run without a Go toolchain.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.incremental_e2e.e2e.incomplete_record_promotes_its_language_into_the_target_set",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

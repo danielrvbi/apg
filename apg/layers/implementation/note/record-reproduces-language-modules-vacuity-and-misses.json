@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "record-reproduces-language-modules-vacuity-and-misses",
+  "body": "The predicate passes vacuously for a language whose reused units produce no Struct/Function/Agent declaration (a File-only stream such as `misc` or `sln`); that is intended — there is nothing to close over — but a caller that must also prove the language's mere presence should check the `Language` root separately. An unreadable `FactStore::candidate` unit is treated as a miss (returns false, so the frontend reruns) rather than as an incomplete-but-reusable record; distinguish \"unit absent\" from \"unit unreadable\" only if a caller needs that diagnosis. Closure is over declarations, not Module rows: a record that loses a module no declaration FQN names — a pure-intermediate module with no declarations beneath it, such as `go.scratch` beside `go.scratch.a` — still passes, and is kept in line only by the extract/replace path and the five-table equality oracle; the predicate does catch the C# namespace chain because those Modules are prefixes of declaration FQNs.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.warm.record_reproduces_language_modules",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

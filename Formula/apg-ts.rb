@@ -9,15 +9,15 @@ class ApgTs < Formula
   desc "TypeScript scanner frontend for apg"
   homepage "https://github.com/antz29/apg"
   url "https://github.com/antz29/apg.git",
-      tag:      "v0.29.2",
-      revision: "ee6363e0eef7024791fceeb21ded6dc7bd63fb28"
+      tag:      "v0.32.0",
+      revision: "e5f7527c42c454a8357a1787c8d81b8edc073369"
   license "MIT"
   head "https://github.com/antz29/apg.git", branch: "main"
 
   bottle do
-    root_url "https://github.com/antz29/apg/releases/download/v0.29.2"
-    rebuild 11
-    sha256 cellar: :any_skip_relocation, arm64_sequoia: "912249e08ae0fa208a169528a9a62995af54e7a7d7f14a9a97ebc55de78c6c1b"
+    root_url "https://github.com/antz29/apg/releases/download/v0.32.0"
+    rebuild 19
+    sha256 cellar: :any_skip_relocation, arm64_sequoia: "229baa21f908d64091eb48abf5afd83302d3dfe9339c7b1b47d5327df8037f47"
   end
 
   depends_on "node" # npm ci to fetch typescript at build; node at scan time

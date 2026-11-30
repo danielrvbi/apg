@@ -19,6 +19,11 @@
       "kind": "driven-by",
       "target": "requirements.requirement.scan-force-leaves-authored-and-source-state",
       "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.scaffolding-record-replaced-when-incomplete",
+      "properties": {}
     }
   ],
   "in": [

@@ -1,7 +1,6 @@
 //! Per-file fact units, the single-pass per-file index, and the module
-//! scaffolding — split out of the former single-file `src/cache.rs` (phase-04
-//! task-19 wave F). Behaviour preserving: `crate::cache::<name>` keeps
-//! resolving through the re-exports in [`crate::cache`].
+//! scaffolding. `crate::cache::<name>` resolves through the re-exports in
+//! [`crate::cache`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -10,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cache::{digest_str, kind_str, rel_path_of};
 use crate::graph::{Graph, Location, Node, NodeKind};
-use crate::layers::NodeProperties;
+use crate::layers::{LANGUAGE_ROOTS, NodeProperties};
 
 /// One node of a per-file fact unit: the minimal, serde-round-trippable shape
 /// needed to rebuild a [`Node`] without re-running a frontend. FQNs are already
@@ -34,7 +33,7 @@ pub struct FragNode {
     #[serde(default)]
     pub code_type: String,
     /// The erased parameter list of a Function node. It is the declaration
-    /// surface the win-B signature early-cutoff compares, so it must survive the
+    /// surface the signature early-cutoff compares, so it must survive the
     /// cache round-trip: without it a reused function would present an empty
     /// param list and a body-only edit could be misjudged as a signature change.
     #[serde(default)]
@@ -45,7 +44,7 @@ pub struct FragNode {
     pub status: Option<String>,
     /// A Struct's scanner-emitted metadata (the structural `json` stream's
     /// `pointer`/`type`/`value`/`items`/`truncated`); empty for every other node.
-    #[serde(default, skip_serializing_if = "NodeProperties::is_empty")]
+    #[serde(default)]
     pub properties: NodeProperties,
 }
 
@@ -144,7 +143,7 @@ fn edge_props(graph: &Graph, kind: &str, from: &str, to: &str) -> NodeProperties
 ///
 /// `reader_root` is the reading checkout's base. The stored graph is
 /// checkout-independent, so a unit written in one worktree composes verbatim in
-/// another at the same commit (task-6: cross-checkout reuse) — but a unit whose
+/// another at the same commit (cross-checkout reuse) — but a unit whose
 /// identity is an absolute spelling of the READER's own tree (e.g. a fragment
 /// re-projected under the reader) must normalize to the same repo-relative tail
 /// rather than leak the checkout path. Two clean checkouts of one commit
@@ -323,15 +322,15 @@ impl FileFragment {
         frag
     }
 
-    /// Derives this file's fragment from a one-pass [`FileIndex`] (phase-04
-    /// task-12). Identical to [`FileFragment::from_graph`] for the same graph
+    /// Derives this file's fragment from a one-pass [`FileIndex`]. Identical to
+    /// [`FileFragment::from_graph`] for the same graph
     /// and arguments, but it reads only this file's index buckets instead of
     /// rescanning the whole node map and all five edge sets — so building the
     /// ~1 003 located files' fragments costs ONE graph traversal, not
     /// `O(F*(N+E))`.
     ///
-    /// `from_graph` stays the pre-fix reference oracle (task-20 compares the
-    /// two); the production scan records through this method.
+    /// `from_graph` stays the pre-fix reference oracle; the production scan
+    /// records through this method.
     pub fn from_index(
         index: &FileIndex,
         abs_path: &str,
@@ -615,7 +614,7 @@ impl FileIndex {
 /// pure-intermediate `Module` (one with no `File` child) and every
 /// `Module -> Module` hierarchy edge are invisible to the fact cache. A partial
 /// scan that skips an unchanged language's frontend therefore cannot rebuild
-/// that scaffolding from the cached per-file units alone — the win-B-assembled
+/// that scaffolding from the cached per-file units alone — the assembled
 /// graph — and, with it, the database rows it lands in — would be structurally
 /// incomplete even though the spliced DB kept the seed's rows. This record is
 /// stored per language under the same cache-key dir as the fact units and
@@ -627,8 +626,8 @@ pub struct ModuleScaffolding {
     /// The scaffolding's `Module -> Module` `contains` edges `(from, to)`
     /// (sorted, deduped).
     pub edges: Vec<(String, String)>,
-    /// The `Language` node FQNs this scaffolding roots (PHASE_09 language
-    /// rooting) — the bare scan language ids. `#[serde(default)]` so a unit
+    /// The `Language` node FQNs this scaffolding roots — the bare scan language
+    /// ids. `#[serde(default)]` so a unit
     /// written before the field existed decodes as empty.
     #[serde(default)]
     pub languages: Vec<String>,
@@ -643,6 +642,26 @@ pub struct ModuleScaffolding {
 }
 
 impl ModuleScaffolding {
+    /// The digest of one language's **blob-identified observed file set**: every
+    /// entry of `entries` (`repo-relative path -> blob OID`) whose path belongs
+    /// to `lang`, paired as `path\0oid` in path order. It is the scaffolding
+    /// key's input-set component, so a changed, added or removed file addresses
+    /// a different record with no other input moving. The tool-owned top-level
+    /// `apg/` layout is pruned exactly as the scan prunes it — it never carries
+    /// a fact unit, so it is not an observed source file.
+    pub fn inputs_digest(lang: &str, entries: &BTreeMap<String, String>) -> String {
+        let joined: Vec<String> = entries
+            .iter()
+            .filter(|(rel, _)| {
+                *rel != "apg"
+                    && !rel.starts_with("apg/")
+                    && crate::incremental::language_of(rel) == lang
+            })
+            .map(|(rel, oid)| format!("{rel}\0{oid}"))
+            .collect();
+        digest_str(&joined.join("\0"))
+    }
+
     /// Extracts every language's module scaffolding from a resolved graph.
     ///
     /// Only **real** modules are considered — a `planned` placeholder (a
@@ -652,7 +671,24 @@ impl ModuleScaffolding {
     /// pure-intermediate modules (no file of their own) and file-less
     /// descendants (e.g. an inline `mod tests`) are attributed to the same
     /// language as the files that anchor the component. A component with no
-    /// attached file anywhere is an empty/planned placeholder and is dropped.
+    /// attached file anywhere is attributed to the language root its module FQNs
+    /// establish — every module FQN is `<language-id>.<identity>`, so its first
+    /// dot-segment names the owning language when it is a known root (the C#
+    /// namespace chain, whose namespaces and solution/project modules carry no
+    /// direct `File` child, is such a component) — and its modules, hierarchy
+    /// edges and `Language -> Module` edges are recorded. A component whose
+    /// first segments name no known root is an empty/planned placeholder and is
+    /// dropped.
+    ///
+    /// Each surviving component records its `Language` root and a
+    /// `Language -> Module` edge for **every** module of the component, derived
+    /// from that component's language rather than read back from
+    /// `graph.contains`: a module a reused unit contributed to the assembled
+    /// graph carries no language edge of its own, and a record written without
+    /// one would erase the root when the language is replayed. A **file-rooted**
+    /// language — one whose `Language -> File` edges carry its files with no
+    /// `Module` of their own (an all-namespace-less C# stream) — has no
+    /// component to walk, so it is recorded as a root-only entry.
     pub fn extract(graph: &Graph, scan_root: &Path) -> BTreeMap<String, ModuleScaffolding> {
         let real: BTreeSet<String> = graph
             .nodes
@@ -719,14 +755,39 @@ impl ModuleScaffolding {
                     }
                 }
             }
-            // No file anywhere in the component: an empty/planned placeholder,
-            // not scaffolding a scan should replay.
-            let Some(lang) = langs.into_iter().next() else {
-                continue;
+            // A component with no attached file anywhere is either a file-less
+            // real component - the C# namespace chain, whose namespaces and
+            // solution/project modules carry no direct `File` child, so no file
+            // anchors them - or an empty/planned placeholder. Every module FQN
+            // is `<language-id>.<identity>` and the roots are disjoint, so the
+            // first dot-segment names the owning language; the smallest root
+            // wins when a component somehow spans two. A component naming no
+            // known root stays dropped.
+            let lang = match langs.into_iter().next() {
+                Some(lang) => lang,
+                None => {
+                    let mut roots: BTreeSet<&str> = BTreeSet::new();
+                    for m in &component {
+                        if let Some(root) = m.split('.').next()
+                            && LANGUAGE_ROOTS.contains(&root)
+                        {
+                            roots.insert(root);
+                        }
+                    }
+                    let Some(root) = roots.into_iter().next() else {
+                        continue;
+                    };
+                    root.to_string()
+                }
             };
-            let entry = out.entry(lang).or_default();
+            let entry = out.entry(lang.clone()).or_default();
+            // The component's `Language` root and every module's
+            // `Language -> Module` edge, so a skipped language's root survives
+            // the incremental assembly.
+            entry.languages.push(lang.clone());
             for m in &component {
                 entry.modules.push(m.clone());
+                entry.language_edges.push((lang.clone(), m.clone()));
                 if let Some(files) = direct_files.get(m) {
                     entry.files.insert(m.clone(), files.clone());
                 }
@@ -736,19 +797,18 @@ impl ModuleScaffolding {
                     entry.edges.push((a.clone(), b.clone()));
                 }
             }
-            // PHASE_09: the component's `Language` root(s) and the
-            // `Language -> Module` edges, so a skipped language's root survives
-            // the incremental assembly.
-            for (a, b) in &graph.contains {
-                if component.contains(b)
-                    && graph
-                        .nodes
-                        .get(a)
-                        .is_some_and(|n| n.kind == NodeKind::Language)
-                {
-                    entry.languages.push(a.clone());
-                    entry.language_edges.push((a.clone(), b.clone()));
-                }
+        }
+        // A file-rooted language never enters a component walk above: its
+        // `Language -> File` edges carry its files with no `Module` of their
+        // own. Record its root alone so a replay rebuilds it.
+        for (a, b) in &graph.contains {
+            if graph
+                .nodes
+                .get(a)
+                .is_some_and(|n| n.kind == NodeKind::Language)
+                && graph.nodes.get(b).is_some_and(|n| n.kind == NodeKind::File)
+            {
+                out.entry(a.clone()).or_default().languages.push(a.clone());
             }
         }
         for scaffolding in out.values_mut() {

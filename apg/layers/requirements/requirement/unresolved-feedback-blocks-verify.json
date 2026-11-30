@@ -9,13 +9,13 @@
   "out": [],
   "in": [
     {
-      "kind": "contains",
-      "source": "requirements.requirement.feedback-survives-target-removal",
+      "kind": "driven-by",
+      "source": "domain.service.feedback-lifecycle",
       "properties": {}
     },
     {
-      "kind": "driven-by",
-      "source": "domain.service.feedback-lifecycle",
+      "kind": "contains",
+      "source": "requirements.requirement.feedback-follows-its-target",
       "properties": {}
     }
   ]

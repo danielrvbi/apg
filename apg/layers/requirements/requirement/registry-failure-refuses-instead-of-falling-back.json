@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "registry-failure-refuses-instead-of-falling-back",
+  "body": "A registry read opens the store for reading alone, and a lost or unreadable store or an undecodable row refuses the call naming the registry path and `apg project reconstruct`, rather than falling back to main or another checkout.",
+  "properties": {
+    "feature": "project-registry"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.project-registry",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "source": "requirements.user.navigator-agent",
+      "properties": {}
+    }
+  ]
+}

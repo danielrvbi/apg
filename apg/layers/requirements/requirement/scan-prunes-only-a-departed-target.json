@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "scan-prunes-only-a-departed-target",
+  "body": "A whole-tree scan deletes each feedback item whose target the previous scan emitted and a source-tree deletion or rename takes out of the scanned tree, and keeps every other item.",
+  "properties": {
+    "feature": "review-integrity"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.feedback-lifecycle",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "source": "requirements.requirement.feedback-follows-its-target",
+      "properties": {}
+    }
+  ]
+}

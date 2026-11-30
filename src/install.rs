@@ -2,15 +2,16 @@
 //! upgrade guide, distributed agents), the idempotent install/prune logic, and
 //! the `apg/` layout + `.gitignore` scaffolding.
 //!
-//! Extracted from the crate root as a cohesive single-responsibility module
-//! (phase-04 decomposition); no behaviour change — the same embedded bytes
-//! (`include_str!` paths stay `../opencode-suite/...`, resolved from `src/`),
-//! the same install/update/prune semantics, and the same printed output.
+//! A cohesive single-responsibility module: the embedded bytes (`include_str!`
+//! paths stay `../opencode-suite/...`, resolved from `src/`), the
+//! install/update/prune semantics, and the printed output.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{git, specs, version_gate};
+use anyhow::Context;
+
+use crate::{git, registry, specs, version_gate};
 
 /// The opencode tool suite that `apg init` installs into `~/.config/opencode/`.
 /// Each entry is a file under `plugins/` (opencode 2.x plugin discovery under
@@ -96,12 +97,6 @@ pub const SUITE_TOOLS: &[(&str, &str)] = &[
     (
         "apg_project.ts",
         include_str!("../opencode-suite/tools/apg_project.ts"),
-    ),
-    // Live session lifecycle: spawn `apg session start` detached, poll until
-    // live, then return while the session keeps running.
-    (
-        "apg_session.ts",
-        include_str!("../opencode-suite/tools/apg_session.ts"),
     ),
     // Plan/review suite.
     (
@@ -190,14 +185,6 @@ pub const SUITE_TOOLS: &[(&str, &str)] = &[
 /// opencode's plugin discovery).
 pub const APG_LIB: &str = include_str!("../opencode-suite/lib/apg.ts");
 
-/// The layout-upgrade guide that `apg init` installs into
-/// `~/.config/opencode/lib/apg-upgrade.md` next to the shared lib: version-field
-/// meaning, mismatch detection, upgrade steps (re-run init → re-scan),
-/// common-issue fixes. The R10 version gate's block text points at it.
-///
-/// Maintained inline here; if the suite tree (`opencode-suite/lib/`) ever
-/// gains an `apg-upgrade.md`, this const should flip to an `include_str!` of
-/// it like `APG_LIB` above.
 pub const APG_UPGRADE_DOC: &str = r#"# apg layout upgrades — the `apg/config.json` version field
 
 This guide is installed by `apg init` at `~/.config/opencode/lib/apg-upgrade.md`;
@@ -353,7 +340,7 @@ pub const MIGRATION_GUIDE: &str = "migration-guide.md";
 /// none exists, so the plugin files' `@opencode/plugin` import resolves.
 const OPENCODE_PACKAGE_JSON: &str = r#"{
   "dependencies": {
-    "@opencode/plugin": "2.0.29"
+    "@opencode/plugin": "2.4.3"
   }
 }
 "#;
@@ -481,6 +468,30 @@ pub fn prune_stale_suite(opencode_dir: &Path) -> std::io::Result<usize> {
     Ok(pruned)
 }
 
+/// Merges the embedded plugin pin into an existing `package.json` string: sets
+/// `dependencies["@opencode/plugin"]` to the version `embedded` declares and
+/// preserves every other key and dependency. Returns `None` when
+/// `existing_json` is not a JSON object or `embedded` carries no plugin pin —
+/// the caller then leaves the user's manifest untouched.
+fn merge_plugin_pin(existing_json: &str, embedded: &str) -> Option<String> {
+    let pin = serde_json::from_str::<serde_json::Value>(embedded)
+        .ok()?
+        .get("dependencies")?
+        .get("@opencode/plugin")?
+        .clone();
+    let mut manifest: serde_json::Value = serde_json::from_str(existing_json).ok()?;
+    let dependencies = manifest
+        .as_object_mut()?
+        .entry("dependencies")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    dependencies
+        .as_object_mut()?
+        .insert("@opencode/plugin".to_string(), pin);
+    let mut merged = serde_json::to_string_pretty(&manifest).ok()?;
+    merged.push('\n');
+    Some(merged)
+}
+
 /// Installs (or updates) the apg suite into the V2 `opencode_dir` layout: every
 /// `SUITE_TOOLS` plugin file into `plugins/`, the shared lib + upgrade guide
 /// into `lib/` (beside the plugins, outside opencode's plugin discovery), the
@@ -489,7 +500,10 @@ pub fn prune_stale_suite(opencode_dir: &Path) -> std::io::Result<usize> {
 /// files. Returns `(suite files written/updated, agents written/updated, files
 /// pruned)` — the two populations counted separately. `cmd_init` calls it
 /// against `~/.config/opencode/`; tests call it against a temp dir. The
-/// package.json scaffold is only written when absent (never clobbered). The
+/// package.json scaffold is written only when absent; an existing one is merged
+/// so its `@opencode/plugin` pin becomes this binary's embedded version (every
+/// other key and dependency preserved), and is left untouched with a warning
+/// when it is unparseable or unreadable. The
 /// embedded agent/tool prose it delivers carries the coordinator-mediated
 /// feedback cycle: the owning writer returns an ACTIONED/WONT-FIX claim and the
 /// coordinator performs the shallow claim-vs-change check and then actions the
@@ -502,7 +516,23 @@ pub fn install_suite(opencode_dir: &Path) -> anyhow::Result<(usize, usize, usize
     std::fs::create_dir_all(&agents_dir)?;
 
     let pkg_path = opencode_dir.join("package.json");
-    if !pkg_path.exists() {
+    if pkg_path.exists() {
+        match std::fs::read_to_string(&pkg_path) {
+            Ok(existing) => match merge_plugin_pin(&existing, OPENCODE_PACKAGE_JSON) {
+                Some(merged) => {
+                    write_if_changed(&pkg_path, &merged)?;
+                }
+                None => eprintln!(
+                    "warning: {} is not valid JSON; leaving it unchanged — the suite's `@opencode/plugin` import will not resolve until it declares the dependency",
+                    pkg_path.display()
+                ),
+            },
+            Err(e) => eprintln!(
+                "warning: could not read {} ({e}); leaving it unchanged",
+                pkg_path.display()
+            ),
+        }
+    } else {
         std::fs::write(&pkg_path, OPENCODE_PACKAGE_JSON)?;
     }
     let mut suite_files = 0usize;
@@ -518,7 +548,7 @@ pub fn install_suite(opencode_dir: &Path) -> anyhow::Result<(usize, usize, usize
     if write_if_changed(&lib_dir.join("apg.ts"), APG_LIB)? {
         suite_files += 1;
     }
-    // The upgrade guide the R10 gate's block text points at (task-4).
+    // The upgrade guide the R10 gate's block text points at.
     // Best-effort with a warning: an unwritable ~/.config/opencode must not
     // fail init (mirrors the npm-install failure handling below).
     let upgrade_doc_path = lib_dir.join("apg-upgrade.md");
@@ -697,7 +727,8 @@ fn write_migration_guide(apg_dir: &Path, old_version: Option<&str>) {
 /// item — so a scaffolded reviewer never inherits writer-action wording. Init
 /// is the layout's versioning/upgrade act (R9/R10): it re-runs idempotently
 /// and writes the binary version into `apg/config.json` (user code_type rules
-/// untouched) — `apg scan` and `apg project start` refuse to touch a layout
+/// untouched) only after the built-in `main` registry row and the suite install
+/// have landed — `apg scan` and `apg project start` refuse to touch a layout
 /// whose version is missing or does not share the binary's major.minor.
 pub(crate) fn cmd_init(args: &[String]) -> anyhow::Result<()> {
     let dir = if args.is_empty() {
@@ -755,32 +786,85 @@ pub(crate) fn cmd_init(args: &[String]) -> anyhow::Result<()> {
     if !cfg_path.exists() {
         std::fs::write(&cfg_path, DEFAULT_CONFIG_JSON)?;
     }
-    // The binary-managed version field (R9): init is the layout's upgrade
-    // act — write-through on every init, idempotent when already current.
-    // Capture the PREVIOUS version first (before the write overwrites it): it
-    // is the "from" bound of the migration guide written next.
+    // Capture the PREVIOUS version first: it is the "from" bound of the
+    // migration guide below. The binary-managed version field itself (R9) is
+    // written LAST, once the `main` registry row and the suite install have
+    // landed — writing it early would make a retry see a current version, skip
+    // the guide slice, and never finish the upgrade.
     let old_version = version_gate::config_version(&apg_dir);
     // The changelog-sliced migration guide (best-effort): the migration-agent
     // reads it from the repo's apg/ dir and works the tasks for the delta. It
     // is written ONLY when the layout version actually advances — a same-version
     // re-init is a no-op and must not clobber a still-pending guide. It is also
-    // written BEFORE the version bump below, so a failed guide write leaves the
+    // written BEFORE the version write below, so a failed guide write leaves the
     // layout on its old version and re-running `apg init` re-slices the same
     // (old, new] range.
     if old_version.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
         write_migration_guide(&apg_dir, old_version.as_deref());
     }
-    version_gate::ensure_config_version(&apg_dir, env!("CARGO_PKG_VERSION"))?;
+
+    // Register the built-in `main` row in the main checkout's project registry
+    // (`<main>/apg/.trans/projects.db`) on every init. Git is discovered
+    // tolerantly from the target: outside a repository (the pre-git bootstrap)
+    // the target itself is the main root and the row carries no branch. A
+    // re-init refreshes the worktree and branch, clears the owner, and keeps the
+    // original creation time — `main` is one row however often init runs.
+    let identity = git::repo_identity(&apg_dir).ok();
+    let main_root = identity
+        .as_ref()
+        .map(|id| id.main_root.clone())
+        .unwrap_or_else(|| dir.clone());
+    let branch = identity.and_then(|id| id.branch);
+    let path = registry::registry_path(&main_root);
+    let reg = registry::Registry::open(&path)
+        .with_context(|| format!("opening the project registry at {}", path.display()))?;
+    // The write-side lookup: a `main` row this binary cannot decode (written by
+    // another binary version) is treated as absent and a fresh row upserted, so
+    // init heals the index instead of aborting on it.
+    let mut entry = match reg.get_or_absent("main")? {
+        Some(existing) => existing,
+        None => registry::RegistryEntry::new("main", &main_root),
+    };
+    entry.worktree = main_root;
+    entry.branch = branch;
+    entry.owner = None;
+    reg.put(&entry)?;
 
     let opencode_dir = user_opencode_dir()?;
     let (suite_files, agents, pruned) = install_suite(&opencode_dir)?;
 
-    if !opencode_dir
+    // The binary-managed version field (R9) is the LAST mutation of the upgrade
+    // act: it names only a version whose built-in `main` registry row and suite
+    // install both landed. A registry or suite-install failure above returns
+    // before this line, so the previous version stays in place and re-running
+    // `apg init` resumes the upgrade instead of short-circuiting on a version
+    // that claims work it never did.
+    version_gate::ensure_config_version(&apg_dir, env!("CARGO_PKG_VERSION"))?;
+
+    // Re-run `bun install` only when the installed `@opencode/plugin` directory
+    // is absent, or its version is known and differs from the pin this binary
+    // embeds (the same `OPENCODE_PACKAGE_JSON` `merge_plugin_pin` merges). A
+    // present directory whose version is unknown — a bare `node_modules` stub
+    // or an unreadable manifest — needs no network work: a re-init whose tree
+    // already matches the pin skips the install, and an unknown version cannot
+    // justify one.
+    let plugin_dir = opencode_dir
         .join("node_modules")
         .join("@opencode")
-        .join("plugin")
-        .exists()
-    {
+        .join("plugin");
+    let pinned = serde_json::from_str::<serde_json::Value>(OPENCODE_PACKAGE_JSON)
+        .ok()
+        .and_then(|m| {
+            m["dependencies"]["@opencode/plugin"]
+                .as_str()
+                .map(str::to_owned)
+        });
+    let installed = std::fs::read_to_string(plugin_dir.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|m| m["version"].as_str().map(str::to_owned));
+    let stale = matches!((&pinned, &installed), (Some(p), Some(i)) if p != i);
+    if !plugin_dir.is_dir() || stale {
         let status = Command::new("bun")
             .arg("install")
             .current_dir(&opencode_dir)

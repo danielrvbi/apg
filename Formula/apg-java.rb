@@ -5,15 +5,15 @@ class ApgJava < Formula
   desc "Java scanner frontend for apg"
   homepage "https://github.com/antz29/apg"
   url "https://github.com/antz29/apg.git",
-      tag:      "v0.29.2",
-      revision: "ee6363e0eef7024791fceeb21ded6dc7bd63fb28"
+      tag:      "v0.32.0",
+      revision: "e5f7527c42c454a8357a1787c8d81b8edc073369"
   license "MIT"
   head "https://github.com/antz29/apg.git", branch: "main"
 
   bottle do
-    root_url "https://github.com/antz29/apg/releases/download/v0.29.2"
-    rebuild 11
-    sha256 cellar: :any_skip_relocation, arm64_sequoia: "e63cc4e4490bdbaa076175ab07efeebe216bc3bd672c9cefb16f1cf608ebb4b2"
+    root_url "https://github.com/antz29/apg/releases/download/v0.32.0"
+    rebuild 19
+    sha256 cellar: :any_skip_relocation, arm64_sequoia: "e4cbf53cb1b9d19fda728d11af20e70a1392208b9d33eaf525432254ad459d93"
   end
 
   depends_on "openjdk" # javac to build the frontend; java at runtime

@@ -2,12 +2,12 @@
   "layer": "solution",
   "type": "component",
   "name": "tool-path-resolution",
-  "body": "The suite tools' path-resolution component: the shared plumbing that discovers the project root and joins a stored repo-relative identity back to an absolute path, owning the tool side of the relative-absolute boundary.",
+  "body": "The suite plumbing that resolves a registered project's worktree through the binary's project-resolve verb, joins a stored repo-relative identity to an absolute path, and owns the resolution boundary on both the tool and binary sides.",
   "properties": {},
   "out": [
     {
       "kind": "implemented-by",
-      "target": "ts.apg-opencode-suite.lib.apg.findApgRoot",
+      "target": "rust.apg.project_cmd.project_resolve",
       "properties": {}
     },
     {
@@ -23,6 +23,11 @@
     {
       "kind": "realises",
       "target": "domain.service.graph-identity",
+      "properties": {}
+    },
+    {
+      "kind": "realises",
+      "target": "domain.service.project-registry",
       "properties": {}
     }
   ],

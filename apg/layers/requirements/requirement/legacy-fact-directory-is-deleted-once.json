@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "legacy-fact-directory-is-deleted-once",
+  "body": "The legacy `<git-common-dir>/apg/facts/` directory is retired on the first successful open and deleted best-effort, while the per-worktree `apg/.trans/cache` survives.",
+  "properties": {
+    "feature": "scan-cache"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.fact-store-persistence",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "source": "requirements.user.navigator-agent",
+      "properties": {}
+    }
+  ]
+}

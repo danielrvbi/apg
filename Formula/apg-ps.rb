@@ -11,15 +11,15 @@ class ApgPs < Formula
   desc "PowerShell scanner frontend for apg"
   homepage "https://github.com/antz29/apg"
   url "https://github.com/antz29/apg.git",
-      tag:      "v0.29.2",
-      revision: "ee6363e0eef7024791fceeb21ded6dc7bd63fb28"
+      tag:      "v0.32.0",
+      revision: "e5f7527c42c454a8357a1787c8d81b8edc073369"
   license "MIT"
   head "https://github.com/antz29/apg.git", branch: "main"
 
   bottle do
-    root_url "https://github.com/antz29/apg/releases/download/v0.29.2"
-    rebuild 1
-    sha256 cellar: :any_skip_relocation, arm64_sequoia: "fac64e374cab08d975f5149a5ddf14abd0ec0241fe43c4d904a93e39700a46df"
+    root_url "https://github.com/antz29/apg/releases/download/v0.32.0"
+    rebuild 9
+    sha256 cellar: :any_skip_relocation, arm64_sequoia: "5a2bd1fa6bed43f0d814163b46a76ce60dfc3f48a6e0bc2dbfb8e22f34179a8c"
   end
 
   # A bottle block is merged here by the bottle workflow once this formula is

@@ -19,6 +19,11 @@
       "kind": "realises",
       "target": "domain.service.agent-fs-operations",
       "properties": {}
+    },
+    {
+      "kind": "realises",
+      "target": "domain.service.project-authorisation",
+      "properties": {}
     }
   ],
   "in": [

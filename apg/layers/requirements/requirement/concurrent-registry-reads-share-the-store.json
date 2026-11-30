@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "concurrent-registry-reads-share-the-store",
+  "body": "Concurrent read-only opens of the project registry share the store, and a transient open failure is retried a bounded number of times and surfaced as a named failure, so parallel suite calls each resolve on that shared read class.",
+  "properties": {
+    "feature": "project-registry"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "requires",
+      "source": "requirements.user.navigator-agent",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "source": "domain.service.project-registry",
+      "properties": {}
+    }
+  ]
+}

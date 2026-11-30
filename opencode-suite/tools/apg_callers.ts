@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
-import { runCypher, lit, codeTypeCondition, noteIfEmpty, type ToolContext } from "../lib/apg.ts"
+import { runCypher, lit, codeTypeCondition, noteIfEmpty, resolveProjectWorktree, sessionAncestors, type ToolContext } from "../lib/apg.ts"
 
-type ApgCallersInput = { directory?: string; fqn: string; codeType?: string; limit?: string }
+type ApgCallersInput = { project: string; fqn: string; codeType?: string; limit?: string }
 
 export default Plugin.define({
   id: "apg_callers",
@@ -15,9 +15,9 @@ export default Plugin.define({
         input: {
           type: "object",
           properties: {
-            directory: {
+            project: {
               type: "string",
-              description: "Project root directory (a worktree path to operate on). Defaults to the workspace root.",
+              description: "The registered project name (as recorded by `apg project start` / `apg init`). The tool resolves it to that project's worktree.",
             },
             fqn: {
               type: "string",
@@ -29,7 +29,7 @@ export default Plugin.define({
             },
             limit: { type: "string", description: "Max results (default 500, max 1000)" },
           },
-          required: ["fqn"],
+          required: ["project", "fqn"],
           additionalProperties: false,
         },
         async execute(raw, context) {
@@ -40,7 +40,10 @@ export default Plugin.define({
             messageID: context.messageID,
             id: context.id,
             location: ctx.location,
+            ancestors: await sessionAncestors(ctx.session, context.sessionID),
           }
+          merged.projectName = input.project
+          merged.worktree = await resolveProjectWorktree(merged, input.project)
           const fqn = input.fqn
           if (!fqn) return { content: "Error: fqn is required" }
           const limit = input.limit ? Math.max(1, Math.min(1000, Number(input.limit))) : 500
@@ -50,7 +53,7 @@ export default Plugin.define({
           if (ctCond) cypher += ` WHERE ${ctCond}`
           cypher += ` RETURN c.fqn, c.path, c.start_line, c.end_line, c.code_type ORDER BY c.fqn LIMIT ${limit}`
           // Column 1 is the caller's source-file `path` (stored repo-relative).
-          const out = await runCypher(merged, cypher, input.directory, { rebaseColumns: [1] })
+          const out = await runCypher(merged, cypher, { rebaseColumns: [1] })
           return {
             content: noteIfEmpty(
               out,

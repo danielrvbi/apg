@@ -2,7 +2,7 @@
   "layer": "domain",
   "type": "service",
   "name": "source-layout",
-  "body": "The capability that lays apg's first-party source out as cohesive modules with a reachable library surface and tier-separable tests.",
+  "body": "The capability that lays apg's first-party source out as cohesive modules with a reachable library surface and tier-separable tests, and builds and stages its development artifacts and test fixtures at a cost that follows the change.",
   "properties": {},
   "out": [
     {
@@ -12,7 +12,47 @@
     },
     {
       "kind": "driven-by",
+      "target": "requirements.requirement.default-gate-test-step-builds-no-e2e-binary",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.dev-artifacts-shared-across-worktrees",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.dev-profile-bounds-dependency-debug-info",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.e2e-binary-parallelism",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
       "target": "requirements.requirement.e2e-fixtures-author-pre-scan-through-the-single-file-writer",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.e2e-selection-splits-hermetic-and-full",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.fixtures-build-the-database-shape-once",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.frontend-rerun-set-is-production-source",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.full-e2e-selection-is-complete",
       "properties": {}
     },
     {
@@ -32,12 +72,22 @@
     },
     {
       "kind": "driven-by",
+      "target": "requirements.requirement.repo-gate-suite-test-type-check",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
       "target": "requirements.requirement.repo-gate-suite-type-check",
       "properties": {}
     },
     {
       "kind": "driven-by",
       "target": "requirements.requirement.spec-only-splice-equivalence-tests",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.test-database-config-is-fixture-sized",
       "properties": {}
     },
     {
@@ -55,6 +105,11 @@
     {
       "kind": "contains",
       "source": "domain.group.source-layout",
+      "properties": {}
+    },
+    {
+      "kind": "realises",
+      "source": "solution.component.dev-build-staging",
       "properties": {}
     },
     {

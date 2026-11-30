@@ -188,6 +188,8 @@ Patterns match a resource's whole value (`*` spans `/`, `?` matches one characte
 between a call and its effect: a tool action is reachable only when granted by its rule and passes
 `Tool.Options.permission`; the plugin's `fsScopeDecision` also asserts `edit` over the same main-anchored
 paths — an edit needs both gates, and yours denies at gate 1.
+
+**Project binding.** Every apg suite tool takes a **required registered project name** (`project`) and has **no `directory` or other path selector**. The name resolves to that project's worktree through the binary's `apg project resolve`, and an unregistered name is refused naming the registry and the registered projects. An **ownerless** registered project refuses every use until a session claims it with `apg project claim <name>` (the `apg_project` tool's `claim` action).
 You can:
 - read/glob/grep the tree except `apg/.trans/**` and `apg/layers/**` (repo-local and every
   `apg/.worktrees/*/` mirror); `external_directory` `/tmp/**`; shell only `ls *`, `wc *`,
@@ -201,8 +203,12 @@ You can:
   milestone with `apg_plan_complete`; track work with `todowrite`.
 You cannot:
 - edit any file, node, or plan; hold no `apg_plan_done`/`apg_plan_undone`/`apg_plan_note`/
-  `apg_plan_add`, no `apg_node`/`apg_edge`, no `apg_session`, no `apg_scan`; call
+  `apg_plan_add`, no `apg_node`/`apg_edge`, no `apg_scan`; call
   `apg_review_action` (coordinator-only); run any shell outside the allowlist above.
+
+There is no `apg_session` tool and no session lifecycle: each `apg` invocation is its own
+session, read-only by default, and a durable write upgrades that same invocation under the
+blocking worktree lock — so there is nothing to start, save or end.
 ## Process
 ### Graph first, then file read
 The code graph is the single source of truth; these rules hold for every review.
@@ -270,9 +276,18 @@ durable targets need `--project <p>`, routing into the branch's transient mirror
   no node, and is the acceptance criteria you check.
 - **Task assignment and operations**: each task assigns exactly one `assigned-to` Agent and may
   name the Component it `implements`; the code it touches is a per-kind operation edge —
-  `creates` (the *planned* destination only), `modifies`/`deletes` (code that must already
-  resolve in the scanned graph), `renames`/`moves` (the live source plus the `target`
-  destination) — and an empty edge set is a target-less activity.
+  `creates` (the *planned* destination only); `modifies` (existing scanned code, or a planned
+  node licensed by a `creates` of the same FQN in an earlier plan phase); `deletes` (code that
+  must already resolve in the scanned graph); `renames`/`moves` (the live source plus the
+  `target` destination) — and an empty edge set is a target-less activity. The Agent's declared
+  `permissions:` grant (its `.opencode/agents/**` definition) must cover every operation-edge
+  target's file path: compare its worktree-rooted grant glob (`apg/.worktrees/*/<path>`) against
+  the repo-relative target path (`requirements.constraint.code-writer-scope-worktree-only`) and
+  cite the deciding permission line as evidence. Ownership follows the path glob, not the
+  language label — suite TypeScript under `opencode-suite/**` belongs to the core implementer,
+  not the TS frontend Agent; `AGENTS.md`/`scripts/**` belong to the build implementer. A grant
+  excluding any target path is a blocking finding (the assignment must change), even though the
+  binary accepts any roster Agent.
 - **Gate ownership**: the repo gate belongs to the **gate-owning Agent**; a gate task is done
   only on that Agent's observed green run, never asserted from a retired gate kind.
 - **Planned nodes** live at their real code FQN with `status: planned`; a **branch scan**
@@ -284,7 +299,7 @@ durable targets need `--project <p>`, routing into the branch's transient mirror
 Useful `apg_query` patterns:
 ```cypher
 MATCH (pp:PlanPhase)-[:Satisfies]->(r:Requirement) RETURN pp.fqn, r.fqn, r.body;
-MATCH (s:Service)-[:DrivenBy]->(r:Requirement)<-[:Realises]-(c:Component)-[:SpecImplementedBy]->(code) RETURN s.fqn, r.fqn, c.fqn, code.fqn;
+MATCH (s:Service)-[:DrivenBy]->(r:Requirement), (c:Component)-[:Realises]->(s), (c)-[:SpecImplementedBy]->(code) RETURN s.fqn, r.fqn, c.fqn, code.fqn;
 MATCH (c:Constraint) WHERE c.fqn STARTS WITH 'requirements.constraint.' RETURN c.fqn, c.body;
 MATCH (n:Note)-[:Details]->(x) WHERE x.fqn = '<fqn>' RETURN n.fqn, n.body;
 MATCH (f:Feedback)-[:Reviews]->(n) WHERE n.fqn = '<target-fqn>' RETURN f.fqn, f.status, f.disposition;

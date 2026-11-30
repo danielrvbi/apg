@@ -8,15 +8,15 @@ class ApgCobol < Formula
   desc "COBOL scanner frontend for apg"
   homepage "https://github.com/antz29/apg"
   url "https://github.com/antz29/apg.git",
-      tag:      "v0.29.2",
-      revision: "ee6363e0eef7024791fceeb21ded6dc7bd63fb28"
+      tag:      "v0.32.0",
+      revision: "e5f7527c42c454a8357a1787c8d81b8edc073369"
   license "MIT"
   head "https://github.com/antz29/apg.git", branch: "main"
 
   bottle do
-    root_url "https://github.com/antz29/apg/releases/download/v0.29.2"
-    rebuild 5
-    sha256 cellar: :any_skip_relocation, arm64_sequoia: "5c5026af5789bb0c50d901d762c2b135e33b9218ca14eefd1f52c2a08421ee82"
+    root_url "https://github.com/antz29/apg/releases/download/v0.32.0"
+    rebuild 13
+    sha256 cellar: :any_skip_relocation, arm64_sequoia: "cbaf7baa0c7a89ea6e7fe9bb2ad74214cff40966f2312d57068b93d3d4ea3c30"
   end
 
   # A bottle block is merged here by the bottle workflow once this formula is

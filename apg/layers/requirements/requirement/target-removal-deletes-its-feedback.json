@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "target-removal-deletes-its-feedback",
+  "body": "Removing a node or a plan phase, task, or planned node deletes every feedback item reviewing it together with its reviewed-target reference and reports how many it deleted, a target with none reporting zero.",
+  "properties": {
+    "feature": "review-integrity"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.feedback-lifecycle",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "source": "requirements.requirement.feedback-follows-its-target",
+      "properties": {}
+    }
+  ]
+}

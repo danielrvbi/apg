@@ -2,7 +2,7 @@
   "layer": "requirements",
   "type": "requirement",
   "name": "cli-session-read-your-writes",
-  "body": "A read routed through a live session observes every mutation at the moment it lands in the held database, saved or pending, while a read with the session absent returns the last saved state.",
+  "body": "A read observes the committed database, taking the lock as needed, so a read after a write returns sees that write and a read during a write observes a complete committed state.",
   "properties": {
     "feature": "cli-session-substrate"
   },

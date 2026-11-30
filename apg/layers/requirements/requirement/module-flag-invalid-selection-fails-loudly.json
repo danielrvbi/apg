@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "module-flag-invalid-selection-fails-loudly",
+  "body": "A --module value that names a missing directory fails the scan with a named error rather than an empty or partial graph, and a frontend that cannot honour the flag fails the same way.",
+  "properties": {
+    "feature": "module-selection"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.module-selection",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "source": "requirements.user.scan-operator",
+      "properties": {}
+    }
+  ]
+}

@@ -20,14 +20,14 @@ public static class Program
             return 1;
         }
 
-        string rootDir = Path.GetFullPath(args[0]);
+        string rootDir = PhysicalPath(args[0]);
         var moduleDirs = new List<string>();
         var excludePatterns = new List<string>();
         // `--id-prefix <p>` (default "n") keeps opaque ids unique across
         // frontends when a scan merges multiple languages (each frontend
         // starts its counter at `n1`).
         string idPrefix = "n";
-        // The phase-02 target-set hand-off (the pinned interface): `--targets`
+        // The target-set hand-off (the pinned interface): `--targets`
         // is an emission filter, `--cache-dir`/`--cache-key` locate the shared
         // per-language artifact directory.
         string? targetsPath = null;
@@ -42,7 +42,7 @@ public static class Program
                 i++;
                 if (i < args.Length)
                 {
-                    moduleDirs.Add(Path.GetFullPath(Path.Combine(rootDir, args[i])));
+                    moduleDirs.Add(PhysicalPath(Path.Combine(rootDir, args[i])));
                 }
             }
             else if (args[i] == "--id-prefix")
@@ -115,6 +115,40 @@ public static class Program
         }
     }
 
+    /// Resolves a path to its physical (symlink-free) form by resolving the link
+    /// chain of each existing component against its prefix — a final-component
+    /// `ResolveLinkTarget` alone would miss an ancestor link (macOS `/tmp` and
+    /// `/var` are themselves links). A component that cannot be read or resolved
+    /// keeps its lexical spelling, so a non-existent tail still yields a usable
+    /// path.
+    private static string PhysicalPath(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root)) return full;
+        var current = root!;
+        foreach (var part in full.Substring(root.Length)
+                     .Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                            StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, part);
+            try
+            {
+                var info = new DirectoryInfo(current);
+                if (info.LinkTarget != null)
+                {
+                    var target = info.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target != null) current = Path.GetFullPath(target.FullName);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                // Unreadable/unresolvable component: keep the lexical spelling.
+            }
+        }
+        return current;
+    }
+
     /// Creates the pinned per-language artifact directory
     /// (`<cache-dir>/csharp/<cache-key>/`) when the hand-off supplies a store
     /// root. Roslyn resolves against a single in-process compilation, so the
@@ -175,7 +209,7 @@ public class Scanner
     private readonly List<string> _excludePatterns;
     private readonly string _idPrefix;
 
-    // The target-set emission filter (the pinned phase-02 hand-off). Non-empty
+    // The target-set emission filter (the pinned hand-off). Non-empty
     // means only the target files' per-file facts are emitted; the full
     // compilation is still built so every reference resolves exactly.
     private readonly HashSet<string> _targetFiles;

@@ -1,6 +1,5 @@
 use super::*;
 
-/// unit tier -- pure in-memory: no filesystem, database, git or process.
 mod unit {
     use super::*;
     use crate::layers::NodeProperties;
@@ -244,5 +243,142 @@ mod unit {
             visited.is_empty(),
             "the ledger alone is pending state, without a table probe"
         );
+    }
+
+    /// With every override absent, [`apply_db_overrides`] returns the base
+    /// config untouched — including a non-default `read_only` and every other
+    /// field the caller set. `SystemConfig` has no getters and no `PartialEq`,
+    /// so the comparison is its derived `Debug` rendering (which prints each
+    /// field, `read_only` and `max_db_size` among them).
+    #[test]
+    fn absent_overrides_return_the_base_config_unchanged() {
+        let base = lbug::SystemConfig::default()
+            .read_only(true)
+            .max_db_size(1 << 30)
+            .buffer_pool_size(64 << 20)
+            .max_num_threads(3);
+        let returned = apply_db_overrides(base.clone(), None, None, None).unwrap();
+        assert_eq!(format!("{returned:?}"), format!("{base:?}"));
+        assert!(format!("{returned:?}").contains("read_only: true"));
+    }
+
+    /// A `1 GiB` / `128 MiB` / `2`-thread override folds into the base config:
+    /// the inputs arrive as values (`"1G"`, the pool byte count, the thread
+    /// count), never through the environment.
+    #[test]
+    fn override_applies_max_size_pool_and_threads() {
+        let base = lbug::SystemConfig::default().read_only(false);
+        let returned =
+            apply_db_overrides(base, Some("1G"), Some(128 * 1024 * 1024), Some(2)).unwrap();
+        let expected = lbug::SystemConfig::default()
+            .read_only(false)
+            .max_db_size(1 << 30)
+            .buffer_pool_size(128 << 20)
+            .max_num_threads(2);
+        assert_eq!(format!("{returned:?}"), format!("{expected:?}"));
+        let debug = format!("{returned:?}");
+        assert!(debug.contains("max_db_size: 1073741824"));
+        assert!(debug.contains("buffer_pool_size: 134217728"));
+        assert!(debug.contains("max_num_threads: 2"));
+    }
+
+    /// The caller's `read_only` flag survives the override fold in both
+    /// directions, so a read-only fixture open stays read-only under the
+    /// fixture-sized overrides.
+    #[test]
+    fn read_only_passes_through_both_values() {
+        for read_only in [true, false] {
+            let base = lbug::SystemConfig::default().read_only(read_only);
+            let returned = apply_db_overrides(base, Some("8M"), Some(16 << 20), Some(1)).unwrap();
+            let debug = format!("{returned:?}");
+            assert!(
+                debug.contains(&format!("read_only: {read_only}")),
+                "read_only must survive the overrides: {debug}"
+            );
+        }
+    }
+
+    /// A `max_db_size` that is not a power of two (`12M`) and one below the
+    /// 8 MiB floor (`4M`) are each refused with an error naming the input —
+    /// never clamped or silently dropped.
+    #[test]
+    fn invalid_max_db_size_is_refused() {
+        let base = lbug::SystemConfig::default();
+        let not_power_of_two = apply_db_overrides(base.clone(), Some("12M"), None, None)
+            .expect_err("12 MiB is not a power of two");
+        assert!(
+            not_power_of_two.to_string().contains("not a power of two"),
+            "{not_power_of_two}"
+        );
+        let below_floor = apply_db_overrides(base, Some("4M"), None, None)
+            .expect_err("4 MiB is below the 8 MiB floor");
+        assert!(
+            below_floor.to_string().contains("below the 8 MiB"),
+            "{below_floor}"
+        );
+    }
+
+    /// `--flag=value` is one token: the first `=` splits the name from the
+    /// value, and nothing lands in `positional`.
+    #[test]
+    fn inline_flag_value_splits_into_flag_and_value() {
+        let args = ["--flag=value".to_string()];
+        let parsed = parse_args(&args);
+        assert_eq!(parsed.get("flag"), Some("value".to_string()));
+        assert_eq!(parsed.all("flag"), vec!["value".to_string()]);
+        assert!(parsed.positional.is_empty(), "{:?}", parsed.positional);
+    }
+
+    /// The two-token `--flag value` form behaves exactly as before the inline
+    /// split was added.
+    #[test]
+    fn two_token_flag_value_form_is_unchanged() {
+        let args = ["--flag".to_string(), "value".to_string()];
+        let parsed = parse_args(&args);
+        assert_eq!(parsed.get("flag"), Some("value".to_string()));
+        assert_eq!(parsed.all("flag"), vec!["value".to_string()]);
+        assert!(parsed.positional.is_empty(), "{:?}", parsed.positional);
+    }
+
+    /// A bare `--flag` with no following token is a boolean: present, with an
+    /// empty value list and no `get` value.
+    #[test]
+    fn bare_flag_stays_boolean_with_no_values() {
+        let args = ["--flag".to_string()];
+        let parsed = parse_args(&args);
+        assert!(parsed.has("flag"));
+        assert!(parsed.all("flag").is_empty());
+        assert_eq!(parsed.get("flag"), None);
+        assert!(parsed.positional.is_empty(), "{:?}", parsed.positional);
+    }
+
+    /// A following token that starts with `--` is another flag, never the
+    /// first flag's value.
+    #[test]
+    fn value_starting_with_dashes_is_not_swallowed() {
+        let args = ["--flag".to_string(), "--other".to_string()];
+        let parsed = parse_args(&args);
+        assert!(parsed.has("flag"));
+        assert!(parsed.all("flag").is_empty());
+        assert!(parsed.has("other"));
+        assert!(parsed.all("other").is_empty());
+        assert!(parsed.positional.is_empty(), "{:?}", parsed.positional);
+    }
+
+    /// The inline split takes the first `=` only (so `a=b` survives whole), an
+    /// empty value is a value, and a positional containing `=` stays
+    /// positional.
+    #[test]
+    fn inline_value_keeps_further_equals_and_empty_value() {
+        let with_equals = parse_args(&["--flag=a=b".to_string()]);
+        assert_eq!(with_equals.get("flag"), Some("a=b".to_string()));
+
+        let empty = parse_args(&["--flag=".to_string()]);
+        assert_eq!(empty.get("flag"), Some(String::new()));
+        assert_eq!(empty.all("flag"), vec![String::new()]);
+
+        let positional = parse_args(&["a=b".to_string()]);
+        assert_eq!(positional.positional, vec!["a=b".to_string()]);
+        assert!(!positional.has("a"));
     }
 }

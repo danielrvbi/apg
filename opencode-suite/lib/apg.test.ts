@@ -7,6 +7,7 @@ import { test, expect } from "bun:test"
 
 import {
   type ToolContext,
+  type SessionLookup,
   lit,
   csvToRows,
   projectOf,
@@ -19,32 +20,53 @@ import {
   findSymbolRebaseColumns,
   scopeProjectRequirements,
   fsScopeDecision,
+  sessionAncestors,
+  SESSION_ANCESTOR_MAX_DEPTH,
   REQUIREMENT_FQN_PREFIX,
   NO_DB_ERROR,
   QUERY_FAILED_PREFIX,
-  PROJECT_WORKTREE_DIRECTORY_DESCRIPTION,
 } from "./apg.ts"
 
-// project-context-guard phase-06.task-13 (extended by phase-07.task-9): the 12
-// bookkeeping mutation tools (whose `directory` input must name the project
-// worktree) plus the two read tools (`apg_plan`, `apg_review`) whose existing
-// description must stay put.
+// Every registered suite tool takes a REQUIRED registered `project` name and no
+// `directory` selector. The full roster is imported so the contract is pinned
+// tool by tool, not sampled.
+import apgScan from "../tools/apg_scan.ts"
+import apgQuery from "../tools/apg_query.ts"
+import apgFindSymbol from "../tools/apg_find_symbol.ts"
+import apgModules from "../tools/apg_modules.ts"
+import apgModuleFiles from "../tools/apg_module_files.ts"
+import apgModuleStructs from "../tools/apg_module_structs.ts"
+import apgFileUnits from "../tools/apg_file_units.ts"
+import apgFilePath from "../tools/apg_file_path.ts"
+import apgMethods from "../tools/apg_methods.ts"
+import apgStruct from "../tools/apg_struct.ts"
+import apgCallers from "../tools/apg_callers.ts"
+import apgCallees from "../tools/apg_callees.ts"
+import apgUses from "../tools/apg_uses.ts"
+import apgUnresolved from "../tools/apg_unresolved.ts"
+import apgHunk from "../tools/apg_hunk.ts"
+import apgProject from "../tools/apg_project.ts"
+import apgNode from "../tools/apg_node.ts"
+import apgEdge from "../tools/apg_edge.ts"
 import apgPlanAdd from "../tools/apg_plan_add.ts"
+import apgPlan from "../tools/apg_plan.ts"
+import apgPlanPhases from "../tools/apg_plan_phases.ts"
+import apgPlanTasks from "../tools/apg_plan_tasks.ts"
+import apgPlanVerify from "../tools/apg_plan_verify.ts"
 import apgPlanDone from "../tools/apg_plan_done.ts"
 import apgPlanUndone from "../tools/apg_plan_undone.ts"
 import apgPlanComplete from "../tools/apg_plan_complete.ts"
+import apgPlanRender from "../tools/apg_plan_render.ts"
 import apgPlanNote from "../tools/apg_plan_note.ts"
+import apgReview from "../tools/apg_review.ts"
 import apgReviewAdd from "../tools/apg_review_add.ts"
 import apgReviewAction from "../tools/apg_review_action.ts"
 import apgReviewResolve from "../tools/apg_review_resolve.ts"
 import apgReviewReject from "../tools/apg_review_reject.ts"
-import apgNode from "../tools/apg_node.ts"
-import apgEdge from "../tools/apg_edge.ts"
-import apgSession from "../tools/apg_session.ts"
-import apgPlanTasks from "../tools/apg_plan_tasks.ts"
-import apgPlan from "../tools/apg_plan.ts"
-import apgReview from "../tools/apg_review.ts"
-import apgScan from "../tools/apg_scan.ts"
+import apgSpecLint from "../tools/apg_spec_lint.ts"
+import apgRm from "../tools/apg_rm.ts"
+import apgMv from "../tools/apg_mv.ts"
+import apgCp from "../tools/apg_cp.ts"
 
 test("lit single-quotes and escapes \\ ' \" and newlines", () => {
   expect(lit("plain")).toBe("'plain'")
@@ -92,9 +114,8 @@ test("noteIfEmpty appends only when there are no data rows", () => {
   expect(noteIfEmpty("headers\nrow\n", "(none)")).toBe("headers\nrow\n")
 })
 
-// fix-module-identity task-27: the pure stored<->absolute conversion. No fs,
-// no subprocess, no apg spawn — `resolveProjectPath` is a path spelling
-// transform only.
+// The pure stored<->absolute conversion. No fs, no subprocess, no apg spawn —
+// `resolveProjectPath` is a path spelling transform only.
 test("resolveProjectPath maps a stored repo-relative identity to an absolute path", () => {
   const dir = "/home/u/repo"
   expect(resolveProjectPath(dir, "src/a.rs")).toBe("/home/u/repo/src/a.rs")
@@ -118,11 +139,11 @@ test("resolveProjectPath round-trips in both directions", () => {
   expect(resolveProjectPath(dir, resolveProjectPath(dir, absolute))).toBe(absolute)
 })
 
-// fix-module-identity feedback-17: `apg_find_symbol` is the one curated tool
-// whose identity cell is kind-dependent — a File row's fqn (column 1) is its
-// path, a symbol row's fqn is a symbol name and its path (column 2) is the
-// path. The selector must pick the identity cell per kind, never blind-rebase
-// column 1 (which would join a symbol name under the project dir).
+// `apg_find_symbol` is the one curated tool whose identity cell is
+// kind-dependent — a File row's fqn (column 1) is its path, a symbol row's fqn
+// is a symbol name and its path (column 2) is the path. The selector must pick
+// the identity cell per kind, never blind-rebase column 1 (which would join a
+// symbol name under the project dir).
 test("findSymbolRebaseColumns rebases a File's fqn but a symbol's path", () => {
   // kind, n.fqn, n.path, start, end
   expect(findSymbolRebaseColumns(["File", "src/a.rs", "", "1", "9"])).toEqual([1, 2])
@@ -142,13 +163,12 @@ test("findSymbolRebaseColumns does not turn a symbol fqn into a path", () => {
   expect(findSymbolRebaseColumns(file)).toContain(1)
 })
 
-// apg-plan-phases-scoping phase-01: the PURE project-requirement scoping core.
-// `scopeProjectRequirements` is the scoping DECISION — side-effect-free (no fs,
-// no subprocess, no db, no git), so it lives in the `bun test` unit tier; the
-// git branch-delta wrapper that feeds it is covered by the opt-in boundary
-// e2e. `satisfies` is THIS project's `Satisfies` relation (requirement FQN ->
-// this project's phase FQNs): a foreign project's edge is filtered by the
-// caller and never reaches the core.
+// The PURE project-requirement scoping core: `scopeProjectRequirements` is the
+// scoping DECISION — side-effect-free (no fs, no subprocess, no db, no git), so
+// it lives in the `bun test` unit tier; the git branch-delta wrapper that feeds
+// it is covered by the opt-in boundary e2e. `satisfies` is THIS project's
+// `Satisfies` relation (requirement FQN -> this project's phase FQNs): a
+// foreign project's edge is filtered by the caller and never reaches the core.
 const REQ = REQUIREMENT_FQN_PREFIX
 
 test("scopes a branch-added-only requirement and reports it unsatisfied", () => {
@@ -227,11 +247,11 @@ test("a requirement Satisfied by another project's phase is not over-satisfied b
   expect(foreign.unsatisfied).toEqual([])
 })
 
-// opencode-2x-support phase-01.task-5: the V2 fs-scope decision. `fsScopeDecision`
-// no longer re-derives an agent's edit grants (the retired `editAllowGlobs`
-// parser): it asserts an operation's resolved path(s) through opencode 2.x's
-// permission engine (`ctx.permission.assert`, the `edit` action) and reduces the
-// outcome to `{ allowed, reason }`.
+// The V2 fs-scope decision. `fsScopeDecision` does not re-derive an agent's
+// edit grants (the retired `editAllowGlobs` parser): it asserts an operation's
+// resolved path(s) through opencode 2.x's permission engine
+// (`ctx.permission.assert`, the `edit` action) and reduces the outcome to
+// `{ allowed, reason }`.
 //
 // TIER: in production the decision's frame does real I/O — `mainCheckoutRoot`
 // shells `git rev-parse` and `canonicalPath` calls `realpathSync` — so the REAL
@@ -799,12 +819,89 @@ test("mainAnchoredResource takes no canonicaliser argument", () => {
   expect(mainAnchoredResource.length).toBe(2)
 })
 
-// project-context-guard phase-06.task-13: the bookkeeping MUTATION tools say
-// `directory` is the project worktree they act on (no workspace-root default),
-// while the read tools keep the description they already had. A tool is a V2
-// `Plugin.define` plugin: its `setup(ctx)` registers through
-// `ctx.tool.transform(editor.add)`, faked below; `execute` never runs, so the
-// test stays pure in-memory.
+// SESSION ANCESTOR WALK — the pure unit tier. `sessionAncestors` reads one
+// injected `SessionLookup` (the narrow `session.get({ sessionID })` seam the
+// tools fill from the plugin context) and produces the id chain the binary's
+// `APG_CALLER_ANCESTORS` expects, outermost→innermost. No plugin import and no
+// real session graph here: the fake is an in-memory parent map, so this is one
+// unit under test with everything else faked.
+
+/** An injected `SessionLookup` over a fixed parent map — no plugin, no I/O. */
+function parentLookup(parents: Readonly<Record<string, string | undefined>>): SessionLookup {
+  return { get: async ({ sessionID }) => ({ parentID: parents[sessionID] }) }
+}
+
+test("sessionAncestors walks parentID outermost→innermost with the current session last", async () => {
+  const chain = await sessionAncestors(parentLookup({ s3: "s2", s2: "s1" }), "s3")
+  expect(chain).toEqual(["s1", "s2", "s3"])
+  // The current session is last — the order `APG_CALLER_ANCESTORS` expects.
+  expect(chain.at(-1)).toBe("s3")
+})
+
+test("sessionAncestors bounds the walk to SESSION_ANCESTOR_MAX_DEPTH ids", async () => {
+  const start = `s${SESSION_ANCESTOR_MAX_DEPTH + 4}`
+  const asked: string[] = []
+  const chain = await sessionAncestors(
+    {
+      get: async ({ sessionID }) => {
+        asked.push(sessionID)
+        const n = Number(sessionID.slice(1))
+        return { parentID: n > 0 ? `s${n - 1}` : undefined }
+      },
+    },
+    start,
+  )
+  // A chain longer than the bound is truncated safely, never exceeded.
+  expect(chain).toHaveLength(SESSION_ANCESTOR_MAX_DEPTH)
+  expect(asked.length).toBeLessThanOrEqual(SESSION_ANCESTOR_MAX_DEPTH)
+  expect(new Set(chain).size).toBe(chain.length)
+  // The current session survives at the innermost end, and the outermost end is
+  // exactly the bound's worth of hops away — not the true root.
+  expect(chain.at(-1)).toBe(start)
+  expect(chain[0]).toBe(`s${Number(start.slice(1)) - (SESSION_ANCESTOR_MAX_DEPTH - 1)}`)
+})
+
+test("sessionAncestors stops at a parentID cycle with no duplicate ids", async () => {
+  const chain = await sessionAncestors(parentLookup({ s1: "s2", s2: "s1" }), "s1")
+  expect(chain).toEqual(["s2", "s1"])
+  expect(new Set(chain).size).toBe(chain.length)
+})
+
+test("sessionAncestors ends the chain at a session with no parentID", async () => {
+  // An undefined lookup result and a missing `parentID` field both end the walk.
+  expect(await sessionAncestors(parentLookup({ s1: undefined }), "s1")).toEqual(["s1"])
+  expect(await sessionAncestors({ get: async () => ({}) }, "s1")).toEqual(["s1"])
+  expect(await sessionAncestors({ get: async () => undefined }, "s1")).toEqual(["s1"])
+})
+
+test("sessionAncestors keeps the chain derived so far when a lookup throws", async () => {
+  const asked: string[] = []
+  const chain = await sessionAncestors(
+    {
+      get: async ({ sessionID }) => {
+        asked.push(sessionID)
+        if (sessionID === "s2") throw new Error("session lookup failed")
+        return { parentID: "s2" }
+      },
+    },
+    "s3",
+  )
+  // Never throws; the two hops before the failure are kept, outermost first.
+  expect(chain).toEqual(["s2", "s3"])
+  expect(asked).toEqual(["s3", "s2"])
+})
+
+test("sessionAncestors returns [] for a blank session and the lone id with no accessor", async () => {
+  expect(await sessionAncestors(parentLookup({}), "")).toEqual([])
+  expect(await sessionAncestors(parentLookup({}), "   ")).toEqual([])
+  // An omitted accessor still yields the current session and never throws.
+  expect(await sessionAncestors(undefined, "s1")).toEqual(["s1"])
+})
+
+// Every registered suite tool names a REQUIRED registered `project` and has no
+// `directory` selector. A tool is a V2 `Plugin.define` plugin: its `setup(ctx)`
+// registers through `ctx.tool.transform(editor.add)`, faked below; `execute`
+// never runs, so the test stays pure in-memory.
 
 type AddedToolProperty = {
   type?: string
@@ -815,7 +912,7 @@ type AddedToolProperty = {
 type AddedTool = {
   name?: string
   description?: string
-  input?: { properties?: Record<string, AddedToolProperty> }
+  input?: { properties?: Record<string, AddedToolProperty>; required?: string[] }
 }
 
 /** Register one tool against a faked plugin context and return what it added. */
@@ -832,51 +929,91 @@ async function registeredTool(plugin: { setup: (ctx: never) => unknown }): Promi
   return added[0]
 }
 
-const MUTATION_TOOLS: Record<string, { setup: (ctx: never) => unknown }> = {
+type RegisteredPlugin = { setup: (ctx: never) => unknown }
+
+const SUITE_TOOLS: Record<string, RegisteredPlugin> = {
+  apg_scan: apgScan,
+  apg_query: apgQuery,
+  apg_find_symbol: apgFindSymbol,
+  apg_modules: apgModules,
+  apg_module_files: apgModuleFiles,
+  apg_module_structs: apgModuleStructs,
+  apg_file_units: apgFileUnits,
+  apg_file_path: apgFilePath,
+  apg_methods: apgMethods,
+  apg_struct: apgStruct,
+  apg_callers: apgCallers,
+  apg_callees: apgCallees,
+  apg_uses: apgUses,
+  apg_unresolved: apgUnresolved,
+  apg_hunk: apgHunk,
+  apg_project: apgProject,
+  apg_node: apgNode,
+  apg_edge: apgEdge,
   apg_plan_add: apgPlanAdd,
+  apg_plan: apgPlan,
+  apg_plan_phases: apgPlanPhases,
+  apg_plan_tasks: apgPlanTasks,
+  apg_plan_verify: apgPlanVerify,
   apg_plan_done: apgPlanDone,
   apg_plan_undone: apgPlanUndone,
   apg_plan_complete: apgPlanComplete,
+  apg_plan_render: apgPlanRender,
   apg_plan_note: apgPlanNote,
+  apg_review: apgReview,
   apg_review_add: apgReviewAdd,
   apg_review_action: apgReviewAction,
   apg_review_resolve: apgReviewResolve,
   apg_review_reject: apgReviewReject,
-  apg_node: apgNode,
-  apg_edge: apgEdge,
-  apg_session: apgSession,
+  apg_spec_lint: apgSpecLint,
+  apg_rm: apgRm,
+  apg_mv: apgMv,
+  apg_cp: apgCp,
 }
 
-test("every bookkeeping mutation tool names the project worktree, with no workspace-root default", async () => {
-  expect(Object.keys(MUTATION_TOOLS)).toHaveLength(12)
-  for (const [name, plugin] of Object.entries(MUTATION_TOOLS)) {
+// The whole registered roster — the code-graph reads, the durable mutations,
+// the plan/review/project tools and the fs/scan tools — takes a
+// REQUIRED registered `project` name, resolves it to that project's worktree,
+// and exposes no `directory` input at all.
+test("every registered suite tool declares a required project and no directory selector", async () => {
+  expect(Object.keys(SUITE_TOOLS)).toHaveLength(37)
+  for (const [name, plugin] of Object.entries(SUITE_TOOLS)) {
     const tool = await registeredTool(plugin)
     expect(tool.name).toBe(name)
-    const description = tool.input?.properties?.directory?.description
-    expect(description).toBe(PROJECT_WORKTREE_DIRECTORY_DESCRIPTION)
-    expect(description).toContain("project worktree")
-    expect(description).not.toContain("Defaults to the workspace root")
+    const props = tool.input?.properties ?? {}
+    // No directory selector survives on any tool.
+    expect(props.directory).toBeUndefined()
+    // The project is a required string naming the registered project and the
+    // tool's own worktree resolution.
+    expect(props.project?.type).toBe("string")
+    expect(props.project?.description).toContain("registered project name")
+    expect(props.project?.description).toContain("worktree")
+    expect(tool.input?.required ?? []).toContain("project")
   }
 })
 
-test("the apg_plan and apg_review read tools keep their existing directory description", async () => {
-  const existing =
-    "Project root directory (a worktree path to operate on). Defaults to the workspace root."
-  for (const [name, plugin] of Object.entries({ apg_plan: apgPlan, apg_review: apgReview })) {
-    const tool = await registeredTool(plugin)
-    expect(tool.name).toBe(name)
-    expect(tool.input?.properties?.directory?.description).toBe(existing)
-  }
+// `apg_project` exposes the `claim` verb as one of its actions — the tool that
+// takes ownership of an ownerless registered project (e.g. one recorded by
+// `apg project reconstruct`).
+test("apg_project exposes the claim action for an ownerless registered project", async () => {
+  const tool = await registeredTool(apgProject)
+  expect(tool.name).toBe("apg_project")
+  const description = tool.description ?? ""
+  expect(description).toContain("claim")
+  expect(description).toContain("ownerless")
+  const action = tool.input?.properties?.action
+  expect(action?.type).toBe("string")
+  expect(action?.description ?? "").toContain('"claim"')
 })
 
-// schema-alignment phase-05.task-20: the plan-authoring tools speak the task
-// tier's EDGE vocabulary. A task carries its assigned-to Agent (`assignedTo`),
-// its implements Component (`implements`) and its per-kind operation edges
-// (`operations`, each exactly `{kind, verb, target}`), plus the renames/moves
-// `target` destination — never the retired taskKind/tier/verb/to task fields.
-// `fqn` survives as a PLANNED-NODE input only, so the no-fqn pin is scoped to
-// the task surface (the operation entries and the planned-node description)
-// rather than deleting the planned-node input.
+// The plan-authoring tools speak the task tier's EDGE vocabulary. A task carries
+// its assigned-to Agent (`assignedTo`), its implements Component (`implements`)
+// and its per-kind operation edges (`operations`, each exactly `{kind, verb,
+// target}`), plus the renames/moves `target` destination — never the retired
+// taskKind/tier/verb/to task fields. `fqn` survives as a PLANNED-NODE input
+// only, so the no-fqn pin is scoped to the task surface (the operation entries
+// and the planned-node description) rather than deleting the planned-node
+// input.
 
 test("apg_plan_add's task inputs name the assigned Agent, implements Component and operation edges only", async () => {
   const tool = await registeredTool(apgPlanAdd)
@@ -923,11 +1060,11 @@ test("apg_plan's overview derives each phase's targets from the operation edges"
   )
 })
 
-// scan-force phase-02.task-2: `apg scan --force` is a true rebuild (discard the
-// derived index + export, re-run every frontend instead of reusing the shared
-// fact store). The tool-level `description` is the surface an agent reads to
-// DISCOVER the option, so both it and the `force` input are pinned; `execute`
-// never runs here (the argv it assembles is pinned in the opt-in boundary e2e).
+// `apg scan --force` is a true rebuild (discard the derived index + export,
+// re-run every frontend instead of reusing the shared fact store). The
+// tool-level `description` is the surface an agent reads to DISCOVER the
+// option, so both it and the `force` input are pinned; `execute` never runs
+// here (the argv it assembles is pinned in the opt-in boundary e2e).
 test("apg_scan declares a boolean force input and names the from-scratch rebuild in its description", async () => {
   const tool = await registeredTool(apgScan)
   expect(tool.name).toBe("apg_scan")
@@ -936,9 +1073,9 @@ test("apg_scan declares a boolean force input and names the from-scratch rebuild
   expect(tool.description ?? "").toContain("from-scratch rebuild")
 })
 
-// cobol-frontend P2 task-26: the `apg_scan` tool declares a `dialect` string input
-// and lists `cobol` among the scannable languages. The argv it forwards as
-// `--std <dialect>` is pinned in the opt-in boundary e2e (it spawns a stub binary).
+// The `apg_scan` tool declares a `dialect` string input and lists `cobol` among
+// the scannable languages. The argv it forwards as `--std <dialect>` is pinned
+// in the opt-in boundary e2e (it spawns a stub binary).
 test("apg_scan declares a string dialect input and lists cobol as a language", async () => {
   const tool = await registeredTool(apgScan)
   expect(tool.input?.properties?.dialect?.type).toBe("string")
@@ -946,14 +1083,14 @@ test("apg_scan declares a string dialect input and lists cobol as a language", a
   expect(tool.input?.properties?.language?.description).toContain("cobol")
 })
 
-// sql-frontend P6 task-24: the `apg_scan` language list names `sql` as a list item.
+// The `apg_scan` language list names `sql` as a list item.
 test("apg_scan lists sql as a language", async () => {
   const tool = await registeredTool(apgScan)
   expect(tool.input?.properties?.language?.description ?? "").toMatch(/[:,]\s*sql\s*,/)
 })
 
-// powershell-frontend P7 task-13: the `apg_scan` language list names `ps` as a
-// comma-delimited id, so a substring of another word cannot satisfy it.
+// The `apg_scan` language list names `ps` as a comma-delimited id, so a
+// substring of another word cannot satisfy it.
 test("apg_scan lists ps as a language", async () => {
   const tool = await registeredTool(apgScan)
   expect(tool.input?.properties?.language?.description ?? "").toContain("ps,")

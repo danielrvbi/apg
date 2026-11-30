@@ -9,6 +9,196 @@ move from the previous model to the new one. `apg init` slices those sections fo
 the `(old layout version, running binary version]` range and writes them into the
 repo's `apg/migration-guide.md`, which the **migration-agent** reads and works.
 
+## v0.32.0
+
+Minor release: feedback follows its target (a breaking change to the plan and
+review feedback cycle), complete reuse scans that no longer replay a partial
+graph, and an `apg init` that refreshes an existing opencode plugin install.
+
+**Feedback follows its target (headline, breaking).** Feedback is no longer
+retained past the artifact it reviews. An explicit removal — `apg node rm`,
+`apg plan rm phase|task|planned`, or `apg plan rm --force` — deletes every
+Feedback whose `Reviews` edge points at a removed FQN together with its
+`Reviews` edges, and reports how many it removed. A whole-tree scan prunes the
+Feedback of only those targets the previous whole-tree scan emitted and the new
+one no longer does — a real deletion prunes, an `apg/config.json` scope
+exclusion does not — while a restricted `--module` scan reports and never
+prunes. The retained `global.constraint.feedback-persists-until-reviewed` law
+and the requirements that encoded it are retired, and `apg plan add` no longer
+raises the misleading refusal when the surviving store holds no `Plan` record.
+
+**Complete reuse scans.** A full scan no longer reuses a fact-store record that
+cannot reproduce every node its language's stream emits, which could leave a
+partial graph (a main rebuild dropping C# modules, e.g. 11 → 4). A reuse scan
+now rejects a warm record that cannot reproduce its language's module
+components, a non-warm full scan replaces its scaffolding record before
+recording, and the files of a non-reproducing record are re-emitted rather than
+promoted unchanged. Module scaffolding now records a file-less module component
+— the C# namespace/solution/project chain, which carries no `File` of its own —
+under its language root. An e2e pins each reuse path's five code tables —
+`Language`, `Module`, `File`, `Struct` and `Function` — row for row against a
+`--force` rebuild of the same tree.
+
+**`apg init` refreshes the opencode plugin.** `apg init` now updates an existing
+`~/.config/opencode/package.json` instead of writing it only when absent: it
+read-merge-writes the embedded `@opencode/plugin` pin into `dependencies` and
+preserves every other key and dependency; an unparseable or unreadable manifest
+is left intact with a warning. It re-runs `bun install` only when the installed
+plugin directory is absent or its known version differs from the embedded pin
+(an unknown version skips the install), and a failed install warns rather than
+failing `init`. The suite's `opencode-suite/package.json`,
+`opencode-suite/bun.lock` and the embedded manifest move `@opencode/plugin` from
+2.0.29 to 2.4.3.
+
+## v0.31.1
+
+Patch release: a registry read/write split with delegated session authorisation,
+deterministic structural reuse, concurrent-read safety for the project registry,
+agent-template spine-query corrections, and a C++ module-identity change that
+moves the repo's C++ FQNs.
+
+**Project registry.** Registry reads and writes run on separate paths, and
+`apg init` orders its registration writes so a re-init never publishes a
+half-updated row. Concurrent read-only opens of the registry retry within a
+bounded window instead of failing on the first collision, and exhaust as a
+named refusal that names the registry; a read overlapping a write now succeeds
+rather than racing it. An acceptance test proves the read-concurrency
+guarantee.
+
+**Delegated session authorisation.** The opencode suite forwards the calling
+session's ancestor chain, so a delegated (child) session is authorised for a
+project through its parent's ownership instead of being refused.
+
+**Structural reuse.** Cached structural facts are reused only when every
+determining input matches: the unit and scaffolding keys cover the full input
+set, a missing record is promoted rather than treated as a match, and
+collection is digest-addressed. The uncalled `FactStore::put_scaffolding_all`
+was removed, and the unit-key test was renamed to match the key it exercises.
+
+**Agent templates.** The `Realises` spine query in the shipped `spec-writer`,
+`codebase-navigator` and `implementation-phase-reviewer` templates named an
+edge direction the graph cannot satisfy; it now traverses the spine in the
+direction the model stores.
+
+**C++ module identity.** C++ module identities are path-based under the `cpp`
+language root (`cpp.cpplib*` moves to `cpp.src/cpplib*`), so the repo's C++
+FQNs change; see Migration.
+
+### Migration
+
+- **Re-scan the layout.** C++ module and member FQNs move from `cpp.cpplib*` to
+  `cpp.src/cpplib*`. Run `apg scan` with the new binary so the derived graph
+  carries the new identities.
+- **Rewrite C++ code references in durable nodes and plans.** Any
+  `implemented-by` target, note `details` target, or plan task/planned-node FQN
+  naming a `cpp.*` code identity must be updated to its new path-based
+  rendering; a durable reference to the old rendering is drift.
+
+## v0.31.0
+
+Minor release: per-invocation sessions (a breaking CLI change), a source-comment
+law with a repo-wide discipline sweep, repo-gate and opencode-suite hardening, a
+bounded freshness verdict with accurate refusals, and the shared redb fact
+store, project registry and `--module` selection work.
+
+**Per-invocation sessions (headline, breaking).** Sessions are now
+per-invocation and read-only by default. A durable `apg node`/`apg edge`
+mutation upgrades the *same* invocation: it takes the blocking worktree `flock`
+first — it waits, never fails with `EAGAIN` — then performs the node-file write,
+exactly one git commit, and the database projection in one critical section,
+and drops back to read-only on exit. Concurrent writers queue with no lock
+error and no lost update; a read that overlaps a write never observes an empty
+or partial database; a write with no session is impossible by construction; and
+`apg scan` / `apg project merge` need no save+end — they simply run between
+writes. **Removed:** the `apg session start|save|end|abort` subcommand and the
+`apg_session` suite tool, the session daemon (`src/session.rs` coordinator,
+protocol, socket and forward surface), `session_cmd`,
+`write_through_with_deletes`, `Session::upgrade_to_write`/`release_write`, and
+the dead `ArtifactDb` pending-ledger reads. The legacy
+`PendingRemoval`/`updated` schema is retained only so a database left pending by
+the retired save model is detected and rebuilt. Two named Model C acceptance
+tests were added (concurrent writers queue; a read during a write sees a
+complete committed state) and 11 session-contract e2e suites converted.
+
+**Comment law.** Two new durable constraints:
+`global.constraint.source-comments-state-only-api-or-directive` — a source
+comment states only what the code does: an API fact, or an
+implementation/behaviour directive, never plans, history or reviewer notes —
+and `implementation.constraint.source-limit-is-one-implementation-note`, with
+six `applies-to` language edges (rust, java, cpp, go, csharp, ts), which records
+a source limit as one implementation note rather than an inline `shortcut:`
+comment.
+
+**Comment-discipline sweep.** A repo-wide source-comment cleanup against that
+law (P1–P6, 40 tasks), the opencode-suite prompts included, adding four new
+implementation notes.
+
+**Gate and suite hardening.** The repo gate now type-checks the opencode-suite
+test sources (bootstrapping the toolchain from the committed `bun.lock`) and
+enforces the suite-test type-check requirement; suite failures name the worktree
+they ran against; and `findApgRoot` root resolution was repaired (the Rust
+structural-guard fix included).
+
+**Freshness refusals.** The stale-graph refusal and the scan preamble now name
+every differing freshness input as `differing: …`.
+
+**Plan-review assignment coverage.** The plan-review, plan-writer and
+implementation-phase-reviewer prompts require the assigned agent's grants to
+cover every target a task names.
+
+**Scan, graph and project plumbing.** The shared fact store moved onto a redb
+database at `<git-common-dir>/apg/facts.db` behind a bounded-wait external lock,
+with per-worktree manifests and scan intents and reachability GC; each worktree
+gets its own toolchain cache. The project registry gains `apg project claim`,
+`resolve` and `reconstruct`, and `apg init`/`start`/`merge`/`delete` maintain
+it. `--module` selection is documented and honoured by every frontend (resolved
+against the canonicalised scan root, refused when it is not a directory) and
+participates in the freshness verdict. C++ module identities are path-based
+(the base module roots as `cpp`), a planned-node `modifies` is licensed by an
+earlier phase's `creates`, and the gate prints a per-step summary.
+
+No durable-spec model change.
+
+## v0.30.0
+
+Minor release: merge failure atomicity, scan/graph reliability fixes, a faster
+test harness, plan-phase sizing guidance and docs.
+
+**Merge failure atomicity (headline).** `apg project merge`'s post-merge main
+rebuild now unlands the merge whenever the rebuild fails — a returned error
+**or a panic**. The default branch is hard-reset to the pre-merge commit, the
+stale main derived index (`apg/.trans/db.lbug`) is discarded, and the project
+branch and worktree stay so re-running `apg project merge <name>` retries with
+no manual main scan. This fixes the `project merge` panic on a zero-target
+rebuild (`duplicate project node FQN: agent.<stem>`) and the split-brain where
+the merge landed beside a stale graph. Duplicate code identities are admitted
+once when a source repeats the same declaration, and a genuine cross-source
+collision is reported naming both contributing source paths instead of
+silently overwriting.
+
+**Scan/graph reliability.** A zero-target incremental scan keeps the Agent
+roster — and every task's `assigned-to` edge — from a single emitter; a reused
+stream replays its `Language` root and `Module` rows; a skipped language with no
+scaffolding record replays its modules; an FQN label move no longer leaves an
+orphan row behind; and both the stale-DB refusal and the scan preamble name
+every differing freshness input as `differing: …`.
+
+**Test infrastructure.** The default gate is the lib-only unit+int suite; the
+e2e tier runs through a per-binary runner with a hermetic (`--e2e`) and a
+complete (`--e2e-full`) selection; database fixtures use a fixture-sized config
+(the `APG_DB_*` overrides folded in through `system_config`) built from one
+per-process schema template; development worktrees share one
+`CARGO_TARGET_DIR`, with a forced frontend-rebuild switch
+(`APG_REBUILD_FRONTENDS`); and the dev profile keeps its line tables.
+
+**Plan tooling.** The plan-writer and plan-review prompts state a rough ~15-task
+phase scale and add a phase-decomposition check.
+
+**Docs.** AGENTS.md and README document the merge unlanded/retry contract and
+the `differing:` freshness diagnostics.
+
+No durable-spec model change.
+
 ## v0.29.2
 
 Patch release: two new frontends (T-SQL and PowerShell), a project-aware C#

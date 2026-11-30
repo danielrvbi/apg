@@ -2,7 +2,7 @@
   "layer": "requirements",
   "type": "requirement",
   "name": "cli-session-caller-controlled-durability",
-  "body": "The session save is the single durability point, making every change admitted since the previous save durable in one atomic node-file write and exactly one commit.",
+  "body": "A durable mutation writes its node files, makes exactly one commit, and projects the change into the database before it returns, so its durability is complete at return.",
   "properties": {
     "feature": "cli-session-substrate"
   },

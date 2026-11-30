@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "warm-row-selection-and-completeness",
+  "body": "warm_prepared selects the first committed scan row in redb iteration order whose content_key and cache_key match the tree; rows agreeing on both describe the same tree so any is equivalent, but if two matching rows ever carry divergent refs the first silently wins, so add a deterministic tie-break only if divergent same-key rows become possible. Each language's module scaffolding is read under the digest of the observed file set the row's refs describe (ModuleScaffolding::inputs_digest over the manifest entries); a language whose record is not keyed on exactly that set returns None and the caller runs the ordinary prepare, since a partial assembly is never produced. Completeness skips the tool-owned top-level apg/ layout (which never carries a fact unit) but still requires a unit for every other manifest entry, so a scan whose user blacklist or structural-scope exclude drops tracked files (no unit, no node) never warms; skip those entries with the same predicate when excluded-path scans need warm. The universe-side digests are derived from the entries already held: warm_universe from the manifest entries and reuse_universe from the reused file set, which is a skipped language's whole unchanged file set. The probe also requires each record to reproduce every declaration its own reused units carry (record_reproduces_language_modules), which re-reads each candidate unit from the fact store and builds a per-language (rel, lang, oid) vector inside the record loop; the warm path therefore pays a second O(files) fact-store read pass and O(languages × files) clones — group reuse_candidates by language once before the loop if many-language warm latency ever matters.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.warm.warm_prepared",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

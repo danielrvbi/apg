@@ -16,6 +16,7 @@
 //! implementation/global). Review state dies with the branch; the reviewed
 //! nodes persist.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::artifacts::{self, ParsedArgs, node_fqn, parse_args};
@@ -95,7 +96,7 @@ fn review_add(args: &[String]) -> anyhow::Result<()> {
 /// engine (`LocalNodeTable::isVisible`). Every DB handle here is scoped to a
 /// block and dropped before `write_jsonl_and_reingest`.
 ///
-/// Public so the relocated e2e crates reach it as
+/// Public so the e2e crates reach it as
 /// `apg::review_cmd::apply_review_add`.
 pub fn apply_review_add(apg_root: &Path, p: &ParsedArgs) -> anyhow::Result<()> {
     let target = p.positional.first().expect("review add requires a target");
@@ -220,14 +221,15 @@ fn feedback_tier(target: &str, project: &str) -> Layer {
 /// tier mirrors. Both halves of the relationship — the `Feedback` record AND
 /// the `Reviews` edge — live in `.trans`; never in committed node files,
 /// never in `apg/specs/` or `apg/notes/` (and `.trans` is gitignored and
-/// transient, so the mirror write never commits — `apg session save` flushes
-/// only `apg/layers/**`, never review state). Returns the mirror path written.
+/// transient, so the mirror write never commits — the durable-commit path
+/// handles only `apg/layers/**`, never review state). Returns the mirror path
+/// written.
 ///
-/// **Commit-then-project** (phase-05 task-15): the mirror write lands FIRST
+/// **Commit-then-project**: the mirror write lands FIRST
 /// (via `write_jsonl_and_reingest`) and the exact projection delta is applied
 /// only after it, so the newly attached Feedback is immediately queryable by a
 /// separate `apg query` process with no scan. The delta is computed inside the
-/// funnel (task-3) — this caller never threads a delete set.
+/// funnel — this caller never threads a delete set.
 fn write_transient_feedback(
     apg_root: &Path,
     project: &str,
@@ -325,13 +327,20 @@ fn set_feedback(
 /// transient file that carries it (the plan store or one of the five tier
 /// mirrors), write-through.
 ///
-/// **Commit-then-project** (phase-05 task-16): the mutated mirror lands FIRST
+/// Under `global.constraint.feedback-follows-its-target`, a Feedback dies with
+/// its target: an explicit removal deletes the item and its `Reviews` edge in
+/// the same operation, a whole-tree scan deletes it when a source deletion or
+/// rename takes its target out, and a restricted scan deletes none. A status
+/// update therefore applies only to an item still present in the transient
+/// record set — the `!found` bail below is that enforcement.
+///
+/// **Commit-then-project**: the mutated mirror lands FIRST
 /// (via `write_jsonl_and_reingest`) and the exact projection delta — including
 /// the changed Feedback FQN — is applied only after it, so an
 /// actioned/resolved status is immediately queryable by a separate `apg query`
-/// process with no scan. The delta is computed inside the funnel (task-3).
+/// process with no scan. The delta is computed inside the funnel.
 ///
-/// Public so the relocated e2e crates reach it as
+/// Public so the e2e crates reach it as
 /// `apg::review_cmd::set_feedback_at`.
 pub fn set_feedback_at(
     apg_root: &Path,
@@ -394,31 +403,99 @@ pub fn set_feedback_at(
     Ok(())
 }
 
+/// The whole-tree prune of `global.constraint.feedback-follows-its-target`:
+/// a Feedback dies with its target. With `whole_tree` false nothing is
+/// deleted — a restricted scan prunes no review state, however much of the
+/// tree it skipped. With `whole_tree` true every Feedback whose `Reviews`
+/// edge targets a member of `departed` is removed together with that edge,
+/// and every other record is kept (a Feedback reviewing a still-present
+/// target keeps its item and its edge). Pure list logic over the
+/// caller-supplied records; returns the kept records and the deleted
+/// Feedback count.
+pub fn prune_feedback_for_departed_targets(
+    records: &[Record],
+    departed: &BTreeSet<String>,
+    whole_tree: bool,
+) -> (Vec<Record>, usize) {
+    if !whole_tree {
+        return (records.to_vec(), 0);
+    }
+    let feedback: BTreeSet<&str> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Feedback { fqn, .. } => Some(fqn.as_str()),
+            _ => None,
+        })
+        .collect();
+    let doomed: BTreeSet<&str> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Reviews { from, to }
+                if departed.contains(to) && feedback.contains(from.as_str()) =>
+            {
+                Some(from.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let kept = records
+        .iter()
+        .filter(|r| match r {
+            Record::Feedback { fqn, .. } => !doomed.contains(fqn.as_str()),
+            Record::Reviews { from, .. } => !doomed.contains(from.as_str()),
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    (kept, doomed.len())
+}
+
 /// `apg review list [<target-fqn>]` — list every Feedback in the current
 /// project's **authoritative transient record set**, by status (global
-/// constraint `feedback-persists-until-reviewed`).
+/// constraint `feedback-follows-its-target`).
+///
+/// A Feedback dies with its target: an explicit removal deletes the item and
+/// its `Reviews` edge in the same operation, a whole-tree scan deletes it when
+/// a source deletion or rename takes its target out, and a restricted scan
+/// deletes none. This list therefore reports the **surviving** transient
+/// records — including one retained for a reason the law does not police (an
+/// out-of-band target removal, a restricted scan's config-scope view, or the
+/// crash window) — each with its status and disposition.
 ///
 /// The record set — `.trans/plans/<project>.jsonl` (the plan store) plus the
 /// five `.trans/<tier>/<project>.jsonl` tier mirrors ([`specs::
-/// project_transient_files`]) — carries every Feedback item and its
-/// reviewed-target reference, and holds them until a reviewer closes the item.
-/// A project's review state is branch-local, so the current worktree's branch
-/// is the project whose set this reads.
+/// project_transient_files`]) — carries every surviving Feedback item and its
+/// reviewed-target reference. A project's review state is branch-local, so the
+/// current worktree's branch is the project whose set this reads. With
+/// `APG_PROJECT` present the read lists the registered worktree's review state
+/// (its store root, its project key and its database); with the binding absent
+/// it is the cwd-resolved checkout, unchanged.
 ///
 /// The branch DB's `Feedback`/`Reviews` projection is only a derived
 /// read-model: it keeps a Reviews edge while the reviewed target resolves and
-/// drops it once the target is gone, so a graph query would lose an orphaned
-/// item. Reading the records keeps it visible; a target absent from the layer
-/// store and the code graph (absent from the DB projection) is marked
-/// `(removed target)` in the reviewed-target column, and an item carrying no
-/// `Reviews` reference at all is marked `(no target)` — every record is
-/// reported, never skipped.
+/// drops it once the target is gone. Reading the records keeps a retained item
+/// visible; a target absent from the layer store and the code graph (absent
+/// from the DB projection) is marked `(removed target)` in the reviewed-target
+/// column, and an item carrying no `Reviews` reference at all is marked
+/// `(no target)` — every surviving record is reported, never skipped.
+///
+/// The reviewed-target read-model is read through the **read-only** database
+/// class ([`artifacts::ArtifactDb::open_read_only`]), so listing feedback takes
+/// no exclusive read-write class a concurrent reader or writer needs.
 ///
 /// The output stays the CSV the suite's `apg_review` tool consumes — the same
 /// four columns: `f.fqn,f.status,f.disposition,n.fqn`.
 fn review_list(args: &[String]) -> anyhow::Result<()> {
     let p = parse_args(args);
     let apg_root = require_apg_root()?;
+    // The env-gated project binding: a bound read lists the
+    // registered project's own review state, so `APG_PROJECT` present
+    // redirects the store root, the project key and the DB open to the row's
+    // worktree. With the binding absent the cwd-resolved checkout is unchanged.
+    let apg_root = match crate::registry::require_project(&apg_root)? {
+        Some(row) => row.worktree.join(specs::LAYOUT),
+        None => apg_root,
+    };
     let filter = p.positional.first();
 
     let project = crate::git::repo_identity(&apg_root)?
@@ -436,7 +513,9 @@ fn review_list(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
-    let db = artifacts::ArtifactDb::open(&apg_root)?;
+    // `review list` is a verdict read; the read-only class keeps a concurrent
+    // `apg query`/`plan verify` read unblocked.
+    let db = artifacts::ArtifactDb::open_read_only(&apg_root)?;
     println!("f.fqn,f.status,f.disposition,n.fqn");
     for r in &records {
         let Record::Feedback {
@@ -450,10 +529,9 @@ fn review_list(args: &[String]) -> anyhow::Result<()> {
         };
         // Both halves of the relationship live in the record set: the Feedback
         // record and the `Reviews` edge carrying its reviewed target. A record
-        // with no `Reviews` edge is still reported — the transient set is
-        // authoritative (global constraint
-        // `feedback-persists-until-reviewed`) — with `(no target)` in the
-        // target column so the four-column CSV shape is preserved.
+        // with no `Reviews` edge is still reported as `(no target)`, and an
+        // item whose target the projection cannot resolve is `(removed
+        // target)` — so the four-column CSV shape is preserved.
         let target = records.iter().find_map(|e| match e {
             Record::Reviews { from, to } if from == fqn => Some(to.as_str()),
             _ => None,
@@ -472,3 +550,6 @@ fn review_list(args: &[String]) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

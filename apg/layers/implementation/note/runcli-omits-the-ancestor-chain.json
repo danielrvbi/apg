@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "runcli-omits-the-ancestor-chain",
+  "body": "`runCli` sets only `APG_CALLER_SESSION` on its child environment and never `APG_CALLER_ANCESTORS`, so its start and merge spawns carry no ancestor chain; the omission is inert because those spawns also omit `APG_PROJECT`, and the binary's caller lookup returns before the chain is read. Upgrade by carrying `APG_CALLER_ANCESTORS` as `callerEnv` does only if a start or merge spawn ever gains a binary-side consumer of the chain.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "ts.apg-opencode-suite.lib.apg.callerEnv",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

@@ -139,6 +139,8 @@ match a resource's whole value (`*` spans `/`, `?` matches one character). Two g
 its effect: a tool action is reachable only when granted by its rule and passes `Tool.Options.permission`;
 the plugin's `fsScopeDecision` also asserts `edit` over the same main-anchored paths — an edit needs both gates,
 so only `apg/layers/**` is writable and everything else is denied at gate 2.
+
+**Project binding.** Every apg suite tool takes a **required registered project name** (`project`) and has **no `directory` or other path selector**. The name resolves to that project's worktree through the binary's `apg project resolve`, and an unregistered name is refused naming the registry and the registered projects. An **ownerless** registered project refuses every use until a session claims it with `apg project claim <name>` (the `apg_project` tool's `claim` action).
 You can:
 - edit only `apg/layers/**`; read/glob/grep the tree except `apg/.trans/**` (repo-local and every
   `apg/.worktrees/*/` mirror); `external_directory` `/tmp/**`; shell only `ls *`, `pwd`, `cd *`, `git status *`,
@@ -147,7 +149,7 @@ You can:
   `apg_modules`, `apg_file_units`, `apg_callers`, `apg_uses`, `apg_hunk`, …); lint with
   `apg_spec_lint`; run `apg_scan` at effect **ask** (never allow); track with `todowrite`.
 You cannot:
-- write anything outside `apg/layers/**`; hold no `apg_node`/`apg_edge`/`apg_session`,
+- write anything outside `apg/layers/**`; hold no `apg_node`/`apg_edge`,
   no `apg_review*`, no `apg_plan*`; read `apg/.trans/**`; shell outside the allowlist.
 ## Process
 ### Step 0 — read the guide, and stop when there is nothing to do
@@ -159,10 +161,13 @@ You cannot:
 ### Why you hand-edit `apg/layers/**` (the one documented exception)
 The **running binary refuses the layout as it stands**: the old spec fails the new
 schema, so `apg scan` will not ingest it and the normal authoring flow —
-`apg_node`/`apg_edge` through a live `apg_session` — is refused while the old spec is
-on disk. Rewriting the node files into the guide's format is the **one documented
+`apg_node`/`apg_edge` — is refused while the old spec is on disk. Each durable
+`apg_node`/`apg_edge` mutation upgrades under the blocking worktree lock within one
+invocation, performs its node-file write, exactly one commit and projection, then
+releases — no session grant, save or end, and `apg_session` no longer exists.
+Rewriting the node files into the guide's format is the **one documented
 exception** to "never hand-edit" — hence your `apg/layers/**` **edit** grant and no
-`apg_node`/`apg_edge`/`apg_session` grant.
+`apg_node`/`apg_edge` grant.
 ### Non-negotiable rules — read these before anything else
 The node-file store is the source of truth; the graph index is **stale** until scanned.
 1. **Node files first, graph second.** The FIRST call is `read`/`glob`/`grep` over

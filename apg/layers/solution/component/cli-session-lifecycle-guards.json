@@ -2,7 +2,7 @@
   "layer": "solution",
   "type": "component",
   "name": "cli-session-lifecycle-guards",
-  "body": "The session lifecycle guards: the checks that keep a session the exclusive owner of the worktree database, refusing scan, merge, and project delete while it is live and treating a socket that fails a connect as an unclean exit.",
+  "body": "The blocking worktree lock is a write's critical section: a reader, scan, merge, or project delete waits while a write runs whole; a read opens the worktree database read-only, holding nothing exclusive; project-context checks precede a write.",
   "properties": {},
   "out": [
     {
@@ -18,11 +18,6 @@
     {
       "kind": "implemented-by",
       "target": "rust.apg.project_cmd.merge.project_merge_at",
-      "properties": {}
-    },
-    {
-      "kind": "implemented-by",
-      "target": "rust.apg.session.Coordinator.start",
       "properties": {}
     },
     {
@@ -43,6 +38,11 @@
     {
       "kind": "realises",
       "target": "domain.service.project-context-guard",
+      "properties": {}
+    },
+    {
+      "kind": "realises",
+      "target": "domain.service.project-registry",
       "properties": {}
     }
   ],

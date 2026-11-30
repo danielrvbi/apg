@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "scaffolding-live-rehash-cost",
+  "body": "Scaffolding liveness re-hashes every live worktree's whole manifest for every stored scaffolding row (O(rows x manifests x files)); the cost is one digest per row per worktree and the store normally holds one row per language per config. Upgrade by precomputing the per-(worktree, language) digest once per collection if the number of stored scaffolding rows grows beyond that.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.cache.gc.scaffolding_live",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

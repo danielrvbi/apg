@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "persist-rm-deletion-verification-floor",
+  "body": "persist_rm's pre-write plan-store diff, five-mirror sweep and summed deleted-count print carry no dedicated unit test; their verification floor is the plan-rm e2e pins of plan phase-1 tasks 8 and 11, which key on the printed line `Deleted {n} feedback record(s) reviewing removed plan nodes` and on the branch-graph absence of the deleted items. That printed wording is pinned only by those plan-rm pins (tests/plan_cmd_e2e.rs: plan_rm_cascades_leave_no_orphan_records and strict_plan_rm_refusal_and_force_cascade_through_dispatch), so a wording change must move this producer and those pins together; the node-rm pins pin the separate `Removed node … (deleted <n> feedback record(s))` line and must not be moved with it. Add a focused unit test over the diff and sweep if the arm pins stop exercising a changed path.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.plan_cmd.authoring.persist_rm",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

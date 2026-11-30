@@ -114,6 +114,12 @@ pub enum Record {
         git_clean: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content_key: Option<String>,
+        /// The resolved `--module` selection the scan ran with, canonicalised:
+        /// deduplicated, sorted absolute subtree roots joined by `\n` — empty
+        /// for a whole-tree scan. Recorded beside the git state so a later scan
+        /// can tell whether the selection the frontends received still matches.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        modules: String,
         scanned_at: String,
     },
 
@@ -179,12 +185,12 @@ pub enum Record {
         parent: String,
     },
 
-    // --- Tier-1/2/3 graph-native spec nodes (GraphModel-SPEC.md; PHASE_01) ---
+    // --- Tier-1/2/3 graph-native spec nodes (GraphModel-SPEC.md) ---
     // The 4-tier taxonomy: tier 1 Requirements (Stakeholder), tier 2 Domain
     // (DDD), tier 3 Solution (C4), tier 4 Implementation (scanner code nodes).
     // These are authored via the spec tools, never scanned. FQNs are
-    // project-scoped (`<project>/<slug>.<name>` — PHASE_04 dropped the
-    // prefix). `name` is the concept's short name; `body` its description.
+    // project-scoped (`<project>/<slug>.<name>`). `name` is the concept's short
+    // name; `body` its description.
     /// `{"type":"stakeholder","fqn":"<project>/stakeholder.<name>","name":"...","body":"..."}`
     Stakeholder {
         fqn: String,
@@ -531,7 +537,7 @@ pub enum Record {
         to: String,
     },
 
-    // --- Spine edges (GraphModel-SPEC.md; PHASE_01) ---
+    // --- Spine edges (GraphModel-SPEC.md) ---
     // End-to-end traceability from why to code. The target-model matrix keeps
     // `DrivenBy` (Service → Requirement) and `Represents` (Actor → User,
     // Person → Actor).

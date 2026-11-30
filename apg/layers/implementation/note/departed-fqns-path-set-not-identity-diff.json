@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "departed-fqns-path-set-not-identity-diff",
+  "body": "`Prepared.departed_fqns` is derived from the recorded path set (the previous manifest minus the current one) plus the recorded signature map, not from a per-identity comparison: an identity change that keeps its source path — a struct or function renamed in place — is not a departure, so a Feedback reviewing the old identity is retained. Upgrade when a same-path identity change must prune, by diffing the recorded and current signature maps per path.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.incremental.prepare.Prepared",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

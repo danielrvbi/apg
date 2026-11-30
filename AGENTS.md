@@ -141,6 +141,37 @@ files — the system of record at rest).
   line `engine-strict` admits — matching the pins in
   `.github/workflows/release.yml`.
 
+### Development artifacts across worktrees (dev/test)
+
+Point every development worktree of a checkout at one shared
+`CARGO_TARGET_DIR`, so the frontends and their staging are built once per
+checkout instead of once per worktree:
+
+- `build.rs` resolves each standalone-crate frontend from
+  `$CARGO_TARGET_DIR/release/<bin>` when that variable is set and non-empty,
+  falling back to `src/<lib>/target/release/<bin>` otherwise. The
+  `OUT_DIR`-based engines (Go, C++, Java, TS, C#, SQL) follow the shared
+  target dir because their `OUT_DIR` lives inside it; staging lands in
+  `<target-dir>/<profile>/frontends`, so `target/<profile>/…` in this guide
+  means `$CARGO_TARGET_DIR/<profile>/…` when the shared dir is set.
+- `APG_REBUILD_FRONTENDS=1` (or `true`, case-insensitive) forces replacement
+  of each resolved artifact and its staged copy, so a shared target dir is
+  refreshed without a manual `cargo clean`. Current limit: cargo may re-uplift
+  a cached `deps/` binary rather than recompile when it considers the crate's
+  inputs unchanged — the variable removes the artifact, it does not force
+  `rustc` to re-run.
+- Re-staging is driven by each frontend's **production** source tree only: the
+  walk prunes every frontend's `tests/` directory and test-suffixed files
+  (`tests.rs`, `*_test.go`, `*Test.java`, `*.test.ts`, `*_test.rs`), while a
+  production file whose name merely contains "test" (e.g.
+  `src/cpplib/self_test.h`) stays watched. The rerun set also carries
+  `build.rs` and every production `src/ingest/*.rs` (`tests.rs` excluded); a
+  changed `APG_BUILD_FRONTENDS` also re-runs the build script.
+- `APG_FRONTEND_DIR` remains the runtime override for frontend lookup.
+
+This is a dev/test arrangement only — the release install path and the
+packaging formulae are unchanged.
+
 ## The installed binary is the contract — never self-host a change-set
 
 `apg plan verify` and `apg project merge` are executed by the **installed** `apg`
@@ -179,10 +210,12 @@ The project builds a single `apg` binary (package `apg`):
   binary-managed `version` field + gitignored `apg/.trans/`, `apg/.worktrees/`
   and `apg/.scratch/`), scaffold the repo `.gitignore` for `apg/.trans/`,
   `apg/.worktrees/` and `apg/.scratch/` (added if missing, other lines
-  untouched), and install (or update, where contents differ) the opencode apg
-  tool suite into `~/.config/opencode/plugins/` +
-  `~/.config/opencode/lib/` (with the plugin's `package.json` beside them)
-  plus the **nine distributed agents** — `codebase-navigator` (explore code
+  untouched), and install/update the opencode apg tool suite files into
+  `~/.config/opencode/plugins/` + `~/.config/opencode/lib/`, merge
+  `~/.config/opencode/package.json`'s `@opencode/plugin` dependency to this
+  binary's embedded version (other entries preserved), and re-run
+  `bun install` when the installed plugin version differs, plus the **nine
+  distributed agents** — `codebase-navigator` (explore code
   structure through the graph and delegate spec/plan/agent work), `spec-writer`
   (author the durable spec through `apg_node`/`apg_edge`), `plan-writer` (author
   the phased plan through the `apg_plan_*` tools), `spec-review` (review the
@@ -210,7 +243,18 @@ The project builds a single `apg` binary (package `apg`):
   like a Go backend + TS frontend gets a single `apg/.trans/db.lbug`). Each frontend's
   opaque ids are namespaced per language (`--id-prefix`), and the ingestor
   classifies `code_type` and renders FQNs per record (a `lang_switch` control
-  record precedes each frontend's stream). `--no-build-scripts` is Rust-only
+  record precedes each frontend's stream). `--module` restricts the scan to the
+  named directory and its subtree (repeatable): a relative value resolves
+  against the canonicalised scan root, while an absolute value passes through
+  unchanged; a value naming a missing directory or a non-directory fails the
+  scan with a named error. Every frontend apg ships honours the flag — the code
+  languages (`java`, `go`, `cpp`, `rust`, `ts`/`js`, `csharp`, `py`, `cobol`,
+  `sql`, `ps`), the agent-definition frontend and every bundled structural
+  stream (`md`, `sh`, `yaml`, `json`, `toml`, `xml`, `dockerfile`, `makefile`,
+  `ini`, `sln`, `misc`). TypeScript is the one granularity exception: its arm
+  selects whole npm packages, so a value at or above a package root selects
+  that package's subtree, while a value inside a package (e.g.
+  `packages/app/src`) selects nothing. `--no-build-scripts` is Rust-only
   (skip cargo build scripts and the proc-macro server); the Rust frontend
   requires a Cargo manifest (C++ tolerates bare dirs; Rust scans nothing
   without one; TS needs a `package.json`/`.ts`/`.tsx` sources, and `node_modules`
@@ -243,16 +287,10 @@ The project builds a single `apg` binary (package `apg`):
   endpoint files as one mutation (the out half in the source's file, the
   matching in half in the target's; `add` refuses a duplicate, `update` is
   properties-only). Guarded — requires a project context (a project worktree on
-  its branch) and never runs on the repo's default branch. **Durable
-  `node`/`edge` mutations require a live session and are not committed until
-  `apg session save`** — see *Sessions: caller-owned durable mutation* below.
-- `apg session <sub> …` — the session-scoped single-writer coordinator that owns
-  the worktree's `apg/.trans/db.lbug`: `start` launches it (foreground; it
-  requires a project context and refuses on the default branch),
-  `save` — commit the database's dirty rows and pending-deletion identities
-  (one atomic write + commit); `abort` — discard them and release the session;
-  `end` — release the DB/socket and exit (refuses while the database carries
-  pending state).
+  its branch) and never runs on the repo's default branch. A durable mutation
+  writes its node file, makes exactly one git commit and projects into the
+  worktree database inside the blocking critical section of that one invocation
+  — see *Sessions: per-invocation, read-only by default* below.
 - `apg plan <sub> …` — the phased execution plan (transient, serialized to
   `apg/.trans/plans/<project>.jsonl`, branch-local): `add`
   (`add <project>` creates the plan, refusing when it exists; then
@@ -273,15 +311,34 @@ The project builds a single `apg` binary (package `apg`):
   `--target <destination-fqn>` supplying a renames/moves destination; `add`
   requires `--assigned-to`, while `update` takes the same task flags and leaves
   an omitted dimension unchanged (see *Plans, tasks & feedback*).
-- `apg project <sub> …` — project contexts (worktrees, git2-operated):
+- `apg project <sub> …` — project contexts (worktrees, git2-operated), resolved
+  through the main checkout's binary-owned project registry
+  (`<main>/apg/.trans/projects.db`):
   `start <name>` (from the main checkout: worktree + branch + branch DB off
   the default branch, prints `apg/.worktrees/<name>`), `merge <name>` (from
-  the main checkout: verify gate → merge → unguarded main rebuild),
+  the main checkout: verify gate → merge → unguarded main rebuild; a rebuild
+  that fails — a returned error or a panic — unlands the merge rather than
+  leaving a stale main graph: the default branch is hard-reset to the
+  pre-merge commit, the stale main derived index is discarded, and the project
+  branch and worktree stay so re-running `apg project merge <name>` retries,
+  with no manual main scan; a verify-gate staleness refusal names every
+  differing freshness input as `differing: …`),
   `delete <name>` (from the main checkout: abandon a project — remove its
   worktree and delete its branch, discarding the branch's commits; refuses an
   invalid name, the default branch, a branch the main checkout has checked
   out, a missing project or mismatched worktree, and tracked uncommitted
-  changes in the worktree).
+  changes in the worktree),
+  `claim <name>` (transfer an ownerless — or taken-over — project row's
+  ownership to the calling session and print the previous owner, `none` when
+  absent; an ownerless project refuses every project-bound use until claimed;
+  refuses `main` and an unregistered name),
+  `resolve <name>` (print exactly the registered worktree path for `<name>` and
+  nothing else, suitable for shell capture; reads the main checkout's registry,
+  so it works from the main checkout or inside any project worktree),
+  `reconstruct` (rebuild the registry from the repository's `git worktree
+  list` — the main checkout as `main` plus each linked worktree under its
+  worktree name, each carrying its checked-out branch, no owner and a fresh
+  creation time, replacing every stale row in one write).
 - `apg review <sub> …` — the closed, coordinator-mediated writer↔reviewer
   feedback cycle over the transient `.trans` mirrors: `add`, `action`,
   `resolve`, `reject`, `list`. The owning writer returns an ACTIONED/WONT-FIX
@@ -311,9 +368,8 @@ abstractions over common lookups — `apg_find_symbol`, `apg_modules`,
 `apg_module_files`, `apg_module_structs`, `apg_file_units`, `apg_file_path`,
 `apg_methods`, `apg_struct`, `apg_json`, `apg_callers`, `apg_callees`, `apg_uses`,
 `apg_unresolved`, `apg_hunk` — and the project/spec/plan/review suite:
-`apg_project` (start/verify/merge), `apg_node` / `apg_edge` (durable
-node-file add/update/rm mutations), `apg_session` (start a detached live
-session for the mandatory-session durable-mutation workflow), `apg_plan_add`
+`apg_project` (start/verify/merge/claim), `apg_node` / `apg_edge` (durable
+node-file add/update/rm mutations), `apg_plan_add`
 (the plan add/update/rm
 authoring surface), `apg_plan` (+ phases/tasks/verify/done/undone/note/complete/
 render), `apg_review` (+ add/action/resolve/reject), and the path-scoped
@@ -322,13 +378,27 @@ self-enforce the acting agent's granted path scope and the project/worktree
 boundary).
 Shared plumbing
 lives in `~/.config/opencode/lib/apg.ts`
-(root discovery, `apg query`/`apg project`/`apg node`/`apg edge`/`apg session`/`apg plan`/`apg review` subprocess,
+(project resolution, `apg query`/`apg project`/`apg node`/`apg edge`/`apg plan`/`apg review` subprocess,
 Cypher literal escaping). The suite's plugin dependency is `@opencode/plugin`
 (opencode 2.x), installed with `bun install` (the suite's lockfile is
 `bun.lock`); `apg init` writes the plugin's `package.json` naming that
-dependency and runs `bun install` if needed. All suite
-tools take an optional `codeType` (default: all code); exact-FQN tools hint
-when a lookup comes up empty (overloads carry `(params)` suffixes).
+dependency and runs `bun install` if needed.
+
+Every suite tool, read and mutation alike, requires a `project` argument — a
+**registered project name** — and has no `directory` or other path selector.
+The shared plumbing resolves the name through the binary's
+`apg project resolve <name>` and runs the real command with that worktree as its
+working directory (the filesystem tools resolve their paths against it),
+leaving the caller's cwd unchanged; an unregistered name is
+refused, naming the registry and the registered projects. `apg_project`'s
+`start` and `merge` are the one exception to that resolve step: both are
+main-checkout operations and run from the main root the caller's load location
+resolves. The curated lookup tools resolve a stored repo-relative identity
+(`File.fqn`, a symbol's `path`) to an absolute path under the resolved worktree
+at the tool boundary — the raw `apg_query` returns the stored form unchanged —
+and the lookup tools that filter by code type take an optional `codeType`
+(default: all code); exact-FQN tools hint when a lookup comes up empty
+(overloads carry `(params)` suffixes).
 
 The suite targets opencode **2.x** and installs at the opencode 2.x global
 config root `~/.config/opencode/`; `apg init` neither reads nor writes the V1
@@ -352,52 +422,48 @@ plus `sha256sums.txt` per tag.
 In the repo itself, run it via `cargo run -- scan <dir>` or
 `target/debug/apg scan <dir>`.
 
-#### Sessions: caller-owned durable mutation
+The **project registry** (`<main>/apg/.trans/projects.db`) is the main
+checkout's binary-owned, local, disposable index mapping a project name → its
+worktree, branch, owning session and creation time. `apg init` registers the
+built-in `main` row (a re-init refreshes it in place, clearing the owner and
+keeping its original creation time); `apg project start` records the new
+project's row with the caller's `APG_CALLER_SESSION` as owner and refuses a
+name that already has a row, naming the registered worktree (repair stale rows
+with `apg project reconstruct`); `merge` and `delete` remove the row once they
+succeed — an absent row is a no-op, and a removal failure is only a warning, so
+a completed operation is never turned red. One worktree belongs to at most one
+name. The registry is an index, not the authority: the git worktree and branch,
+and the project's own `apg/` layout, remain what sessions operate on, and a
+stale row is repaired with `apg project reconstruct`. The registry also
+authorises project-bound use: a project-bound call is authorised only for the
+row's owning session or a session in that session's parentID chain; the
+built-in `main` row is readable by every session, and an ownerless row refuses
+project-bound use until `apg project claim`.
 
-Durable `apg node` / `apg edge` mutations are **mandatory-session**: there is no
-direct write path. With no live session the command refuses (*a live session is
-required for durable mutations — run `apg session start` first*). A session is
-**caller-owned** — the caller starts it, saves it, and ends (or aborts) it;
-nothing auto-manages its lifecycle, and a failed forward is a hard error (the
-client never silently falls back to a direct write mid-flight, which could
-double-apply a mutation that already landed).
+#### Sessions: per-invocation, read-only by default
 
-- **`apg session start`** — launch the session-scoped single-writer coordinator.
-  It runs in the **foreground** and owns the worktree's `apg/.trans/db.lbug`
-  **exclusively** (holding the extended `specs.lock` flock) for its whole life,
-  serving routed mutations and routed `apg query` reads over a Unix socket
-  (`apg/.trans/session.sock`, or a deterministic short `/tmp` path when the
-  worktree path exceeds the platform's Unix-socket `SUN_LEN`). Exactly one
-  session may own a worktree DB — a second `start` is refused — and `apg scan` /
-  `apg project merge` are refused while a session is live.
-- **The database is the working state.** A routed mutation is applied to the
-  worktree `apg/.trans/db.lbug` **at admission** — the row is written, both
-  halves of an edge are projected, exactly the changed node files are marked
-  dirty, and a delete's row is gone with its identity recorded in the
-  pending-removal ledger — so a routed read (`apg query` through the session)
-  sees it immediately, while `apg/layers/**` and git stay at the last saved
-  state. Forwarded mutations carry an at-most-once client id, so a replay never
-  double-applies.
-- **`apg session save`** — the **single durability point**: write exactly the
-  dirty rows at their node-file paths and delete each pending-deletion
-  identity's node file in **one atomic `apg/layers/**` write plus exactly one
-  git commit**, then clear the marks. Nothing the session admitted is committed
-  until `save`, and a session whose database carries no pending state writes
-  nothing and commits nothing.
-- **`apg session end`** — signal the live session to release the DB/socket and
-  exit. It **refuses while the database carries pending state** (dirty rows or
-  pending-deletion identities, which it lists; run `apg session save` to make
-  them durable, or `apg session abort` to discard them); admission already
-  applied every projection, so `end` performs no flush.
-- **`apg session abort`** — discard the database's pending state — the dirty
-  rows and the pending-deletion identities — and release the session; nothing
-  pending becomes durable.
+Every database access goes through a **per-invocation session**: each `apg`
+invocation opens the worktree `apg/.trans/db.lbug` **read-only**, does its work
+and exits. There is no daemon, no socket and no `apg session` subcommand — the
+invocation itself is the session, and it is the only opener.
 
-The **`apg_session`** suite tool wraps `start`: because `apg session start` is a
-blocking foreground process, the tool spawns it **detached**, waits until its
-socket answers live, and returns the session's root/socket/pid while it keeps
-running; the caller then drives `apg session save` and `apg session end` (or
-`abort`).
+- **A durable write upgrades the same invocation.** `apg node add|update|rm` /
+  `apg edge add|update|rm` reopens the database for writing under the
+  **blocking** worktree flock: if another writer holds it the command **waits**
+  (never `EAGAIN`/fail-fast), so concurrent writers queue instead of failing.
+- **One critical section.** Inside the lock the invocation performs the
+  node-file write, then **exactly one git commit**, then the database
+  projection — in that order — and releases the lock, dropping back to
+  read-only (or exiting). Nothing is written to `apg/layers/**` or the database
+  outside that critical section, and there is no save/pending state to flush
+  later.
+- **No lifecycle.** There is no `apg session start|save|end|abort`, no
+  `apg_session` suite tool, and `apg session save` is removed (not a no-op):
+  the commit is part of the write. A write with no "started session" is
+  impossible by construction, because the session is the only opener.
+- **Scan and merge run between writes.** `apg scan` and `apg project merge`
+  need no save+end — they simply run between writes, and the branch graph's
+  freshness check is against the last commit.
 
 ## Test tiers & the tier-separable harness
 
@@ -452,7 +518,7 @@ invocation; a module with no test of a given tier simply omits that submodule.
 **The four documented invocations** (aliases live in `.cargo/config.toml`):
 
 ```sh
-cargo test          # DEFAULT GATE: unit+int only, seconds, e2e unreachable
+cargo test --lib    # DEFAULT GATE: unit+int only, seconds, e2e unreachable
 cargo test-unit     # unit tier only     (= cargo test tests::unit::)
 cargo test-int      # int tier only      (= cargo test tests::int::)
 cargo test-e2e      # e2e tier only, opt-in (= cargo test e2e:: -- --ignored --test-threads=4)
@@ -461,12 +527,15 @@ cargo test-e2e      # e2e tier only, opt-in (= cargo test e2e:: -- --ignored --t
 The `--test-threads=4` bound is **required**, not cosmetic: lbug reserves ~8 TiB
 of virtual address space per `Database`, and the heavy `tests/splice_e2e.rs`
 exhausts the process address space at libtest's default thread count (`Buffer manager exception: Mmap for size 8796093022208 failed`) while
-passing at `--test-threads=4` with byte-identical test bodies.
+passing at `--test-threads=4` with byte-identical test bodies. The alias is one
+libtest process; the gate's e2e step is the per-binary runner described below,
+which keeps the same thread default (4) and caps the heavy binaries lower.
 
-`cargo test` runs **unit+int only** and stays seconds-fast: the e2e tests are
-`#[ignore]`d and live in the per-crate `tests/*_e2e.rs` integration crates under
-`mod e2e` (`e2e::…`), so they are excluded from and unreachable through the
-default gate. **e2e is the FINAL gate only** and obeys
+`cargo test --lib` runs the lib target's **unit+int** tiers only and stays
+seconds-fast: the e2e tests are `#[ignore]`d and live in the per-crate
+`tests/*_e2e.rs` integration crates under `mod e2e` (`e2e::…`), so they are
+excluded from and unreachable through the default gate (the lib target links no
+test target under `tests/`). **e2e is the FINAL gate only** and obeys
 `global.constraint.no-real-project-test`: the candidate binary is exercised
 against a scratch `/tmp` git repo, never a real project (see below).
 
@@ -476,18 +545,33 @@ stopping at the first failure: `actionlint` over `.github/workflows/*.yml`
 `ruby -c` over `Formula/*.rb`, the shell syntax check (`sh -n install.sh`
 plus `bash -n` over each `scripts/*.sh`, the shell chosen per file by its
 shebang), `cargo fmt --check` → `cargo check --all-targets` → `cargo clippy
---all-targets -- -D warnings` → `cargo build` → `cargo test` (the default
+--all-targets -- -D warnings` → `cargo build` → `cargo test --lib` (the default
 unit+int suite) → the `opencode-suite/node_modules` bootstrap from the
 committed `opencode-suite/bun.lock` (run when the directory is absent or lacks
 the type-check toolchain — typescript 5.9.3, @types/bun 1.4.5; skipped when
 the toolchain is present) → the type check (the suite-local `tsc --noEmit -p
 opencode-suite/tsconfig.json` over `opencode-suite/tools/**`) → `bun test` (in
-`opencode-suite/`) → `node --test` (in `src/tslib/`); `scripts/gate.sh --e2e`
-appends
-the cargo e2e tier (`cargo test e2e:: -- --ignored`, thread-bounded by
-`E2E_THREADS`, default 1) and the opencode-suite boundary e2e
-(`bun test tests/boundary.e2e.test.ts` against the `cargo build` candidate;
-the boundary cases self-skip unless `APG_SUITE_E2E=1`). It is **run-only for
+`opencode-suite/`) → `node --test` (in `src/tslib/`). `scripts/gate.sh --e2e`
+and `scripts/gate.sh --e2e-full` both append the e2e tier through the per-binary
+runner `bash scripts/test-e2e.sh`, and differ only in that runner's selection.
+`--e2e` is the **hermetic** selection — the built `apg` binary alone — so a
+scenario that needs a per-language frontend (an acceptance scan spawning
+`gofrontend`/`pyfrontend`/…) or the pinned-scale 50k-file rescan is excluded;
+`--e2e-full` is the **complete** selection, running every e2e scenario (the
+real-frontend acceptance scans and the pinned-scale rescan included). The runner
+builds every discovered `*_e2e` test binary once (`cargo test --no-run`, so a
+new `tests/foo_e2e.rs` joins automatically) and runs each as its own process
+under a bounded pool: `E2E_JOBS` concurrent binaries (default `min(8, CPU
+cores)`) at `E2E_THREADS` libtest threads each (default 4), heavy binaries
+(`splice_e2e`) capped at `min(2, E2E_THREADS)`, one log per binary under
+`target/e2e-logs/`, and a non-zero exit if any binary fails — and the
+opencode-suite boundary e2e (`bun test tests/boundary.e2e.test.ts` against the
+`cargo build` candidate; the boundary cases self-skip unless `APG_SUITE_E2E=1`)
+on scratch `/tmp` repos only, never a real project. Unlike the single-process
+`cargo test-e2e` alias (one libtest pool at `--test-threads=4`), the runner
+gives each binary its own process and log; its bounded pool is also what keeps
+concurrent `db.lbug` opens in check — many at once have been observed to flake
+with LadybugDB `Mmap ... failed`. It is **run-only for
 every agent except `build-implementer`, which owns `scripts/**`** and may
 change a step — the safety property is that no *other* agent can rewrite the
 gate beneath itself while it is running.
@@ -522,10 +606,10 @@ form `cargo test e2e:: -- --ignored --list`.
 **Release gate note.** The release-version guard tests
 (`cargo_manifest_and_lockfile_declare_release_version`,
 `readme_documents_release_version`) read `Cargo.toml`/`Cargo.lock`/`README.md`
-from disk, so they are **e2e** and are **no longer run by a plain `cargo test`**.
+from disk, so they are **e2e** and are **no longer run by a plain `cargo test --lib`**.
 The default gate stays fast and the guard is exercised by the opt-in e2e tier.
-The release gate is therefore `cargo build` + `cargo test` (fast unit+int) +
-`cargo test-e2e` (which runs the guard); see the release section below.
+The release gate is therefore `scripts/gate.sh --e2e-full` — the complete e2e
+selection, which runs the guard; see the release section below.
 
 **Self-contained e2e.** The whole test suite is self-contained
 (`global.constraint.self-contained-tests`): every e2e scenario builds its own
@@ -540,6 +624,130 @@ type whose globs (`tests/**`, `**/tests/**`, `**/tests.rs`, `**/*.test.ts`,
 `**/*_test.rs`) classify the relocated tests as `code_type = 'test'`, so tests
 are queryable with `WHERE f.code_type = 'test'` while production modules stay
 `src`.
+
+**Fixture database configuration.** The engine default reserves ~8 TiB of
+virtual address space per `Database`, which a fixture does not need and a test
+process cannot afford many times over, so an in-process test fixture that opens
+a database directly uses a fixture-sized config:
+
+- The production `SystemConfig` builder is
+  `apg::artifacts::db::system_config(read_only)`: it reads `APG_DB_MAX_SIZE` (a
+  byte size — a plain integer or a binary `K`/`M`/`G` suffix in either case,
+  which must be a power of two and at least 8 MiB), `APG_DB_BUFFER_POOL` (bytes)
+  and `APG_DB_THREADS` (count) and folds them in through `apply_db_overrides`.
+  With all three unset it returns the engine default unchanged (the caller's
+  `read_only` flag included), so production behaviour is identical. The one
+  exception is the scan pipeline's full-load `Database::new`, which
+  `run_pipeline` always opens at the engine default.
+- In-process test fixtures never touch the process environment (a process-wide
+  `set_var` is banned under edition 2024 and would leak across parallel tests):
+  `apg::testutil::fixture_db_config()` is a process-wide `OnceLock` built once
+  from `apply_db_overrides(SystemConfig::default(), "1G", 128 MiB, 2)` — a
+  1 GiB ceiling, a 128 MiB buffer pool and 2 threads. A read-only fixture open
+  adds `.read_only(true)`.
+- A spawned CLI child inherits the same fixture-sized overrides per child:
+  `ApgCommand::command` sets all three on the child unless the variable is
+  already present in the parent, and an explicit `ApgCommand::env` still wins.
+- Never reopen an existing database with a ceiling below its current size; test
+  databases stay far below the 1 GiB ceiling. All of this is test-only — the
+  production default is not lowered.
+
+### Pre-change e2e baseline (dated snapshot — 2026-11-24)
+
+This is the **pre-change** baseline for the test-speed work: later phases record
+their own dated results rather than amending this one. It was taken at commit
+`4ce88d08` (branch `test-speed`, toolchain pin Rust 1.100.0) over the gate
+invocation `scripts/gate.sh --e2e` as it behaved at that commit — the cargo e2e
+tier run as `cargo test e2e:: -- --ignored --test-threads=1` (`E2E_THREADS`,
+default 1). Per-test wall times required `RUSTC_BOOTSTRAP=1` and `-Z
+unstable-options --report-time` (stable refuses `--report-time`).
+
+**Tier total.** 472 e2e tests, 452 passed; **≈1080 s (18.0 min)** at
+`--test-threads=1`. That figure is a **floor**: 20 tests short-circuited because
+the staged `frontends/` directory lacked `rustfrontend`/`pyfrontend` (main_e2e
+14, splice_e2e 5, plan_cmd_e2e 1). The frontend-crate e2e tiers
+(`src/{structlib,pylib,agentlib,cobollib,pslib}`) run outside the root gate and
+are not counted.
+
+**Top 20 by wall time** — 391.4 s total, ≈36 % of the run:
+
+| test (binary: name) | s |
+|---|---|
+| main_e2e: `acceptance_one_file_rescan_stays_under_the_value_threshold` | 76.305 |
+| ps_scan_e2e: `parity_cross_file_collision_rerenders` | 42.276 |
+| main_e2e: `scan_then_immediate_plan_verify_treats_the_branch_graph_as_fresh` | 39.729 |
+| sql_scan_e2e: `incremental_scan_equals_full_scan` | 23.730 |
+| ps_scan_e2e: `parity_new_exporter_resolves_unchanged_caller` | 20.934 |
+| ps_scan_e2e: `parity_renamed_unit_callers_reresolve` | 20.915 |
+| ingest_e2e: `splice_path_is_taken_and_equals_a_full_rebuild` | 19.845 |
+| main_e2e: `scan_and_query_recover_a_pending_state_or_shape_changed_database` | 16.592 |
+| sql_scan_e2e: `tracked_sql_only_and_deletion_equal_full_scan` | 15.227 |
+| main_e2e: `acceptance_targeted_rescan_equivalence_leaf_body_signature_rename` | 14.242 |
+| ps_scan_e2e: `file_dependency_edges_survive_full_and_spliced_builds` | 13.257 |
+| csharp_scan_e2e: `global_namespace_types_scan_end_to_end` | 11.899 |
+| ps_scan_e2e: `parity_removed_collision_drops_suffix` | 11.376 |
+| git_e2e: `staleness_line_agrees_with_is_fresh` | 11.198 |
+| project_cmd_e2e: `merge_strength_refuses_a_component_without_an_implemented_by_claim` | 10.419 |
+| git_e2e: `refusal_message_names_each_differing_freshness_input` | 10.183 |
+| splice_e2e: `batched_dml_statement_count_is_bounded_and_size_independent` | 8.679 |
+| main_e2e: `metadata_mutations_are_immediately_queryable_without_a_scan` | 8.297 |
+| git_e2e: `staleness_line_names_each_differing_freshness_input` | 8.207 |
+| node_cmd_e2e: `node_rm_warns_on_outstanding_feedback_and_keeps_the_record` | 8.123 |
+
+**Per-binary totals (tests / s):**
+
+| binary | tests | s |
+|---|---|---|
+| main_e2e | 82 | 253.65 |
+| ps_scan_e2e | 8 | 117.57 |
+| plan_cmd_e2e | 56 | 115.12 |
+| node_cmd_e2e | 45 | 102.06 |
+| splice_e2e | 36 | 88.62 |
+| project_cmd_e2e | 33 | 75.17 |
+| git_e2e | 43 | 56.19 |
+| artifacts_e2e | 26 | 52.56 |
+| sql_scan_e2e | 6 | 48.80 |
+| ingest_e2e | 29 | 31.87 |
+| csharp_scan_e2e | 4 | 23.55 |
+| layers_e2e | 33 | 22.97 |
+| review_cmd_e2e | 11 | 21.67 |
+| cobol_scan_e2e | 8 | 17.47 |
+| spec_lint_e2e | 7 | 15.01 |
+| progress_e2e | 5 | 14.58 |
+| testutil_e2e | 2 | 8.73 |
+| load_e2e | 8 | 6.26 |
+| cache_e2e | 6 | 3.08 |
+| incremental_e2e | 6 | 2.54 |
+| degree_query_e2e | 1 | 2.15 |
+| delta_e2e | 7 | 0.67 |
+| version_gate_e2e | 8 | 0.01 |
+| specs_e2e | 2 | 0.00 |
+
+Batch-contended rows are inflated ~10–25 %, except main_e2e/splice_e2e, which
+ran alone.
+
+**Build vs run.** A clean `cargo build --tests` took **142 s** in an isolated
+scratch target (a lower bound — frontend caches warm); the no-rebuild build was
+**0.17 s** and `cargo test --no-run` **0.29 s**. The split is ≈**11.6 % build /
+88.4 % run** against the ~1080 s run, so run dominates. There is **no shared
+`CARGO_TARGET_DIR`** — the worktree uses its own `target/`.
+
+**Fixture costs.** `touch_db` (`Database::new` + `create_schema`) ≈**0.6 s**,
+upper bound **0.70 s** (the no-DB fixture floor is 0.016 s; a later
+`ArtifactDb::open` ≈0.15 s each). One full in-process `scan_checkout`
+≈**0.74–0.82 s** (fixture floor ≈0.02 s); the closest real-scan test —
+`tests/main_e2e.rs`'s
+`acceptance_scan_emits_per_phase_timing_report_with_fast_path_skip_marker`
+(4-file fixture, 3 scans) — **3.75–3.89 s** total. The
+`[timing]`/`[timing-json]` breakdown (contended) is that test's frontend-running
+content-edit third scan (a warm re-scan of the unchanged fixture is the
+freshness fast path and reports `frontend=0.000 s … frontend-skipped`):
+**startup 0.879 s / frontend 0.163 s / ingest-assembly 0.0025 s / db-load
+0.542 s**; the cold first scan's
+`db-load` is a full load and is a **floor** at 0.54 s. The fixture timings above
+are wall-clock measurements around `touch_db`/`scan_checkout`/the real scan
+itself, not `[timing]` output, except the breakdown line which is read from that
+scan's `[timing]`/`[timing-json]` records.
 
 ## Testing a new binary (scratch repo in /tmp)
 
@@ -567,9 +775,14 @@ FQN rendering. See *The installed binary is the contract* above.
    ```
 
 2. **Spin up a scratch repo with at least one real source file.** The source
-   matters: `apg project merge` rebuilds the main graph and **self-cleans only
-   on success**, so a source-less repo makes the rebuild fail and skips
-   worktree/branch removal.
+   matters: `apg project merge` rebuilds the main graph after merging and
+   **self-cleans only on success**. A rebuild that fails — a returned error or
+   a panic — unlands the merge instead of leaving a stale main graph: the
+   default branch is hard-reset to the pre-merge commit, the stale main derived
+   index (`apg/.trans/db.lbug`) is discarded, and the project branch and
+   worktree stay so re-running `apg project merge <name>` retries — no manual
+   main scan. A source-less repo therefore fails the rebuild and keeps the
+   worktree and branch (the retry fails the same way until a source exists).
 
    ```sh
    BASE=/tmp/apg-spin              # throwaway; rm -rf when done
@@ -616,7 +829,12 @@ FQN rendering. See *The installed binary is the contract* above.
 Traps the gate enforces that surprise first-timers: `project merge` refuses with
 *"no plan for project …"* until `apg plan add <project>` has run; durable
 `node`/`edge` mutations refuse on the default branch (author **inside** the
-worktree); and a refused/failed merge leaves the worktree and branch untouched.
+worktree); and a refused merge leaves the worktree and branch untouched, while a
+merge that fails **after** landing is unlanded the same way — the default branch
+is hard-reset to the pre-merge commit, the stale main derived index is
+discarded, and the worktree and branch stay so `apg project merge <name>`
+retries with no manual main scan. A staleness refusal and the scan preamble name
+every differing freshness input as `differing: …`.
 
 ## Deploying a release (cutting a tag)
 
@@ -640,7 +858,7 @@ on the old version, ships stale `OLD-version` bottles.
 
 Forward release (the `scripts/release.sh <version>` helper automates steps 4–5):
 
-1. **Gate green**: run `scripts/gate.sh --e2e` — the single gate command and
+1. **Gate green**: run `scripts/gate.sh --e2e-full` — the single gate command and
    the runnable entry point (the gate is one granted command; env-prefixed
    variants of a step match no allow rule). It provisions the untracked
    `opencode-suite/node_modules` — which the `bun test` step's
@@ -654,22 +872,25 @@ Forward release (the `scripts/release.sh <version>` helper automates steps 4–5
    `ruby -c` over `Formula/*.rb` → the shell syntax check (`sh -n install.sh`
    plus `bash -n` over each `scripts/*.sh`, per shebang) → `cargo fmt --check`
    → `cargo check --all-targets` → `cargo clippy --all-targets -D warnings` →
-   `cargo build` → `cargo test` (the unit+int default suite) → the
+   `cargo build` → `cargo test --lib` (the unit+int default suite) → the
    `opencode-suite/node_modules` bootstrap (when the directory is absent or
    lacks the type-check toolchain) → the type check (the suite-local
    `tsc --noEmit -p opencode-suite/tsconfig.json` over
    `opencode-suite/tools/**`) → `bun test` (in `opencode-suite/`) →
    `node --test` (in `src/tslib/`), and
-   `--e2e` appends the cargo e2e tier and the opencode-suite boundary e2e. In
-   practice that means `cargo build` first, then **`cargo test` AND
-   `cargo test-e2e`** pass (not just `cargo check`). `cargo test` is the fast unit+int default gate
+   `--e2e-full` appends the complete e2e tier (run by the `scripts/test-e2e.sh`
+   per-binary runner — every e2e scenario, the real-frontend acceptance scans
+   and the pinned-scale rescan included) and the opencode-suite boundary e2e. In
+   practice that means `cargo build` first, then the default unit+int suite and
+   the **complete e2e tier** pass (not just `cargo check`). `cargo test --lib` is the fast unit+int default gate
    and does **not** run the release-version guard: those tests read
    `Cargo.toml`/`Cargo.lock`/`README.md` from disk and are therefore **e2e**, so
-   the guard runs under `cargo test-e2e` (`cargo test e2e:: -- --ignored`)
-   — a stale `RELEASE_VERSION` literal ships the release HEAD red unless the e2e
-   tier is run (the const lives in `tests/main_e2e.rs`). Build first because the
-   cross-process tests spawn
-   `target/<profile>/apg` (`src/testutil.rs`), which `cargo test` alone does not
+   the guard runs only under the complete e2e tier
+   (`cargo test-e2e`, `cargo test e2e:: -- --ignored`, or the gate's
+   `--e2e-full`) — a stale `RELEASE_VERSION` literal ships the release HEAD red
+   unless the complete e2e tier is run (the const lives in `tests/main_e2e.rs`).
+   Build first because the cross-process tests spawn
+   `target/<profile>/apg` (`src/testutil.rs`), which `cargo test --lib` alone does not
    rebuild: a stale artifact makes the session/lock tests fail against an old CLI
    with misleading errors.
 2. **Bump the version** in `Cargo.toml`, `Cargo.lock`, the `RELEASE_VERSION`
@@ -779,8 +1000,10 @@ Because the language roots are disjoint, a cross-language module/symbol FQN
 collision is impossible by construction (`rust.apg` and `py.apg` both survive).
 
 Overloads are grouped by `(parent, name)`; any group of size > 1 renders every
-member with the `(params)` suffix. The ingestor fails loudly (panics) on any
-residual same-kind FQN collision rather than silently overwriting.
+member with the `(params)` suffix. A code identity a source path repeats is one
+declaration streamed twice and is admitted once; a residual same-kind FQN
+collision between two source paths fails loudly (panics), naming both
+contributing source paths, rather than silently overwriting.
 
 ## LadybugDB Tooling
 
@@ -919,8 +1142,9 @@ Type conversions in Go (`[]byte(x)`, `protoimpl.Pointer(x)`, `(*T)(nil)`) are ro
 The **durable spec** is a node-file store, not a JSONL: one file per node under
 `apg/layers/`, authored via `apg node add|rm` / `apg edge add|rm` (never by
 editing files by hand — the binary validates the schema, the pairings, and the
-references; each mutation is applied to the worktree database at admission and
-is not committed until `apg session save`). FQN = **`<layer>.<type>.<name>`**,
+references; each durable mutation writes its node file, makes exactly one git
+commit and projects into the worktree database inside the blocking critical
+section of the one invocation). FQN = **`<layer>.<type>.<name>`**,
 no project prefix, no `spec.<id>` vocabulary; the **file name IS the identity**
 and the node-file's `layer`/`type`/`name` fields must match the path. Both
 halves of every edge live in the node files (out in the source's file, the
@@ -987,9 +1211,11 @@ asserted by the binary.
   `implements` Component, and its per-kind operation edges —
   `creates`/`modifies`/`deletes`/`renames`/`moves`, each rendered
   `module_`/`file_`/`struct_`/`function_`-prefixed (`module_create`, …).
-  `creates` targets a planned node; `modifies`/`deletes` target existing code;
-  `renames`/`moves` carry the live source plus a `target` edge to the planned
-  destination; a target-less activity carries an empty edge set. Every task is
+  `creates` targets a planned node; `modifies` targets existing code, or a
+  planned node licensed at verify by a `creates` of the same FQN in an earlier
+  plan phase; `deletes` targets existing code only; `renames`/`moves` carry the
+  live source plus a `target` edge to the planned destination; a target-less
+  activity carries an empty edge set. Every task is
   implementer-workable — the human's decision point is plan end: the verify
   gate + merge act are the single delivery moment.
 - `Feedback {fqn, body, status, disposition}` is a review item;
@@ -1040,14 +1266,14 @@ route).
     report to the coordinator** instead — the coordinator carries it into the
     final human-gate summary. Don't store it in the plan.
   - `apg_plan_done` is fine and is still how a task is marked done (call it with
-    `directory=` set to the worktree).
+    `project` and `task`, as every plan tool requires).
   - If a plan note already exists and spec writes are refused with that message —
     **stop and tell the coordinator**; don't work around it.
 - **Recovery** (coordinator/builder only). Plan files are transient and
   gitignored, so recovery changes no commit: delete every `"type":"note"` record
   and every `"type":"details"` record whose `from` contains `.note-` from
-  `apg/.trans/plans/<project>.jsonl` (back it up first), then `apg_scan` the
-  worktree.
+  `apg/.trans/plans/<project>.jsonl` (back it up first), then run `apg_scan` for
+  that project.
 - **Current state.** The graph has no plan notes right now — nor any spec
   `Note` at all: under `global.constraint.note-implementation-only` a note lives
   only in the implementation layer (attach-only). The failure condition
@@ -1104,7 +1330,16 @@ An `apg/config.json` at the project root **replaces** the defaults. Shape:
   under each solution module listing it; FQNs are module-prefixed so they stay unique
   across modules.
   Pass `modules: "dir1,dir2"` to `apg_scan` to restrict scanning to specific
-  modules (Go/C++/Rust/TS/C#).
+  directories and their subtrees; the values are passed as `--module` under the
+  same rule — a relative value resolves against the canonicalised scan root, an
+  absolute value passes through unchanged, and a missing directory or a
+  non-directory fails the scan with a named error — and every frontend apg
+  ships honours it, not just the monorepo languages: the code languages
+  (`java`, `go`, `cpp`, `rust`, `ts`/`js`, `csharp`, `py`, `cobol`, `sql`, `ps`),
+  the agent-definition frontend and every bundled structural stream. TypeScript
+  selects whole npm packages: a value at or above a package root selects that
+  package's subtree, while a value inside a package (e.g. `packages/app/src`)
+  selects nothing.
 - **Multi-language repos** (a Go backend + TS frontend, say): `apg scan`
   auto-detects every language present and merges their graphs into one
   database. Opaque ids are namespaced per language (`--id-prefix`, `g1`/`t1`/…);

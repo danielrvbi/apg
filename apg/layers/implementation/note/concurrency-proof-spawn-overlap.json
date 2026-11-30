@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "concurrency-proof-spawn-overlap",
+  "body": "Overlap is proven by spawning all four children and keeping them alive before waiting on any, not by a kernel-level rendezvous; a defect that needs provably simultaneous acquisition (one that appears only when two opens actually race a lock) would not be distinguished from four opens spread over time. Upgrade to a held-pipe or barrier rendezvous if a future concurrent-open defect needs that distinction.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.project_cmd_e2e.e2e.registry_resolve_serves_four_concurrent_read_only_calls",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

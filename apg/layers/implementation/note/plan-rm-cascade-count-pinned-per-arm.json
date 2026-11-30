@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "plan-rm-cascade-count-pinned-per-arm",
+  "body": "The local rm closure in plan_rm_cascades_leave_no_orphan_records pins each cascade arm's deleted-feedback count to exactly one, so an arm whose fixture removes a different number must supply its own expected count rather than reuse this assertion.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.plan_cmd_e2e.e2e.plan_rm_cascades_leave_no_orphan_records",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

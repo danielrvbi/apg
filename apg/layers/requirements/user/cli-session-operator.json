@@ -2,7 +2,7 @@
   "layer": "requirements",
   "type": "user",
   "name": "cli-session-operator",
-  "body": "The operator of a durable-spec authoring session in a project worktree, who issues a run of node and edge mutations, chooses when the accumulated change becomes durable, and then ends or abandons the session.",
+  "body": "The operator of the durable-spec authoring flow in a project worktree, who issues node and edge mutations, each written, committed, and projected before the call returns.",
   "properties": {},
   "out": [
     {
@@ -27,16 +27,6 @@
     },
     {
       "kind": "requires",
-      "target": "requirements.requirement.session-dirty-mark-covers-every-changed-file",
-      "properties": {}
-    },
-    {
-      "kind": "requires",
-      "target": "requirements.requirement.session-pending-state-never-fresh",
-      "properties": {}
-    },
-    {
-      "kind": "requires",
       "target": "requirements.requirement.session-save-serialisation-is-lossless",
       "properties": {}
     },
@@ -48,16 +38,6 @@
     {
       "kind": "requires",
       "target": "requirements.requirement.session-save-validates-what-it-writes",
-      "properties": {}
-    },
-    {
-      "kind": "requires",
-      "target": "requirements.requirement.session-start-recovers-an-unclean-database",
-      "properties": {}
-    },
-    {
-      "kind": "requires",
-      "target": "requirements.requirement.session-start-requires-project-context",
       "properties": {}
     },
     {

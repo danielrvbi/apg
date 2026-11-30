@@ -1,0 +1,9 @@
+{
+  "layer": "domain",
+  "type": "constraint",
+  "name": "fact-store-record-is-a-cache-not-an-authority",
+  "body": "A language's module-scaffolding record is a cache and never an authority: a scan trusts it only when it reproduces the graph it is replayed into, and replaces any record that cannot.",
+  "properties": {},
+  "out": [],
+  "in": []
+}

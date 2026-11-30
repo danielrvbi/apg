@@ -1,0 +1,27 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "init-merges-the-plugin-dependency",
+  "body": "apg init merges the plugin dependency in an existing package manifest to the binary's embedded version, preserving every other dependency, re-installing when the installed plugin version differs, and warning on a failed install.",
+  "properties": {
+    "feature": "opencode-2x-support"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "requires",
+      "source": "requirements.stakeholder.agent-suite-maintainer",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "source": "requirements.requirement.opencode-suite-install-v2",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "source": "domain.service.opencode-integration",
+      "properties": {}
+    }
+  ]
+}

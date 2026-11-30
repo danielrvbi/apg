@@ -10,7 +10,7 @@ use apg::schema::Record;
 use apg::specs;
 use apg::testutil::{self, Repo, spawn_apg};
 use common::with_cwd;
-use lbug::{Connection, Database};
+use lbug::Connection;
 use std::path::{Path, PathBuf};
 
 /// A temp repo with a real project context for `foo` (R4 — non-git
@@ -109,13 +109,8 @@ fn db_at(dir: &Path) {
     let ldir = dir.join("apg").join(specs::TRANS).join("load");
     std::fs::create_dir_all(&ldir).unwrap();
     load::build_load_files(&g, &ldir).unwrap();
-    let db = Database::new(
-        dir.join("apg").join(specs::TRANS).join("db.lbug"),
-        Default::default(),
-    )
-    .unwrap();
+    let db = testutil::schema_db_at(&dir.join("apg").join(specs::TRANS).join("db.lbug"));
     let conn = Connection::new(&db).unwrap();
-    load::create_schema(&conn).unwrap();
     load::copy_from(&conn, &ldir).unwrap();
     drop(conn);
     drop(db);
@@ -961,8 +956,7 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-7 task-5 (E2E, top-level dispatch): the `apg review` surface is
-    /// unchanged — `cmd_review` dispatches exactly
+    /// `cmd_review` dispatches exactly
     /// `add`/`action`/`resolve`/`reject`/`list`, rejects any other subcommand,
     /// and the feedback body is immutable across the status verbs (only
     /// status/disposition change). Review writes stay transient.
@@ -1082,31 +1076,44 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-02 tasks 6 & 8 (E2E): after a durable node reviewed by an item is
-    /// removed, the item stays visible to `apg review list` — the transient
-    /// record set is authoritative, so the Feedback and its reviewed-target
-    /// reference survive in the requirements mirror even though the DB
-    /// projection drops the node and its `Reviews` edge. The list marks the
-    /// absent target with the exact `<target> (removed target)` cell, and the
-    /// item still closes through the same `apg review reject|resolve <fqn>`
-    /// surfaces as any other.
+    /// A Feedback whose target is removed **out of band** is a *retained*
+    /// record, not a policed one: `feedback-follows-its-target`
+    /// (`global.constraint.feedback-follows-its-target`) deletes an item
+    /// together with its `Reviews` edge only through the paths it governs — an
+    /// explicit removal (`apg node rm`) and a whole-tree scan that sees its
+    /// target depart from the scanned tree — so an out-of-band target removal
+    /// is the case the law does not police. This test constructs exactly that
+    /// case through the **direct** `apg::layers::write_project` primitive,
+    /// which writes and projects the node-file delta alone and never runs the
+    /// explicit-removal cascade (`apg node rm` would delete the item and its
+    /// `Reviews` edge in one operation).
     ///
-    /// Phase-01 task-32: durable mutations are mandatory-session, so the
-    /// reviewed node's add and removal each run under a live `apg session
-    /// start` and are made durable by `apg session save`. The transient
-    /// `apg review …` writes take the same extended flock as a live session, so
-    /// they run only once the session has ended — between the add (which the
-    /// review attaches to) and the removal (which orphans it).
+    /// The branch DB projection drops the removed node and therefore cannot
+    /// project the `Reviews` edge, while the transient record set still holds
+    /// both halves — which is why `apg review list` reports the retained item
+    /// and marks its absent target with the exact
+    /// `<target> (removed target)` cell, and an item carrying no `Reviews`
+    /// reference at all `(no target)`. The item still closes through the same
+    /// `apg review reject|resolve <fqn>` surfaces as any other.
+    ///
+    /// Durable mutations are per-invocation: the reviewed node's add and
+    /// removal each complete in their own invocation, inside the blocking
+    /// worktree critical section (node-file write, exactly one commit, database
+    /// projection), so no session is started, saved or ended. The transient
+    /// `apg review …` writes take the same extended flock per invocation and
+    /// need no live session either, so they run between the add (which the
+    /// review attaches to) and the removal (which leaves the item retained).
     #[test]
     #[ignore = "e2e tier: real I/O (transient mirrors/db.lbug/git); run via cargo test-e2e"]
     fn review_list_marks_orphaned_target_and_closes_by_fqn() {
         let (apg_root, repo, wt) = fixture("orphan");
 
         // The reviewed node is seeded through the DIRECT primitive: the review
-        // fixture's base is deliberately partial, so it cannot pass the SPEC
-        // §8.1 whole-model save boundary a live session now enforces (that
-        // refusal is pinned in `node_cmd_e2e`). Review's own subject is the
-        // transient record set, not the session mechanics.
+        // fixture's base is deliberately partial, so it is not whole-model
+        // valid (a judgement `apg spec lint` and the merge gate make, not the
+        // write boundary — that contract is pinned in `node_cmd_e2e`), and
+        // review's own subject is the transient record set, not the durable
+        // write path.
         apg::layers::write_project(
             &apg_root,
             &[testutil::node("requirements", "requirement", "gone")],
@@ -1134,9 +1141,12 @@ mod e2e {
             String::from_utf8_lossy(&reviewed.stderr)
         );
 
-        // Remove the reviewed node through the direct primitive: the DB
-        // projection drops the node — and the dangling Reviews edge with it —
-        // while the transient record set survives in `.trans`.
+        // Remove the reviewed node through the direct primitive, which bypasses
+        // the explicit-removal cascade: `apg node rm` deletes the item and its
+        // `Reviews` edge in one operation, so it cannot construct this retained
+        // case. The primitive projects the node-file delta alone — the branch DB
+        // drops the node and cannot project the `Reviews` edge — while the
+        // transient record set keeps both halves.
         let gone_path = apg::layers::node_file_path(
             &apg_root,
             layers::Layer::Requirements,
@@ -1145,8 +1155,8 @@ mod e2e {
         );
         apg::layers::write_project(&apg_root, &[], &[gone_path]).unwrap();
 
-        // The record set is authoritative: the orphan is still listed, with the
-        // exact marker cell for its now-absent target.
+        // The retained record is still reported, with the exact marker cell for
+        // its now-absent target.
         let listed = spawn_apg(&["review", "list"], &wt);
         assert!(
             listed.status.success(),
@@ -1206,8 +1216,8 @@ mod e2e {
         );
 
         // A Feedback record with no `Reviews` reference at all is still
-        // reported — the transient record set is authoritative — with an
-        // explicit `(no target)` marker in the target column, never skipped.
+        // reported, with an explicit `(no target)` marker in the target column,
+        // never skipped.
         let mirror = apg_root
             .join(specs::TRANS)
             .join("requirements")
@@ -1236,7 +1246,7 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-02 task-4 (E2E): on the MAIN checkout (no project context) every
+    /// On the MAIN checkout (no project context) every
     /// review mutation refuses with the project-context refusal — the message
     /// begins `mutation refused —`, never target-not-found — even though the
     /// target is absent too: the guard runs before any target or feedback-store
@@ -1301,9 +1311,9 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-05 task-1 (E2E): on the MAIN checkout `apg review list` is a legal
+    /// On the MAIN checkout `apg review list` is a legal
     /// read of MAIN's own branch-local transient store — the content remainder
-    /// beyond the phase-2 task-4 exit-0 control. The Feedback record seeded in
+    /// beyond the bare exit-0 control. The Feedback record seeded in
     /// main's `.trans/plans/main.jsonl` (the branch name is the project key)
     /// is listed with its status, disposition and reviewed target, and no
     /// `mutation refused` text is printed.
@@ -1373,7 +1383,7 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-02 task-5 (E2E): inside a project worktree the guard admits the
+    /// Inside a project worktree the guard admits the
     /// mutation, so a genuinely absent target reports its own absence naming
     /// the searched project root and branch — distinct from the context
     /// refusal — and `review add` plus `review list` still succeed there.
@@ -1450,6 +1460,41 @@ mod e2e {
                 .any(|l| l == "foo/feedback-1,open,,domain.entity.order"),
             "the attached review must list in the worktree: {out}"
         );
+
+        testutil::remove(&repo);
+    }
+
+    /// `apg review list` opens the branch database in
+    /// the **read-only** class rather than taking the exclusive read-write class
+    /// a concurrent verdict/writer occupies. The test process holds both classes
+    /// for the whole child run — a read-only reader, and a read-write handle
+    /// that owns `db.lbug`'s exclusive lock (lbug refuses a second read-write
+    /// open with `Could not set lock … Lock is held by PID …`) — and the child
+    /// must still complete: its exit 0 plus the CSV header (printed only after
+    /// its own database open succeeds) is the proof.
+    #[test]
+    #[ignore = "e2e tier: real I/O (transient mirrors/db.lbug/git/process); run via cargo test-e2e"]
+    fn review_list_runs_beside_a_held_read_only_database() {
+        let (apg_root, repo, wt) = fixture("readonly-concurrent");
+
+        // A read-only reader and the exclusive read-write class, both held in
+        // this process for the whole child run. A `review list` that took the
+        // read-write class itself would fail against the held writer's lock.
+        let reader = artifacts::ArtifactDb::open_read_only(&apg_root).unwrap();
+        let writer = artifacts::ArtifactDb::open(&apg_root).unwrap();
+        let listed = spawn_apg(&["review", "list"], &wt);
+        assert!(
+            listed.status.success(),
+            "review list must complete beside a held read-only database: {}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        let out = String::from_utf8(listed.stdout).unwrap();
+        assert!(
+            out.starts_with("f.fqn,f.status,f.disposition,n.fqn"),
+            "the header is printed only after the concurrent reader's open: {out}"
+        );
+        drop(writer);
+        drop(reader);
 
         testutil::remove(&repo);
     }

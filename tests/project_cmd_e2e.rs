@@ -1,5 +1,5 @@
-//! Relocated e2e tests for `apg project` (from `src/project_cmd.rs`'s inline
-//! `#[cfg(test)] mod tests`). The `project_cmd` module is e2e-only — every test
+//! Relocated e2e tests for `apg project`.
+//! The `project_cmd` module is e2e-only — every test
 //! does real I/O — so there is no sibling `src/project_cmd/tests.rs` and this
 //! crate holds both the tests and their `mod tests`-root support helpers.
 
@@ -10,6 +10,7 @@ use apg::git;
 use apg::layers::{self, InEdge, NodeFile, OutEdge};
 use apg::plan_cmd;
 use apg::project_cmd::*;
+use apg::registry;
 use apg::schema::Record;
 use apg::specs;
 use apg::testutil::{self, Repo};
@@ -20,9 +21,9 @@ use std::path::{Path, PathBuf};
 /// The module/fqn namespace the payload fixtures use.
 const MOD: &str = "fixture.mod";
 const FILE: &str = "/abs/store.go";
-/// PHASE_09: the hermetic scan (`testutil::scan_checkout`, lang_switch `go`)
-/// roots the frontend-emitted module identity, so the canonical FQN of the
-/// fixture's scanned code is `go.fixture.mod.*` — the form every scanned-code
+/// The hermetic scan (`testutil::scan_checkout`, lang_switch `go`) roots the
+/// frontend-emitted module identity, so the canonical FQN of the fixture's
+/// scanned code is `go.fixture.mod.*` — the form every scanned-code
 /// expectation and every authored `implemented-by` target must use.
 const MOD_FQN: &str = "go.fixture.mod";
 
@@ -203,6 +204,18 @@ fn plan_records(with_feedback: bool) -> Vec<Record> {
         });
     }
     r
+}
+
+/// A minimal renderable plan store for `project`: one `Plan` record carrying
+/// `title`, written with the plain JSONL primitive (no re-ingest, no database).
+/// The rendered first line is `# Plan — <title>`, so a binding test can tell
+/// which checkout's store a bound read actually touched.
+fn plan_with_title(project: &str, title: &str) -> Vec<Record> {
+    vec![Record::Plan {
+        fqn: format!("{project}/plan"),
+        title: title.to_string(),
+        strategy: String::new(),
+    }]
 }
 
 // ------------------------------------------------------------------
@@ -1038,6 +1051,74 @@ fn git2_repo_test(repo: &testutil::Repo) -> git2::Repository {
     git2::Repository::open(&repo.root).unwrap()
 }
 
+/// The main checkout's project-registry path, canonicalized the way the
+/// production commands resolve it: `git::repo_identity` canonicalizes the
+/// checkout root, so a `/var` → `/private/var` temp symlink must never split
+/// the store into two files (one the fixture writes, one the binary reads).
+fn registry_path_of(repo: &testutil::Repo) -> PathBuf {
+    registry::registry_path(&repo.root.canonicalize().unwrap())
+}
+
+/// The project-context refusal contract: the caller's current branch is named,
+/// exactly one `Fix:` line is present, and exactly one of `apg project start` /
+/// `apg project claim` (as given by `fix`) appears.
+fn assert_refusal_contract(stderr: &str, current_branch: &str, fix: &str) {
+    assert!(
+        stderr.contains(&format!("branch `{current_branch}`")),
+        "the refusal must name the caller's current branch `{current_branch}`: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches("Fix:").count(),
+        1,
+        "exactly one fix line expected: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches(fix).count(),
+        1,
+        "exactly one `{fix}` expected: {stderr}"
+    );
+}
+
+/// A scratch repo whose main checkout holds a real `db.lbug` and whose
+/// registered `alpha` worktree holds none: the main checkout's registry carries
+/// `alpha` on its branch, owned by `session-a`. Returns the repo, the canonical
+/// worktree root and the worktree's (absent) database path. The main database
+/// existing is what makes an empty stdout/read meaningful: a fall-through would
+/// find it and answer.
+fn missing_worktree_db_fixture(tag: &str) -> (Repo, PathBuf, PathBuf) {
+    let repo = Repo::new(tag);
+    repo.write(
+        "code/seed.scan.jsonl",
+        &testutil::code_payload(MOD, FILE, &["Store"]),
+    );
+    repo.commit_all("seed code");
+    testutil::scan_checkout(&repo.root).unwrap();
+    let main_db = repo.apg_root().join(specs::TRANS).join("db.lbug");
+    assert!(
+        main_db.exists(),
+        "the main checkout must hold a real database: {}",
+        main_db.display()
+    );
+
+    let wt_canon = repo.start_project("alpha").canonicalize().unwrap();
+    let wt_db = wt_canon
+        .join(specs::LAYOUT)
+        .join(specs::TRANS)
+        .join("db.lbug");
+    assert!(
+        !wt_db.exists(),
+        "the alpha worktree must hold no database: {}",
+        wt_db.display()
+    );
+
+    let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+    let mut row = registry::RegistryEntry::new("alpha", &wt_canon);
+    row.branch = Some("alpha".to_string());
+    row.owner = Some("session-a".to_string());
+    reg.put(&row).unwrap();
+    (repo, wt_canon, wt_db)
+}
+
 /// A scratch git repo with real Go sources + a versioned `apg/` layout,
 /// driven by the REAL candidate binary. The isolated `home` is a sibling
 /// OUTSIDE the repo, so the checkout stays clean for `project start`.
@@ -1128,11 +1209,11 @@ fn warm_run(repo_dir: &Path, home: &Path, args: &[&str]) -> std::process::Output
 /// record set (code nodes/edges and the authored/transient rows) a full scan,
 /// the warm-assembled branch database and an untouched main database must
 /// agree on. The `Scan` control node (the export's former `scan_meta` lead)
-/// and the session's `PendingRemoval` ledger are not graph records and are
+/// and the database's `PendingRemoval` ledger are not graph records and are
 /// skipped.
 fn graph_records(dir: &Path) -> std::collections::BTreeSet<String> {
     let path = dir.join(specs::LAYOUT).join(specs::TRANS).join("db.lbug");
-    let db = lbug::Database::new(&path, lbug::SystemConfig::default().read_only(true))
+    let db = lbug::Database::new(&path, testutil::fixture_db_config().read_only(true))
         .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
     let conn = lbug::Connection::new(&db).unwrap();
     let rows = |query: &str| -> Vec<Vec<String>> {
@@ -1167,6 +1248,62 @@ fn graph_records(dir: &Path) -> std::collections::BTreeSet<String> {
     records
 }
 
+// ------------------------------------------------------------------
+// project-start toolchain-cache seeder (phase 2) fixtures.
+// ------------------------------------------------------------------
+
+/// Seeds the main checkout's toolchain cache at `<apg_root>/.trans/cache` with
+/// a Go build-cache shard and a Java class-cache surface of known bytes. The
+/// `.trans` tree is gitignored, so writing it never dirties the checkout.
+fn seed_main_cache(apg_root: &Path) {
+    let cache = apg_root.join(specs::TRANS).join("cache");
+    let shard = cache.join("go").join("0123456789ab-d");
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join("marker"), b"go build cache shard").unwrap();
+    std::fs::create_dir_all(cache.join("java")).unwrap();
+    std::fs::write(cache.join("java").join("surface.tsv"), b"Store\tstruct\n").unwrap();
+}
+
+/// Every regular file under `dir` as (relative path, bytes) — a byte-exact
+/// tree view for the clone-versus-copy equivalence.
+fn tree_contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read(&path).unwrap(),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// Counts the directories named `name` anywhere under `root`.
+fn count_dirs_named(root: &Path, name: &str) -> usize {
+    fn walk(dir: &Path, name: &str, n: &mut usize) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                if entry.file_name().as_os_str() == std::ffi::OsStr::new(name) {
+                    *n += 1;
+                }
+                walk(&entry.path(), name, n);
+            }
+        }
+    }
+    let mut n = 0;
+    walk(root, name, &mut n);
+    n
+}
+
 /// e2e tier -- real I/O: every test here creates/merges/deletes real git
 /// worktrees and branches, or drives the candidate `apg` binary. Each is
 /// `#[ignore]`d, so a plain `cargo test` never runs one; the only entry
@@ -1175,7 +1312,7 @@ fn graph_records(dir: &Path) -> std::collections::BTreeSet<String> {
 mod e2e {
     use super::*;
 
-    /// fast-project-start task-5 (e2e): `apg project start` at a
+    /// `apg project start` at a
     /// freshly-scanned main copies main's `apg/.trans` into the branch
     /// verbatim — the branch `db.lbug` is byte-identical to main's, its row
     /// set equals a full scan's, and NO new frontend runs (the copied
@@ -1248,11 +1385,13 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// fast-project-start task-6 (e2e): `apg project start` refuses when
+    /// `apg project start` refuses when
     /// the main checkout has no scan OR a stale one, naming `apg scan` in
-    /// the main checkout. The refusal sits before the gitignore self-heal,
-    /// so it leaves main (and its `.gitignore`) untouched and creates no
-    /// branch/worktree.
+    /// the main checkout — or, when its database is present but unreadable,
+    /// names the database and the underlying cause without claiming
+    /// contention (a terminal first read never retried). Every refusal sits
+    /// before the gitignore self-heal, so it leaves main (and its
+    /// `.gitignore`) untouched and creates no branch/worktree.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn start_refuses_when_main_scan_is_stale_or_missing() {
@@ -1321,6 +1460,99 @@ mod e2e {
         let msg = format!("{err:#}");
         assert!(msg.contains("stale or missing"), "{msg}");
         assert!(msg.contains("apg scan"), "{msg}");
+        let main_repo = git2::Repository::open(&repo.root).unwrap();
+        assert!(
+            main_repo
+                .find_branch("foo", git2::BranchType::Local)
+                .is_err(),
+            "no project branch may be created"
+        );
+        assert!(
+            main_repo.find_worktree("foo").is_err(),
+            "no project worktree may be created"
+        );
+        assert!(!repo.project_worktree_dir("foo").exists());
+        testutil::remove(&repo);
+
+        // (c) A present-but-unreadable scan: main's `db.lbug` exists (so this
+        // is neither "missing" — (a)'s NotApplicable path — nor "stale"), but
+        // its bytes no engine parses. That read fails terminally on the first
+        // attempt (no retry), so start names the database and the underlying
+        // cause and claims no contention — NOT a stale-graph `apg scan`. The
+        // worktrees ignore entry is dropped, as in (a), so a refusal that
+        // reached the self-heal would visibly mutate `.gitignore`.
+        let repo = Repo::new("start-scan-contended");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.write(".gitignore", "apg/.trans/\n");
+        repo.commit_all("seed code, drop worktrees ignore");
+        start_scan(&repo.root).unwrap();
+        assert!(
+            git::is_fresh(&repo.apg_root()),
+            "the fixture scan must be fresh"
+        );
+        // Present but unreadable: overwrite the database with bytes no engine
+        // parses and drop any sidecars — never remove it (absence is (a)).
+        let db_path = repo.apg_root().join(specs::TRANS).join("db.lbug");
+        std::fs::write(&db_path, b"not a database").unwrap();
+        for sidecar in ["db.lbug.wal", "db.lbug.shm"] {
+            let _ = std::fs::remove_file(repo.apg_root().join(specs::TRANS).join(sidecar));
+        }
+
+        // The corrupt file fails terminally on the first read (no retry), so the
+        // refusal must name the main database and the underlying cause — and
+        // claim no contention (no wait, budget or another process).
+        let cause = match git::freshness_snapshot(&repo.apg_root()) {
+            git::FreshnessSnapshot::Contended {
+                database, cause, ..
+            } => {
+                assert_eq!(
+                    database, db_path,
+                    "the snapshot must name the database it could not read"
+                );
+                cause
+            }
+            other => panic!("an unreadable database must read Contended, got {other:?}"),
+        };
+        assert!(
+            !cause.is_empty(),
+            "the read failure must carry an underlying cause"
+        );
+
+        let err = project_start_at(&repo.apg_root(), "foo").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unreadable"), "{msg}");
+        assert!(msg.contains(&db_path.display().to_string()), "{msg}");
+        assert!(
+            msg.contains(&cause),
+            "the refusal must name the underlying cause: {msg}"
+        );
+        for forbidden in [
+            "waited",
+            "budget",
+            "contention",
+            "another process holds it",
+            "retry once that process finishes",
+        ] {
+            assert!(
+                !msg.to_lowercase().contains(forbidden),
+                "a terminal first read must not claim `{forbidden}`: {msg}"
+            );
+        }
+        // The contention message says "is not stale or missing", so only the
+        // stale guidance itself is absent — not the bare phrase.
+        assert!(
+            !msg.contains("Fix: run `apg scan` in the main checkout"),
+            "a contended database must not ask for a stale-graph rescan: {msg}"
+        );
+        let ignore = std::fs::read_to_string(repo.root.join(".gitignore")).unwrap();
+        assert!(
+            !ignore.contains("apg/.worktrees/"),
+            "a contention refusal must not run the gitignore self-heal: {ignore}"
+        );
+        assert!(repo.is_clean(), "the refusal must leave main untouched");
         let main_repo = git2::Repository::open(&repo.root).unwrap();
         assert!(
             main_repo
@@ -1806,20 +2038,14 @@ mod e2e {
         let wt = project_start_at(&repo.apg_root(), "foo").unwrap();
         let wt_apg = wt.join(specs::LAYOUT);
 
-        // mutate: author the durable spec THROUGH A LIVE SESSION — the
-        // mandatory-session path a real caller uses (`apg node add` is admitted
-        // into the write-back buffer, `apg session save` makes it durable in
-        // one commit, `apg session end` releases) — then author the transient
-        // plan directly (`.trans` runs regardless of a live session). This pins
-        // that the live-session guard does NOT block a legitimate merge once
-        // the session has saved and ended.
+        // mutate: author the durable spec in ONE per-invocation write — inside
+        // the blocking worktree lock the invocation writes the node file, makes
+        // exactly one commit and projects into the branch database, then exits
+        // — and author the transient plan directly (`.trans` never commits).
+        // This pins that a completed write leaves the branch settled for a
+        // legitimate merge, with no save step and nothing pending behind.
         let home = repo.root.join("home");
-        let session = testutil::start_session_process(&wt, &home);
-        assert!(
-            apg::session::live_session(&wt_apg),
-            "the session must be live"
-        );
-
+        let commits_before = testutil::commit_count(&wt);
         let add = testutil::ApgCommand::new(&[
             "node",
             "add",
@@ -1836,46 +2062,26 @@ mod e2e {
         .output();
         assert!(
             add.status.success(),
-            "node add through the session: {}",
+            "node add: {}",
             String::from_utf8_lossy(&add.stderr)
         );
-        // The add is BUFFERED: no node file and no commit until save.
+        // The write is WHOLE: its node file is on disk and exactly one commit
+        // landed — the invocation itself is the only durability point.
         assert!(
-            !layers::node_file_path(&wt_apg, layers::Layer::Global, "constraint", "timer").exists(),
-            "a buffered add must not write a node file before save"
+            layers::node_file_path(&wt_apg, layers::Layer::Global, "constraint", "timer").exists(),
+            "the write invocation must land its node file"
         );
-
-        // The single durability point: `apg session save` flushes the buffer
-        // (one atomic node-file write + one commit); `apg session end`
-        // releases the session.
-        let save = testutil::spawn_apg(&["session", "save"], &wt);
-        assert!(
-            save.status.success(),
-            "session save: {}",
-            String::from_utf8_lossy(&save.stderr)
-        );
-        let end = testutil::spawn_apg(&["session", "end"], &wt);
-        assert!(
-            end.status.success(),
-            "session end: {}",
-            String::from_utf8_lossy(&end.stderr)
-        );
-        let out = session.child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "session process: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            !apg::session::live_session(&wt_apg),
-            "session end must release the session"
+        assert_eq!(
+            testutil::commit_count(&wt),
+            commits_before + 1,
+            "the write invocation must land exactly one commit"
         );
 
         let plan_path = wt_apg.join(specs::TRANS).join("plans").join("foo.jsonl");
         artifacts::write_jsonl_and_reingest(&wt_apg, &plan_path, "foo", &plan_records(true))
             .unwrap();
-        // The session's save commit holds the spec node file; the plan mutation
-        // committed nothing (R8 — .trans never commits).
+        // The write invocation's commit holds the spec node file; the plan
+        // mutation committed nothing (R8 — .trans never commits).
         let wt_repo = git2::Repository::open(&wt).unwrap();
         let foo_tip = wt_repo.head().unwrap().peel_to_commit().unwrap();
         assert!(
@@ -2873,6 +3079,572 @@ mod e2e {
     }
 
     // ------------------------------------------------------------------
+    // phase-04 task-2 (e2e): a post-merge rebuild that WRITES then fails
+    // leaves the merge unlanded — main is back at its pre-merge HEAD, the
+    // merged authored content is gone from the tree, and the derived index
+    // the failed rebuild wrote (now recording the abandoned merge HEAD) is
+    // discarded so nothing stale survives; the worktree and branch remain and
+    // a retried merge lands and self-cleans.
+    // ------------------------------------------------------------------
+
+    #[test]
+    #[ignore = "e2e tier: real I/O (worktree/branch/merge/rebuild); run via cargo test-e2e"]
+    fn merge_failed_rebuild_leaves_the_merge_unlanded_and_the_project_retryable() {
+        // Fold every scan (main pre-scan + the write-then-fail rebuild + the
+        // retried merge's rebuild) into ONE CWD_LOCK hold.
+        let _guard = testutil::CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn start_scan_locked(dir: &Path) -> anyhow::Result<()> {
+            testutil::scan_checkout_locked(dir)
+        }
+        let repo = Repo::new("merge-failed-rebuild");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.commit_all("seed code");
+
+        // Main must carry a fresh scan: start seeds the branch from it, and
+        // the recorded scan anchors the pre-merge HEAD the rollback restores.
+        start_scan_locked(&repo.root).unwrap();
+        let pre_merge = repo.head_sha();
+
+        let wt = project_start_at(&repo.apg_root(), "foo").unwrap();
+        let wt_apg = wt.join(specs::LAYOUT);
+
+        // A merge-strength-valid durable spec + a verify-passing plan (no
+        // planned node, no feedback) so the merge reaches the rebuild.
+        write_spec_node(&wt_apg, "go.fixture.mod.Store");
+        let plan_path = wt_apg.join(specs::TRANS).join("plans").join("foo.jsonl");
+        artifacts::write_jsonl_and_reingest(
+            &wt_apg,
+            &plan_path,
+            "foo",
+            &[
+                Record::Plan {
+                    fqn: "foo/plan".to_string(),
+                    title: "foo plan".to_string(),
+                    strategy: String::new(),
+                },
+                Record::PlanPhase {
+                    fqn: "foo/plan.phase-01".to_string(),
+                    number: 1,
+                    title: "P1".to_string(),
+                    deliverable: "D".to_string(),
+                    status: "pending".to_string(),
+                },
+                Record::Contains {
+                    from: "foo/plan".to_string(),
+                    to: "foo/plan.phase-01".to_string(),
+                    properties: layers::NodeProperties::default(),
+                },
+                Record::Satisfies {
+                    from: "foo/plan.phase-01".to_string(),
+                    to: "requirements.requirement.timer".to_string(),
+                },
+                Record::Task {
+                    fqn: "foo/plan.phase-01.task-1".to_string(),
+                    title: "touch go.fixture.mod.Store".to_string(),
+                    status: "pending".to_string(),
+                },
+                Record::StructModify {
+                    from: "foo/plan.phase-01.task-1".to_string(),
+                    to: "go.fixture.mod.Store".to_string(),
+                },
+                Record::Contains {
+                    from: "foo/plan.phase-01".to_string(),
+                    to: "foo/plan.phase-01.task-1".to_string(),
+                    properties: layers::NodeProperties::default(),
+                },
+            ],
+        )
+        .unwrap();
+        plan_cmd::plan_verify_at(&wt_apg, "foo").unwrap();
+        let foo_tip = git2::Repository::open(&wt)
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
+
+        // The write-then-fail rebuild: a FULL scan at the merged HEAD writes the
+        // derived index (its Scan row records the abandoned merge HEAD), then the
+        // rebuild reports failure — the "scan ran, then the merge could not
+        // finish" shape.
+        let fail_after_scan = |dir: &Path| -> anyhow::Result<()> {
+            testutil::scan_checkout_locked(dir)?;
+            anyhow::bail!("injected post-scan rebuild failure")
+        };
+        let err = project_merge_at(&repo.apg_root(), "foo", Some(&fail_after_scan)).unwrap_err();
+        assert!(format!("{err:#}").contains("merge is unlanded"), "{err:#}");
+
+        // Main is back at its pre-merge HEAD: the merge did not land.
+        assert_eq!(
+            repo.head_sha(),
+            pre_merge,
+            "main must be reset to the pre-merge commit"
+        );
+        assert!(repo.is_clean(), "the restored main checkout must be clean");
+        assert!(
+            !repo
+                .root
+                .join("apg/layers/requirements/requirement/timer.json")
+                .exists(),
+            "the merged authored node file must not survive the rollback"
+        );
+        // The derived index the failed rebuild wrote now records the abandoned
+        // merge HEAD, so it is discarded rather than left fresh-but-wrong.
+        let main_trans = repo.apg_root().join(specs::TRANS);
+        assert!(
+            !main_trans.join("db.lbug").exists(),
+            "main's derived index must be discarded when it no longer matches the restored HEAD"
+        );
+        assert!(
+            !git::is_fresh(&repo.apg_root()),
+            "with no derived index main cannot serve as fresh"
+        );
+        // The project stays retryable: worktree + branch + branch DB remain.
+        assert!(wt.is_dir(), "the worktree must remain for the retry");
+        assert!(
+            wt_apg.join(specs::TRANS).join("db.lbug").exists(),
+            "the branch DB must remain"
+        );
+        let main_repo = git2::Repository::open(&repo.root).unwrap();
+        assert!(
+            main_repo.find_worktree("foo").is_ok(),
+            "the worktree must stay registered for the retry"
+        );
+        assert!(
+            main_repo
+                .find_branch("foo", git2::BranchType::Local)
+                .is_ok(),
+            "the project branch must stay for the retry"
+        );
+
+        // The retried merge, with a succeeding rebuild, lands the merge and
+        // self-cleans.
+        project_merge_at(&repo.apg_root(), "foo", Some(&start_scan_locked)).unwrap();
+        assert_eq!(
+            repo.head_sha(),
+            foo_tip.to_string(),
+            "the retried merge must land the project tip"
+        );
+        assert!(!wt.exists(), "the merged worktree must be removed");
+        assert!(
+            main_repo.find_worktree("foo").is_err(),
+            "the merged worktree must be unregistered"
+        );
+        assert!(
+            main_repo
+                .find_branch("foo", git2::BranchType::Local)
+                .is_err(),
+            "the merged branch must be deleted"
+        );
+        let db = artifacts::ArtifactDb::open(&repo.apg_root()).unwrap();
+        assert!(
+            db.has_node("requirements.requirement.timer"),
+            "the retried rebuild must land the merged spec"
+        );
+        assert!(
+            db.has_node(format!("{MOD_FQN}.Store").as_str()),
+            "the retried rebuild must land the code"
+        );
+        drop(db);
+        assert!(
+            !git::is_stale(&repo.apg_root()),
+            "main's scan_meta must be fresh after the retried rebuild"
+        );
+        assert!(
+            repo.is_clean(),
+            "main must be clean after the retried merge"
+        );
+        testutil::remove(&repo);
+    }
+
+    // ------------------------------------------------------------------
+    // phase-02 task-2 (e2e): a post-merge rebuild that PANICS *after* writing
+    // its Scan row is caught and takes the SAME rollback as a returned error:
+    // main is back at its pre-merge HEAD, the stale derived index is discarded,
+    // the worktree and branch remain, and a retried merge lands and self-cleans.
+    // ------------------------------------------------------------------
+
+    #[test]
+    #[ignore = "e2e tier: real I/O (worktree/branch/merge/rebuild); run via cargo test-e2e"]
+    fn merge_panicking_rebuild_leaves_the_merge_unlanded_and_the_project_retryable() {
+        // Fold every scan (main pre-scan + the write-then-panic rebuild + the
+        // retried merge's rebuild) into ONE CWD_LOCK hold.
+        let _guard = testutil::CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn start_scan_locked(dir: &Path) -> anyhow::Result<()> {
+            testutil::scan_checkout_locked(dir)
+        }
+        let repo = Repo::new("merge-panicking-rebuild");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.commit_all("seed code");
+
+        // Main must carry a fresh scan: start seeds the branch from it, and
+        // the recorded scan anchors the pre-merge HEAD the rollback restores.
+        start_scan_locked(&repo.root).unwrap();
+        let pre_merge = repo.head_sha();
+
+        let wt = project_start_at(&repo.apg_root(), "foo").unwrap();
+        let wt_apg = wt.join(specs::LAYOUT);
+
+        // A merge-strength-valid durable spec + a verify-passing plan (no
+        // planned node, no feedback) so the merge reaches the rebuild.
+        write_spec_node(&wt_apg, "go.fixture.mod.Store");
+        let plan_path = wt_apg.join(specs::TRANS).join("plans").join("foo.jsonl");
+        artifacts::write_jsonl_and_reingest(
+            &wt_apg,
+            &plan_path,
+            "foo",
+            &[
+                Record::Plan {
+                    fqn: "foo/plan".to_string(),
+                    title: "foo plan".to_string(),
+                    strategy: String::new(),
+                },
+                Record::PlanPhase {
+                    fqn: "foo/plan.phase-01".to_string(),
+                    number: 1,
+                    title: "P1".to_string(),
+                    deliverable: "D".to_string(),
+                    status: "pending".to_string(),
+                },
+                Record::Contains {
+                    from: "foo/plan".to_string(),
+                    to: "foo/plan.phase-01".to_string(),
+                    properties: layers::NodeProperties::default(),
+                },
+                Record::Satisfies {
+                    from: "foo/plan.phase-01".to_string(),
+                    to: "requirements.requirement.timer".to_string(),
+                },
+                Record::Task {
+                    fqn: "foo/plan.phase-01.task-1".to_string(),
+                    title: "touch go.fixture.mod.Store".to_string(),
+                    status: "pending".to_string(),
+                },
+                Record::StructModify {
+                    from: "foo/plan.phase-01.task-1".to_string(),
+                    to: "go.fixture.mod.Store".to_string(),
+                },
+                Record::Contains {
+                    from: "foo/plan.phase-01".to_string(),
+                    to: "foo/plan.phase-01.task-1".to_string(),
+                    properties: layers::NodeProperties::default(),
+                },
+            ],
+        )
+        .unwrap();
+        plan_cmd::plan_verify_at(&wt_apg, "foo").unwrap();
+        let foo_tip = git2::Repository::open(&wt)
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
+
+        // The write-then-panic rebuild: a FULL scan at the merged HEAD writes
+        // the derived index (its Scan row records the abandoned merge HEAD),
+        // THEN unwinds — the "scan ran, then the merge process panicked" shape.
+        let panic_after_scan = |dir: &Path| -> anyhow::Result<()> {
+            testutil::scan_checkout_locked(dir)?;
+            panic!("injected main rebuild panic");
+        };
+        let err = project_merge_at(&repo.apg_root(), "foo", Some(&panic_after_scan)).unwrap_err();
+        let err = format!("{err:#}");
+        // The panic was caught and routed onto the same rollback as an error.
+        assert!(err.contains("merge is unlanded"), "{err}");
+        assert!(
+            err.contains("main rebuild panicked: injected main rebuild panic"),
+            "the panic must surface as the rebuild failure: {err}"
+        );
+
+        // Main is back at its pre-merge HEAD: the merge did not land.
+        assert_eq!(
+            repo.head_sha(),
+            pre_merge,
+            "main must be reset to the pre-merge commit"
+        );
+        assert!(repo.is_clean(), "the restored main checkout must be clean");
+        assert!(
+            !repo
+                .root
+                .join("apg/layers/requirements/requirement/timer.json")
+                .exists(),
+            "the merged authored node file must not survive the rollback"
+        );
+        // The derived index the panicking rebuild wrote now records the
+        // abandoned merge HEAD, so it is discarded rather than left
+        // fresh-but-wrong.
+        let main_trans = repo.apg_root().join(specs::TRANS);
+        assert!(
+            !main_trans.join("db.lbug").exists(),
+            "main's derived index must be discarded when it no longer matches the restored HEAD"
+        );
+        assert!(
+            !git::is_fresh(&repo.apg_root()),
+            "with no derived index main cannot serve as fresh"
+        );
+        // The project stays retryable: worktree + branch + branch DB remain.
+        assert!(wt.is_dir(), "the worktree must remain for the retry");
+        assert!(
+            wt_apg.join(specs::TRANS).join("db.lbug").exists(),
+            "the branch DB must remain"
+        );
+        let main_repo = git2::Repository::open(&repo.root).unwrap();
+        assert!(
+            main_repo.find_worktree("foo").is_ok(),
+            "the worktree must stay registered for the retry"
+        );
+        assert!(
+            main_repo
+                .find_branch("foo", git2::BranchType::Local)
+                .is_ok(),
+            "the project branch must stay for the retry"
+        );
+
+        // The retried merge, with a succeeding rebuild, lands the merge and
+        // self-cleans.
+        project_merge_at(&repo.apg_root(), "foo", Some(&start_scan_locked)).unwrap();
+        assert_eq!(
+            repo.head_sha(),
+            foo_tip.to_string(),
+            "the retried merge must land the project tip"
+        );
+        assert!(!wt.exists(), "the merged worktree must be removed");
+        assert!(
+            main_repo.find_worktree("foo").is_err(),
+            "the merged worktree must be unregistered"
+        );
+        assert!(
+            main_repo
+                .find_branch("foo", git2::BranchType::Local)
+                .is_err(),
+            "the merged branch must be deleted"
+        );
+        let db = artifacts::ArtifactDb::open(&repo.apg_root()).unwrap();
+        assert!(
+            db.has_node("requirements.requirement.timer"),
+            "the retried rebuild must land the merged spec"
+        );
+        assert!(
+            db.has_node(format!("{MOD_FQN}.Store").as_str()),
+            "the retried rebuild must land the code"
+        );
+        drop(db);
+        assert!(
+            !git::is_stale(&repo.apg_root()),
+            "main's scan_meta must be fresh after the retried rebuild"
+        );
+        assert!(
+            repo.is_clean(),
+            "main must be clean after the retried merge"
+        );
+        testutil::remove(&repo);
+    }
+
+    // ------------------------------------------------------------------
+    // phase-04 task-3 (e2e): a post-merge rebuild that fails BEFORE writing a
+    // Scan row leaves main's pre-merge derived index intact — the rollback
+    // restores the pre-merge HEAD, against which that DB is still fresh, so it
+    // is KEPT rather than needlessly discarded; the worktree and branch remain
+    // and a retried merge lands and self-cleans.
+    // ------------------------------------------------------------------
+
+    #[test]
+    #[ignore = "e2e tier: real I/O (worktree/branch/merge/rebuild); run via cargo test-e2e"]
+    fn merge_failed_rebuild_before_writing_keeps_the_pre_merge_graph() {
+        // Fold every scan (main pre-scan + the retried merge's rebuild) into ONE
+        // CWD_LOCK hold; the failed rebuild writes nothing, so it takes none.
+        let _guard = testutil::CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn start_scan_locked(dir: &Path) -> anyhow::Result<()> {
+            testutil::scan_checkout_locked(dir)
+        }
+        let repo = Repo::new("merge-failed-rebuild-before-writing");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.commit_all("seed code");
+
+        // Main must carry a fresh scan: start seeds the branch from it, and the
+        // recorded scan anchors the pre-merge HEAD the rollback restores.
+        start_scan_locked(&repo.root).unwrap();
+        let pre_merge = repo.head_sha();
+
+        let wt = project_start_at(&repo.apg_root(), "foo").unwrap();
+        let wt_apg = wt.join(specs::LAYOUT);
+
+        // A merge-strength-valid durable spec + a verify-passing plan (no
+        // planned node, no feedback) so the merge reaches the rebuild.
+        write_spec_node(&wt_apg, "go.fixture.mod.Store");
+        let plan_path = wt_apg.join(specs::TRANS).join("plans").join("foo.jsonl");
+        artifacts::write_jsonl_and_reingest(
+            &wt_apg,
+            &plan_path,
+            "foo",
+            &[
+                Record::Plan {
+                    fqn: "foo/plan".to_string(),
+                    title: "foo plan".to_string(),
+                    strategy: String::new(),
+                },
+                Record::PlanPhase {
+                    fqn: "foo/plan.phase-01".to_string(),
+                    number: 1,
+                    title: "P1".to_string(),
+                    deliverable: "D".to_string(),
+                    status: "pending".to_string(),
+                },
+                Record::Contains {
+                    from: "foo/plan".to_string(),
+                    to: "foo/plan.phase-01".to_string(),
+                    properties: layers::NodeProperties::default(),
+                },
+                Record::Satisfies {
+                    from: "foo/plan.phase-01".to_string(),
+                    to: "requirements.requirement.timer".to_string(),
+                },
+                Record::Task {
+                    fqn: "foo/plan.phase-01.task-1".to_string(),
+                    title: "touch go.fixture.mod.Store".to_string(),
+                    status: "pending".to_string(),
+                },
+                Record::StructModify {
+                    from: "foo/plan.phase-01.task-1".to_string(),
+                    to: "go.fixture.mod.Store".to_string(),
+                },
+                Record::Contains {
+                    from: "foo/plan.phase-01".to_string(),
+                    to: "foo/plan.phase-01.task-1".to_string(),
+                    properties: layers::NodeProperties::default(),
+                },
+            ],
+        )
+        .unwrap();
+        plan_cmd::plan_verify_at(&wt_apg, "foo").unwrap();
+        let foo_tip = git2::Repository::open(&wt)
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
+
+        // The fail-before-writing rebuild: no scan runs, so main's derived index
+        // is never rewritten and still records the pre-merge HEAD.
+        let fail_before_writing = |_dir: &Path| -> anyhow::Result<()> {
+            anyhow::bail!("injected rebuild failure before writing a Scan row")
+        };
+        let err =
+            project_merge_at(&repo.apg_root(), "foo", Some(&fail_before_writing)).unwrap_err();
+        assert!(format!("{err:#}").contains("merge is unlanded"), "{err:#}");
+
+        // Main is back at its pre-merge HEAD: the merge did not land.
+        assert_eq!(
+            repo.head_sha(),
+            pre_merge,
+            "main must be reset to the pre-merge commit"
+        );
+        assert!(repo.is_clean(), "the restored main checkout must be clean");
+        assert!(
+            !repo
+                .root
+                .join("apg/layers/requirements/requirement/timer.json")
+                .exists(),
+            "the merged authored node file must not survive the rollback"
+        );
+        // The rebuild never wrote, so the pre-merge index still matches the
+        // restored HEAD and is KEPT — not discarded as a stale index.
+        let main_trans = repo.apg_root().join(specs::TRANS);
+        assert!(
+            main_trans.join("db.lbug").exists(),
+            "main's pre-merge derived index must be kept when it still matches the restored HEAD"
+        );
+        assert!(
+            git::is_fresh(&repo.apg_root()),
+            "the kept pre-merge index must be fresh against the restored HEAD"
+        );
+        assert!(
+            !git::is_stale(&repo.apg_root()),
+            "the kept pre-merge index must not be stale"
+        );
+        // Kept means the pre-merge graph: the scanned code is there, and the
+        // abandoned merge's authored rows never entered it.
+        let db = artifacts::ArtifactDb::open(&repo.apg_root()).unwrap();
+        assert!(
+            db.has_node("go.fixture.mod.Store"),
+            "the kept index is the pre-merge scanned graph"
+        );
+        assert!(
+            !db.has_node("requirements.requirement.timer"),
+            "the abandoned merge's spec must not appear in the kept pre-merge graph"
+        );
+        drop(db);
+        // The project stays retryable: worktree + branch + branch DB remain.
+        assert!(wt.is_dir(), "the worktree must remain for the retry");
+        assert!(
+            wt_apg.join(specs::TRANS).join("db.lbug").exists(),
+            "the branch DB must remain"
+        );
+        let main_repo = git2::Repository::open(&repo.root).unwrap();
+        assert!(
+            main_repo.find_worktree("foo").is_ok(),
+            "the worktree must stay registered for the retry"
+        );
+        assert!(
+            main_repo
+                .find_branch("foo", git2::BranchType::Local)
+                .is_ok(),
+            "the project branch must stay for the retry"
+        );
+
+        // The retried merge, with a succeeding rebuild, lands the merge and
+        // self-cleans.
+        project_merge_at(&repo.apg_root(), "foo", Some(&start_scan_locked)).unwrap();
+        assert_eq!(
+            repo.head_sha(),
+            foo_tip.to_string(),
+            "the retried merge must land the project tip"
+        );
+        assert!(!wt.exists(), "the merged worktree must be removed");
+        assert!(
+            main_repo.find_worktree("foo").is_err(),
+            "the merged worktree must be unregistered"
+        );
+        assert!(
+            main_repo
+                .find_branch("foo", git2::BranchType::Local)
+                .is_err(),
+            "the merged branch must be deleted"
+        );
+        let db = artifacts::ArtifactDb::open(&repo.apg_root()).unwrap();
+        assert!(
+            db.has_node("requirements.requirement.timer"),
+            "the retried rebuild must land the merged spec"
+        );
+        assert!(
+            db.has_node(format!("{MOD_FQN}.Store").as_str()),
+            "the retried rebuild must land the code"
+        );
+        drop(db);
+        assert!(
+            !git::is_stale(&repo.apg_root()),
+            "main's scan_meta must be fresh after the retried rebuild"
+        );
+        assert!(
+            repo.is_clean(),
+            "main must be clean after the retried merge"
+        );
+        testutil::remove(&repo);
+    }
+
+    // ------------------------------------------------------------------
     // phase-02: `apg project delete <name>` — the abandon path. Every
     // refusal names the actual state + one fix command; success removes the
     // worktree + deletes the branch (commits discarded); never the default
@@ -3095,125 +3867,98 @@ mod e2e {
         testutil::remove(&repo);
     }
 
+    /// A durable write holds the branch worktree's blocking lock for its whole
+    /// critical section (the node-file write, the one commit and the
+    /// projection), and `project delete` takes the same lock before it removes
+    /// anything: delete queues behind an in-flight write instead of racing it,
+    /// then removes the settled project.
+    ///
+    /// Deterministic inverse hold: this process holds the cross-process
+    /// `specs.lock` flock (the one a durable write holds) while a separate
+    /// `apg project delete` child is spawned from the main checkout. A delete
+    /// that did not take the lock would exit immediately; blocking on the flock
+    /// is what proves it queues behind a write. Once released, the delete
+    /// completes and leaves nothing behind.
     #[test]
-    #[ignore = "e2e tier: real I/O (worktree/branch/live session/db.lbug); run via cargo test-e2e"]
-    fn delete_refuses_while_a_live_session_owns_the_branch_db() {
-        // A live session owns the branch DB for its whole life; deleting the
-        // project removes the worktree and branch out from under it. Refuse
-        // before any removal, naming the save/end fix, and leave the worktree,
-        // the branch and the admitted-but-unsaved row exactly where they are.
-        let repo = Repo::new("del-live-session");
+    #[ignore = "e2e tier: real I/O (worktree/branch/spec flock/spawned apg); run via cargo test-e2e"]
+    fn delete_waits_for_a_write_under_the_blocking_lock() {
+        let repo = Repo::new("del-lock-wait");
         repo.write(
             "code/seed.scan.jsonl",
             &testutil::code_payload(MOD, FILE, &["Store"]),
         );
         repo.commit_all("seed code");
         let wt = repo.start_project("live");
-        // The started project's branch DB — the state the session owns.
+        // The started project's branch DB — the state a durable write mutates.
         testutil::scan_checkout(&wt).unwrap();
         let wt_apg = wt.join(specs::LAYOUT);
-
         let home = repo.root.join("home");
-        let session = testutil::start_session_process(&wt, &home);
-        assert!(
-            apg::session::live_session(&wt_apg),
-            "the session must be live"
-        );
 
-        // One durable mutation is admitted into the live DB but never saved:
-        // a routed read sees it, and it must survive the refused delete.
-        let add = testutil::ApgCommand::new(&[
-            "node",
-            "add",
-            "requirements",
-            "requirement",
-            "timer",
-            "--body",
-            "A workitem can be started",
-        ])
-        .cwd(&wt)
-        .env("HOME", home.to_str().unwrap())
-        .output();
-        assert!(
-            add.status.success(),
-            "node add through the session: {}",
-            String::from_utf8_lossy(&add.stderr)
-        );
-
-        // From the main checkout: delete must refuse while the session lives.
-        let err = project_delete_at(&repo.apg_root(), "live").unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("live `apg session`"), "{msg}");
-        assert!(msg.contains("apg session save"), "{msg}");
-        assert!(msg.contains("apg session end"), "{msg}");
-
-        // Nothing was removed: the worktree and its branch survive, and the
-        // admitted row is still in the branch DB (routed read through the
-        // live session).
+        let hold = artifacts::acquire_spec_lock(&wt_apg).unwrap();
+        let started = std::time::Instant::now();
+        let mut child = testutil::ApgCommand::new(&["project", "delete", "live"])
+            .cwd(&repo.root)
+            .env("HOME", home.to_str().unwrap())
+            .spawn();
+        let mut exited_while_held = false;
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                exited_while_held = true;
+                break;
+            }
+            if started.elapsed() >= std::time::Duration::from_secs(1) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let held_for = started.elapsed();
+        // Nothing was removed while the write's critical section ran.
         assert_project_present(&repo, "live");
-        let routed = testutil::spawn_apg(
-            &[
-                "query",
-                "MATCH (n:Requirement {fqn: 'requirements.requirement.timer'}) RETURN count(n)",
-            ],
-            &wt,
-        );
+        drop(hold);
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            routed.status.success(),
-            "{}",
-            String::from_utf8_lossy(&routed.stderr)
+            !exited_while_held,
+            "the delete must queue on the held write lock, not exit while it is held \
+             (observed after {held_for:?}): {stderr}"
         );
-        assert_eq!(
-            String::from_utf8_lossy(&routed.stdout)
-                .lines()
-                .last()
-                .map(str::trim),
-            Some("1"),
-            "the refused delete must leave the admitted row in the branch DB"
-        );
-
-        // Clean up: abort discards the unsaved row and releases the session
-        // (nothing pending becomes durable), so the fixture leaves nothing
-        // running.
-        let abort = testutil::spawn_apg(&["session", "abort"], &wt);
-        assert!(
-            abort.status.success(),
-            "{}",
-            String::from_utf8_lossy(&abort.stderr)
-        );
-        let out = session.child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+            "the released delete must succeed: {stderr}"
         );
+        // Delete removed the settled project: worktree, branch and directory.
+        assert_project_gone(&repo, "live");
+        assert!(!wt.exists(), "the deleted worktree dir must be removed");
+
         testutil::remove(&repo);
     }
 
-    /// spec-splice-guard phase-03 task-1 (e2e): a SPEC-ONLY `apg project
+    /// A SPEC-ONLY `apg project
     /// merge` — no code change at all — must land the merged authored
     /// node/edge rows in main's `db.lbug`: the rebuild's one landing artifact,
     /// and the query index every later read resolves against.
     ///
     /// The defect path: `project start` seeds the branch DB from main's scan;
     /// the branch then authors a durable requirement + service + `driven-by`
-    /// edge through a LIVE session (the mandatory-session path) and saves — a
-    /// SPEC-ONLY change, with NO worktree scan, so the branch DB still matches
-    /// main's seed content identity. Merging fast-forwards main to the branch;
-    /// its rebuild takes the win-C splice fast path, whose `apply` writes no
+    /// edge with per-invocation writes — each `apg node`/`apg edge` invocation
+    /// writes its node files, makes exactly one commit and projects into the
+    /// branch DB inside one blocking critical section — a SPEC-ONLY change,
+    /// with NO worktree scan, so the branch DB still matches main's seed
+    /// content identity. Merging fast-forwards main to the branch;
+    /// its rebuild takes the splice fast path, whose `apply` writes no
     /// authored/transient row (it applies only the code delta). Main's database
     /// therefore silently loses the merged spec, and the splice stamps the
     /// merged HEAD so a later `apg scan` fast-paths as fresh and never corrects
     /// it.
     ///
-    /// The phase-01 authored-identity guard makes the seed ineligible (the
+    /// The authored-identity guard makes the seed ineligible (the
     /// assembled graph's authored rows are not represented in the seed DB), so
     /// the correctness-reference FULL LOAD runs and assembles every row of the
     /// branch's `apg/layers/**` model into main's database. The assertions
     /// below compare that database against the branch's own durable snapshot —
     /// database-side equality, with nothing compared against an export.
     #[test]
-    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/live session/db.lbug); run via cargo test-e2e"]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/node files/db.lbug); run via cargo test-e2e"]
     fn merge_spec_only_lands_authored_rows_in_main_db() {
         let req_fqn = "requirements.requirement.timer";
         let svc_fqn = "domain.service.tick-svc";
@@ -3251,14 +3996,13 @@ mod e2e {
             "start must seed the branch db.lbug"
         );
 
-        // Author a durable authored node + edge THROUGH A LIVE SESSION — the
-        // mandatory-session surface a real caller uses. Each admission is
-        // projected into the live branch DB; `session save` is the single
-        // durability point (one atomic node-file write + one commit) and
-        // `session end` releases. SPEC-ONLY: no code edit and NO worktree scan
-        // follows, so the branch DB stays at main's seed content identity (the
-        // eligibility the pre-fix splice needs).
-        let session = testutil::start_session_process(&wt, &home);
+        // Author the durable authored nodes + edges with per-invocation writes:
+        // each `apg node`/`apg edge` invocation writes its node files, makes
+        // exactly one commit and projects into the branch DB inside one
+        // blocking critical section, then exits — nothing is left pending.
+        // SPEC-ONLY: no code edit and NO worktree scan follows, so the branch
+        // DB stays at main's seed content identity (the eligibility the pre-fix
+        // splice needs).
         let add_req = warm_run(
             &wt,
             &home,
@@ -3375,28 +4119,9 @@ mod e2e {
             );
         }
 
-        let save = warm_run(&wt, &home, &["session", "save"]);
-        assert!(
-            save.status.success(),
-            "session save: {}",
-            String::from_utf8_lossy(&save.stderr)
-        );
-        let end = warm_run(&wt, &home, &["session", "end"]);
-        assert!(
-            end.status.success(),
-            "session end: {}",
-            String::from_utf8_lossy(&end.stderr)
-        );
-        let out = session.child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "session process: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            !apg::session::live_session(&wt_apg),
-            "session end must release the session"
-        );
+        // Every write above committed inside its own invocation; the node files
+        // are on disk and the branch DB projects them, with no session to save
+        // or end.
 
         // A minimal transient plan that passes `apg plan verify` with NO
         // planned node: one phase that `Satisfies` the changed requirement,
@@ -3605,14 +4330,14 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-05 task-5 (E2E): the MINIMAL success run of the project lifecycle
+    /// The MINIMAL success run of the project lifecycle
     /// SPAWNED from the main checkout's CLI — `apg project start` exits 0 and
     /// creates the worktree, branch and branch DB; after exactly one branch
     /// commit (a whole-model-valid spec plus a verify-passing plan: one
     /// Satisfies'd phase and one task over the implemented-by target),
     /// `apg project merge` exits 0 and fast-forwards the default branch to the
     /// branch tip. No session/mutate/realize/resolve lifecycle; the verify
-    /// gate's refusal halves stay with phase-3 task-3 and the merge round trip.
+    /// gate's refusal halves are pinned separately from the merge round trip.
     #[test]
     #[ignore = "e2e tier: real I/O (worktree/branch/db.lbug/git/spawned apg); run via cargo test-e2e"]
     fn project_start_and_merge_from_the_main_cli_succeed() {
@@ -3730,13 +4455,38 @@ mod e2e {
         );
 
         // `apg project merge` from the MAIN checkout's CLI: verify gate ->
-        // fast-forward -> main rebuild -> self-cleanup.
-        let merge = warm_run(&repo_dir, &home, &["project", "merge", "mini"]);
+        // fast-forward -> main rebuild -> self-cleanup. It takes the branch
+        // worktree's blocking lock before its verify read, so it queues behind
+        // an in-flight durable write's critical section instead of reading a
+        // half-written branch graph: hold that lock here and the merge must not
+        // exit while it is held, then complete once it is released.
+        let hold = artifacts::acquire_spec_lock(&wt_apg).unwrap();
+        let started = std::time::Instant::now();
+        let mut merge = testutil::ApgCommand::new(&["project", "merge", "mini"])
+            .cwd(&repo_dir)
+            .env("HOME", &home.to_string_lossy())
+            .spawn();
+        let mut exited_while_held = false;
+        loop {
+            if merge.try_wait().unwrap().is_some() {
+                exited_while_held = true;
+                break;
+            }
+            if started.elapsed() >= std::time::Duration::from_secs(1) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let held_for = started.elapsed();
+        drop(hold);
+        let merge = merge.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&merge.stderr);
         assert!(
-            merge.status.success(),
-            "project merge: {}",
-            String::from_utf8_lossy(&merge.stderr)
+            !exited_while_held,
+            "the merge must queue on the held write lock, not exit while it is held \
+             (observed after {held_for:?}): {stderr}"
         );
+        assert!(merge.status.success(), "project merge: {stderr}");
         let after = git2::Repository::open(&repo_dir).unwrap();
         assert_eq!(
             after.head().unwrap().peel_to_commit().unwrap().id(),
@@ -3753,5 +4503,1910 @@ mod e2e {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ------------------------------------------------------------------
+    // phase-02 task-1 (e2e, real candidate binary + in-test hermetic
+    // agent-only fixture): a merge that adds `.opencode/agents/rebuild-extra.md`
+    // lands with no panic and a current main graph. The rebuild re-scans main
+    // through the REAL pipeline (structfrontend + agentfrontend only — no code
+    // sources), and the coverage claim is a File-modify because the branch
+    // rescan made the agent File FQN real BEFORE the spec claimed it.
+    // ------------------------------------------------------------------
+
+    #[test]
+    #[ignore = "e2e tier: real I/O (worktree/branch/merge/rebuild); run via cargo test-e2e"]
+    fn merge_with_agent_definitions_lands_a_current_main_graph() {
+        // In-test hermetic fixture — NOT `warm_scratch`, whose `go.mod` + `.go`
+        // files would need a per-language frontend and drop this scenario from
+        // the hermetic `--e2e` selection. README.md + config.json keep the
+        // structural scanner non-empty; `.opencode/agents/` feeds the bundled
+        // agent frontend; every code frontend detects nothing.
+        let base =
+            std::env::temp_dir().join(format!("apg-agent-merge-{}-agents", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(home.join(".config/opencode/node_modules/@opencode/plugin"))
+            .unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let mut opts = git2::RepositoryInitOptions::new();
+        opts.initial_head("refs/heads/main");
+        let repo = git2::Repository::init_opts(&repo_dir, &opts).unwrap();
+        {
+            let mut cfg = repo.config().unwrap();
+            cfg.set_str("user.name", "apg agent merge test").unwrap();
+            cfg.set_str("user.email", "apg-agent-merge@example.com")
+                .unwrap();
+        }
+        std::fs::write(
+            repo_dir.join(".gitignore"),
+            "apg/.trans/\napg/.worktrees/\napg/.scratch/\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo_dir.join(specs::LAYOUT).join(specs::TRANS)).unwrap();
+        // `apg init` scaffolds the scratch dir too, and libgit2's dir-only
+        // ignore entry (`apg/.scratch/`) only matches an existing directory.
+        std::fs::create_dir_all(repo_dir.join(specs::LAYOUT).join(specs::SCRATCH)).unwrap();
+        std::fs::write(
+            repo_dir.join(specs::LAYOUT).join("config.json"),
+            format!(
+                "{{\n  \"default\": \"src\",\n  \"types\": [],\n  \"version\": \"{}\"\n}}\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("README.md"),
+            "# Agent merge fixture\n\nAn agent-definition-only repo.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("config.json"),
+            "{\n  \"name\": \"agent-merge-fixture\"\n}\n",
+        )
+        .unwrap();
+        // One pre-existing definition on main so the rebuild re-scans two.
+        let agents_dir = repo_dir.join(".opencode/agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("seed-agent.md"),
+            "# Seed agent\n\nA pre-existing definition.\n",
+        )
+        .unwrap();
+        warm_commit_all(&repo_dir, "init agent fixture");
+
+        // Main must carry a fresh scan: `project start` seeds the branch DB
+        // from it, and the merge rebuild re-scans main.
+        let scan = warm_run(&repo_dir, &home, &["scan", "."]);
+        assert!(
+            scan.status.success(),
+            "main scan: {}",
+            String::from_utf8_lossy(&scan.stderr)
+        );
+
+        let start = warm_run(&repo_dir, &home, &["project", "start", "agents"]);
+        assert!(
+            start.status.success(),
+            "project start: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let wt = repo_dir
+            .join(specs::LAYOUT)
+            .join(".worktrees")
+            .join("agents");
+        let wt_apg = wt.join(specs::LAYOUT);
+
+        // Commit the added definition on the project branch, then rescan so the
+        // File FQN `.opencode/agents/rebuild-extra.md` is real in the branch
+        // scanned universe before the spec claims it.
+        std::fs::create_dir_all(wt.join(".opencode/agents")).unwrap();
+        std::fs::write(
+            wt.join(".opencode/agents/rebuild-extra.md"),
+            "# Rebuild extra\n\nAdded by the merged change-set.\n",
+        )
+        .unwrap();
+        warm_commit_all(&wt, "add rebuild-extra agent definition");
+        let branch_scan = warm_run(&wt, &home, &["scan", "."]);
+        assert!(
+            branch_scan.status.success(),
+            "branch scan: {}",
+            String::from_utf8_lossy(&branch_scan.stderr)
+        );
+
+        // A whole-model spec whose Component claims the now-real agent File FQN
+        // as its `implemented-by` target (`write_project` validates it against
+        // the branch DB's scanned universe).
+        write_spec_node(&wt_apg, ".opencode/agents/rebuild-extra.md");
+
+        // The verify-passing plan: one phase Satisfies'ing the authored
+        // requirement, one `modifies` task covering that claim with a File
+        // modify edge — never a create (the File is already real, so a planned
+        // node at its FQN would be realize-dead).
+        let plan_path = wt_apg.join(specs::TRANS).join("plans").join("agents.jsonl");
+        artifacts::write_jsonl_and_reingest(
+            &wt_apg,
+            &plan_path,
+            "agents",
+            &[
+                Record::Plan {
+                    fqn: "agents/plan".into(),
+                    title: "Agent merge plan".into(),
+                    strategy: String::new(),
+                },
+                Record::PlanPhase {
+                    fqn: "agents/plan.phase-01".into(),
+                    number: 1,
+                    title: "P1".into(),
+                    deliverable: "the landed agent definition".into(),
+                    status: "pending".into(),
+                },
+                Record::Contains {
+                    from: "agents/plan".into(),
+                    to: "agents/plan.phase-01".into(),
+                    properties: layers::NodeProperties::default(),
+                },
+                Record::Satisfies {
+                    from: "agents/plan.phase-01".into(),
+                    to: "requirements.requirement.timer".into(),
+                },
+                Record::Task {
+                    fqn: "agents/plan.phase-01.task-1".into(),
+                    title: "touch .opencode/agents/rebuild-extra.md".into(),
+                    status: "pending".into(),
+                },
+                Record::FileModify {
+                    from: "agents/plan.phase-01.task-1".into(),
+                    to: ".opencode/agents/rebuild-extra.md".into(),
+                },
+                Record::Contains {
+                    from: "agents/plan.phase-01".into(),
+                    to: "agents/plan.phase-01.task-1".into(),
+                    properties: layers::NodeProperties::default(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let main_repo = git2::Repository::open(&repo_dir).unwrap();
+        let branch_tip = main_repo
+            .find_branch("agents", git2::BranchType::Local)
+            .unwrap()
+            .get()
+            .peel_to_commit()
+            .unwrap()
+            .id();
+
+        // `apg project merge` from the MAIN checkout's CLI: verify -> ff ->
+        // unguarded main rebuild (the real pipeline, agentfrontend included) ->
+        // self-cleanup. The rebuild must report success, never a caught panic.
+        let merge = warm_run(&repo_dir, &home, &["project", "merge", "agents"]);
+        let merge_err = String::from_utf8_lossy(&merge.stderr);
+        assert!(merge.status.success(), "project merge: {merge_err}");
+        assert!(
+            !merge_err.contains("panicked"),
+            "the post-merge rebuild must not panic: {merge_err}"
+        );
+
+        let after = git2::Repository::open(&repo_dir).unwrap();
+        assert_eq!(
+            after.head().unwrap().peel_to_commit().unwrap().id(),
+            branch_tip,
+            "merge must fast-forward the default branch to the branch tip"
+        );
+        assert!(
+            !wt.exists(),
+            "the merged project's worktree must be removed"
+        );
+        assert!(
+            after
+                .find_branch("agents", git2::BranchType::Local)
+                .is_err(),
+            "the merged project's branch must be deleted"
+        );
+
+        // Main's rebuilt graph carries both agent definitions (File + Agent
+        // nodes) and the merged requirement.
+        let main_apg = repo_dir.join(specs::LAYOUT);
+        let db = artifacts::ArtifactDb::open(&main_apg).unwrap();
+        assert!(
+            db.has_node(".opencode/agents/rebuild-extra.md"),
+            "main's rebuild must carry the added agent File FQN"
+        );
+        assert!(
+            db.has_node("agent.rebuild-extra"),
+            "main's rebuild must carry the rebuild-extra Agent node"
+        );
+        assert!(
+            db.has_node("agent.seed-agent"),
+            "the rebuild must re-scan the pre-existing definition too"
+        );
+        assert!(
+            db.has_node("requirements.requirement.timer"),
+            "main's rebuild must carry the merged requirement"
+        );
+        drop(db);
+        assert!(
+            git::is_fresh(&main_apg),
+            "main's rebuilt index must be fresh for the restored HEAD"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ------------------------------------------------------------------
+    // phase-2 task-6: the project-start toolchain-cache seeder.
+    // ------------------------------------------------------------------
+
+    /// Both `copy` and `auto` materialise the main
+    /// checkout's `.trans/cache` byte-for-byte into the new worktree.
+    ///
+    /// This is the observable clone-or-copy equivalence on this filesystem:
+    /// `auto` attempts a CoW clone (`clonefile` on macOS, `FICLONE` on Linux)
+    /// and falls back to a full recursive copy where the filesystem cannot
+    /// clone, and both policies must land the same tree. The CoW-unsupported
+    /// *classification* is unit-tested (`src/project_cmd/tests.rs`),
+    /// so no non-CoW filesystem is fabricated here.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/cache tree); run via cargo test-e2e"]
+    fn project_start_cache_copy_policies_materialise_the_same_cache() {
+        for (tag, policy) in [("start-cache-copy", "copy"), ("start-cache-auto", "auto")] {
+            let repo = Repo::new(tag);
+            repo.write(
+                "code/seed.scan.jsonl",
+                &testutil::code_payload(MOD, FILE, &["Store"]),
+            );
+            repo.commit_all("seed code");
+            start_scan(&repo.root).unwrap();
+            seed_main_cache(&repo.apg_root());
+            assert!(
+                git::is_fresh(&repo.apg_root()),
+                "{policy}: the gitignored cache tree must not make the main scan stale"
+            );
+
+            let main_cache = repo.apg_root().join(specs::TRANS).join("cache");
+            let main_contents = tree_contents(&main_cache);
+
+            let wt = project_start_at_with(&repo.apg_root(), "demo", Some(policy)).unwrap();
+            let wt_cache = wt.join(specs::LAYOUT).join(specs::TRANS).join("cache");
+            assert!(
+                wt_cache.is_dir(),
+                "{policy}: the worktree cache must be materialised at {}",
+                wt_cache.display()
+            );
+            assert_eq!(
+                tree_contents(&wt_cache),
+                main_contents,
+                "{policy}: the worktree cache must be byte-identical to main's"
+            );
+
+            // The `.trans` seed copy skips the top-level `cache`, so the
+            // destination carries exactly one cache subtree — the materialised
+            // one — not a second copy under a nested path.
+            assert_eq!(
+                count_dirs_named(&wt.join(specs::LAYOUT).join(specs::TRANS), "cache"),
+                1,
+                "{policy}: the seed copy must not duplicate main's cache subtree"
+            );
+
+            testutil::remove(&repo);
+        }
+    }
+
+    /// The `skip` policy creates no cache subtree in
+    /// the new worktree (and leaves main's cache in place).
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/cache tree); run via cargo test-e2e"]
+    fn project_start_cache_copy_skip_leaves_no_cache_subtree() {
+        let repo = Repo::new("start-cache-skip");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.commit_all("seed code");
+        start_scan(&repo.root).unwrap();
+        seed_main_cache(&repo.apg_root());
+        let main_cache = repo.apg_root().join(specs::TRANS).join("cache");
+        assert!(main_cache.is_dir(), "the fixture must seed main's cache");
+
+        let wt = project_start_at_with(&repo.apg_root(), "demo", Some("skip")).unwrap();
+        let wt_cache = wt.join(specs::LAYOUT).join(specs::TRANS).join("cache");
+        assert!(
+            !wt_cache.exists(),
+            "skip must create no cache subtree at {}",
+            wt_cache.display()
+        );
+        assert!(
+            main_cache.is_dir(),
+            "skip must leave main's cache untouched"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// A clone or copy failure leaves no partial
+    /// `cache/` behind and the error names the destination path and the OS
+    /// error. A regular FILE as the destination's parent makes
+    /// `create_dir_all(parent)` fail deterministically with a real OS error on
+    /// every platform and uid — no chmod and no root caveat.
+    #[test]
+    #[ignore = "e2e tier: real I/O (real directories/files); run via cargo test-e2e"]
+    fn materialise_failure_leaves_no_partial_cache_and_names_the_os_error() {
+        let base = std::env::temp_dir().join(format!("apg-cache-copy-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        std::fs::create_dir_all(src.join("go").join("shard-d")).unwrap();
+        std::fs::write(src.join("go").join("shard-d").join("marker"), b"bytes").unwrap();
+        let blocker = base.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let dst = blocker.join("cache");
+
+        for policy in [CacheCopyPolicy::Copy, CacheCopyPolicy::Clone] {
+            let err = cache_copy::materialise(&src, &dst, policy).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&dst.display().to_string()),
+                "{policy:?}: the error must name the destination {}: {msg}",
+                dst.display()
+            );
+            assert!(
+                msg.contains("(os error "),
+                "{policy:?}: the error must carry the OS error: {msg}"
+            );
+            assert!(
+                !dst.exists(),
+                "{policy:?}: no partial cache may remain at {}",
+                dst.display()
+            );
+            // The temp sibling is `.<dst name>.tmp-<pid>` beside `dst`; the
+            // blocker file cannot host it, and nothing may be left in `base`.
+            assert!(
+                !blocker
+                    .join(format!(".cache.tmp-{}", std::process::id()))
+                    .exists(),
+                "{policy:?}: a temp sibling must not survive"
+            );
+            let leftovers: Vec<_> = std::fs::read_dir(&base)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with(".cache.tmp-"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "{policy:?}: temp cache leftovers survived: {leftovers:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `project start` takes the spec lock BEFORE it
+    /// judges freshness, so it waits out a running `--force` scan instead of
+    /// reading a half-written scan as stale.
+    ///
+    /// Deterministic inverse hold: a committed-but-unscanned source change
+    /// makes main genuinely stale; this process holds the cross-process
+    /// `specs.lock` flock (the one a running scan holds for its whole rebuild)
+    /// while a separate `apg project start` child is spawned. A start that
+    /// judged freshness first would exit immediately with the stale refusal;
+    /// blocking on the flock is what proves the lock precedes the gate. Once
+    /// released, the child judges the same still-stale graph and refuses
+    /// unchanged — the fail-closed predicate is not weakened.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/spec flock); run via cargo test-e2e"]
+    fn project_start_waits_on_the_spec_lock_before_the_freshness_gate() {
+        let repo = Repo::new("start-lock-before-freshness");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.commit_all("seed code");
+        start_scan(&repo.root).unwrap();
+        repo.write(
+            "code/more.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Later"]),
+        );
+        repo.commit_all("later change");
+        assert!(
+            !git::is_fresh(&repo.apg_root()),
+            "the recorded scan must now be stale for HEAD"
+        );
+
+        let hold = artifacts::acquire_spec_lock(&repo.apg_root()).unwrap();
+        let started = std::time::Instant::now();
+        let mut child = testutil::ApgCommand::new(&["project", "start", "demo"])
+            .cwd(&repo.root)
+            .spawn();
+        let mut exited_while_held = false;
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                exited_while_held = true;
+                break;
+            }
+            if started.elapsed() >= std::time::Duration::from_secs(1) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let held_for = started.elapsed();
+        drop(hold);
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !exited_while_held,
+            "the start must block on the held spec lock, not exit while it is held \
+             (observed after {held_for:?}): {stderr}"
+        );
+        assert!(
+            !out.status.success(),
+            "a genuinely stale main must still refuse after the lock is released: {stderr}"
+        );
+        assert!(
+            stderr.contains("stale or missing"),
+            "the released start must carry the unchanged stale refusal: {stderr}"
+        );
+        let main_repo = git2::Repository::open(&repo.root).unwrap();
+        assert!(
+            main_repo
+                .find_branch("demo", git2::BranchType::Local)
+                .is_err(),
+            "no project branch may be created"
+        );
+        assert!(
+            main_repo.find_worktree("demo").is_err(),
+            "no project worktree may be created"
+        );
+        assert!(!repo.project_worktree_dir("demo").exists());
+
+        testutil::remove(&repo);
+    }
+
+    /// `apg project start` seeds the new worktree's
+    /// per-worktree fact-store rows (refs/manifest, scan record, deps,
+    /// signatures, overloads) from the main checkout's. A cold main scan, then
+    /// start, then a one-file commit in the worktree, must make the worktree's
+    /// FIRST scan a one-file delta over the copied database — `[scan]
+    /// incremental:` and a `[load] splice: … full load skipped` — instead of
+    /// the cold `no recorded scan/manifest — full scan` the absent per-worktree
+    /// rows produce. Fails without the start-time seeding.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/spawned apg/db.lbug); run via cargo test-e2e"]
+    fn project_start_seeds_fact_rows_so_the_worktree_first_scan_is_incremental() {
+        let (base, repo_dir, home) = warm_scratch("seed-rows");
+
+        // (1) Cold full scan of main: records main's refs/manifest, scan record
+        // and deps/signatures/overloads rows — and lands the `db.lbug` the
+        // worktree's start copies.
+        let main_scan = warm_run(&repo_dir, &home, &["scan", "."]);
+        let main_err = String::from_utf8_lossy(&main_scan.stderr);
+        assert!(main_scan.status.success(), "main scan: {main_err}");
+        assert!(
+            !main_err.contains("[scan] incremental:"),
+            "the main checkout's cold scan must be a full scan: {main_err}"
+        );
+
+        // (2) Project start: branch + worktree + the copied `.trans` scan, plus
+        // the seeded per-worktree store rows.
+        let start = warm_run(&repo_dir, &home, &["project", "start", "demo"]);
+        assert!(
+            start.status.success(),
+            "project start: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let wt = repo_dir.join(specs::LAYOUT).join(".worktrees").join("demo");
+        let wt_trans = wt.join(specs::LAYOUT).join(specs::TRANS);
+        assert!(wt.is_dir(), "the worktree must exist at {}", wt.display());
+        assert!(
+            wt_trans.join("db.lbug").exists(),
+            "the branch db.lbug must be seeded from main's scan"
+        );
+
+        // (3) One tracked source file changes and is committed in the worktree:
+        // HEAD advances by exactly one file relative to the seeded manifest.
+        std::fs::write(
+            wt.join("c/c.go"),
+            "package c\n\nimport \"scratch/b\"\n\nfunc Bar() int { return b.Foo() + 1 }\n",
+        )
+        .unwrap();
+        warm_commit_all(&wt, "edit one file");
+
+        // (4) The worktree's first scan must be the delta against the SEEDED
+        // rows — one target file, spliced onto the copied database (no full
+        // load) — proving the per-worktree manifest/scan/deps rows were seeded,
+        // not re-derived from a cold full scan.
+        let scan = warm_run(&wt, &home, &["scan", "."]);
+        let stderr = String::from_utf8_lossy(&scan.stderr);
+        assert!(scan.status.success(), "worktree scan: {stderr}");
+        assert!(
+            stderr.contains("[scan] incremental: 1 target file(s),"),
+            "the worktree's first scan must be a one-file delta: {stderr}"
+        );
+        assert!(
+            stderr.contains("[load] splice:") && stderr.contains("full load skipped"),
+            "the delta must splice onto the seeded database instead of a full load: {stderr}"
+        );
+        assert!(
+            !stderr.contains("no recorded scan/manifest — full scan"),
+            "the worktree's per-worktree store rows were not seeded — the scan fell back to a cold full scan: {stderr}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ------------------------------------------------------------------
+    // project-registry (e2e): the main checkout's `apg/.trans/projects.db`
+    // maps a project name to its worktree/branch/owner. `apg init` seeds the
+    // built-in `main` row, `project start` records the caller's session as
+    // owner, merge/delete remove the row, and resolve/reconstruct read and
+    // rebuild the index from the worktree list.
+    // ------------------------------------------------------------------
+
+    /// `apg init` writes exactly one `main` row — the canonical main root, the
+    /// checkout's branch, no owner and a creation time — and a second init keeps
+    /// that one row with its original creation time.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/registry); run via cargo test-e2e"]
+    fn registry_init_registers_one_main_row() {
+        let (base, repo_dir, home) = warm_scratch("registry-init");
+        let reg_path = registry::registry_path(&repo_dir.canonicalize().unwrap());
+        assert!(
+            !reg_path.exists(),
+            "a fresh checkout carries no registry: {}",
+            reg_path.display()
+        );
+
+        let first = warm_run(&repo_dir, &home, &["init", "."]);
+        assert!(
+            first.status.success(),
+            "init: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+
+        let created_at = {
+            let reg = registry::Registry::open(&reg_path).unwrap();
+            let rows = reg.entries().unwrap();
+            assert_eq!(rows.len(), 1, "init writes exactly one row: {rows:?}");
+            let main = &rows[0];
+            assert_eq!(main.name, "main");
+            assert_eq!(
+                main.worktree,
+                repo_dir.canonicalize().unwrap(),
+                "the main row's worktree is the canonical main root"
+            );
+            assert_eq!(main.branch.as_deref(), Some("main"));
+            assert_eq!(main.owner, None, "main has no owning session");
+            assert!(main.created_at > 0, "the row carries a creation time");
+            main.created_at
+        };
+
+        // A second init keeps the one `main` row and its original creation time.
+        let second = warm_run(&repo_dir, &home, &["init", "."]);
+        assert!(
+            second.status.success(),
+            "second init: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let reg = registry::Registry::open(&reg_path).unwrap();
+        let rows = reg.entries().unwrap();
+        assert_eq!(rows.len(), 1, "init stays at one `main` row: {rows:?}");
+        assert_eq!(rows[0].name, "main");
+        assert_eq!(
+            rows[0].created_at, created_at,
+            "re-init keeps the `main` row's original creation time"
+        );
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `apg project start <name>` records the calling `APG_CALLER_SESSION` as
+    /// the row's owner, beside the branch and the project worktree.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/worktree/registry); run via cargo test-e2e"]
+    fn registry_start_records_the_caller_session_as_owner() {
+        let repo = Repo::new("registry-owner");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.commit_all("seed code");
+        start_scan(&repo.root).unwrap();
+
+        let out = testutil::ApgCommand::new(&["project", "start", "owned"])
+            .cwd(&repo.root)
+            .env("APG_CALLER_SESSION", "session-xyz")
+            .output();
+        assert!(
+            out.status.success(),
+            "project start: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+        let row = reg
+            .get("owned")
+            .unwrap()
+            .expect("start must register the project");
+        assert_eq!(row.owner.as_deref(), Some("session-xyz"));
+        assert_eq!(row.branch.as_deref(), Some("owned"));
+        assert_eq!(
+            row.worktree,
+            repo.project_worktree_dir("owned").canonicalize().unwrap()
+        );
+        drop(reg);
+        testutil::remove(&repo);
+    }
+
+    /// A name that already has a registry row is refused by the registry path
+    /// (its branch and worktree do not exist), naming the project, the registry
+    /// path and the row's worktree — and no worktree or branch is created.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/registry); run via cargo test-e2e"]
+    fn registry_start_refuses_an_existing_registry_row() {
+        let repo = Repo::new("registry-dup-start");
+        let reg_path = registry_path_of(&repo);
+        let ghost_wt = repo.root.join("phantom-worktree");
+        {
+            let reg = registry::Registry::open(&reg_path).unwrap();
+            let mut row = registry::RegistryEntry::new("ghost", &ghost_wt);
+            row.branch = Some("ghost".to_string());
+            reg.put(&row).unwrap();
+        }
+
+        let out = testutil::ApgCommand::new(&["project", "start", "ghost"])
+            .cwd(&repo.root)
+            .output();
+        assert!(
+            !out.status.success(),
+            "a registered name must refuse a second start"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("ghost"), "{stderr}");
+        assert!(
+            stderr.contains(&reg_path.display().to_string()),
+            "the refusal must name the registry path: {stderr}"
+        );
+        assert!(
+            stderr.contains(&ghost_wt.display().to_string()),
+            "the refusal must name the row's worktree: {stderr}"
+        );
+
+        // The refusal is before any git side effect.
+        assert!(!repo.project_worktree_dir("ghost").exists());
+        let main_repo = git2_repo_test(&repo);
+        assert!(
+            main_repo
+                .find_branch("ghost", git2::BranchType::Local)
+                .is_err(),
+            "a refused start must create no branch"
+        );
+        assert!(
+            main_repo.find_worktree("ghost").is_err(),
+            "a refused start must create no worktree"
+        );
+        testutil::remove(&repo);
+    }
+
+    /// One worktree belongs to exactly one project: `Registry::put` refuses a
+    /// second name claiming an already-registered worktree, naming both names,
+    /// and leaves the first row intact.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/registry); run via cargo test-e2e"]
+    fn registry_put_refuses_a_worktree_registered_to_another_name() {
+        let repo = Repo::new("registry-one-worktree");
+        let shared = repo.root.join("shared-worktree");
+        let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+        let first = registry::RegistryEntry::new("alpha", &shared);
+        reg.put(&first).unwrap();
+
+        let err = reg
+            .put(&registry::RegistryEntry::new("beta", &shared))
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("alpha"),
+            "the refusal must name the holder: {msg}"
+        );
+        assert!(
+            msg.contains("beta"),
+            "the refusal must name the claimant: {msg}"
+        );
+        assert!(
+            msg.contains(&shared.display().to_string()),
+            "the refusal must name the worktree: {msg}"
+        );
+
+        // The first row survives; the refused name was never written.
+        assert_eq!(reg.get("alpha").unwrap().as_ref(), Some(&first));
+        assert!(reg.get("beta").unwrap().is_none());
+        assert_eq!(reg.entries().unwrap().len(), 1);
+        drop(reg);
+        testutil::remove(&repo);
+    }
+
+    /// A damaged *sibling* row does not block `apg project start`: `Registry::put`
+    /// treats a row it cannot decode under another name as absent, so `beta`
+    /// registers with a decodable row naming its worktree and branch while the
+    /// undecodable `alpha` bytes stay exactly as planted.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/worktree/registry); run via cargo test-e2e"]
+    fn registry_start_ignores_an_undecodable_sibling_row() {
+        use redb::{ReadableDatabase, ReadableTable};
+
+        let repo = Repo::new("registry-damaged-sibling");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.commit_all("seed code");
+        start_scan(&repo.root).unwrap();
+
+        let reg_path = registry_path_of(&repo);
+        let planted: &[u8] = b"\xa5\xa5\xa5 not a postcard row";
+        // Create the store, then plant bytes that are not a postcard-encoded
+        // `RegistryEntry` under `alpha` — the sibling a `beta` write must
+        // tolerate rather than refuse.
+        drop(registry::Registry::open(&reg_path).unwrap());
+        {
+            let db = redb::Database::open(&reg_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn
+                    .open_table(redb::TableDefinition::<&str, &[u8]>::new("projects"))
+                    .unwrap();
+                table.insert("alpha", planted).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        // The plant is real: the bytes are not a postcard-encoded row, so only
+        // the write path's tolerant sibling lookup can let `beta` through.
+        assert!(
+            postcard::from_bytes::<registry::RegistryEntry>(planted).is_err(),
+            "the planted bytes must not decode as a registry row"
+        );
+
+        let out = testutil::ApgCommand::new(&["project", "start", "beta"])
+            .cwd(&repo.root)
+            .output();
+        assert!(
+            out.status.success(),
+            "a damaged sibling row must not block start: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        {
+            let reg = registry::Registry::open(&reg_path).unwrap();
+            let row = reg
+                .get("beta")
+                .unwrap()
+                .expect("start must register the project");
+            assert_eq!(row.branch.as_deref(), Some("beta"));
+            assert_eq!(
+                row.worktree,
+                repo.project_worktree_dir("beta").canonicalize().unwrap()
+            );
+        }
+
+        // The undecodable bytes are untouched — `Registry::get("alpha")` refuses
+        // them by design, so read the raw value back out of the store.
+        {
+            let db = redb::Database::open(&reg_path).unwrap();
+            let txn = db.begin_read().unwrap();
+            let table = txn
+                .open_table(redb::TableDefinition::<&str, &[u8]>::new("projects"))
+                .unwrap();
+            let raw = table
+                .get("alpha")
+                .unwrap()
+                .expect("alpha bytes must survive");
+            assert_eq!(raw.value(), planted, "the undecodable sibling bytes stay");
+        }
+
+        testutil::remove(&repo);
+    }
+
+    /// A merged project's registry row is removed on the successful merge path,
+    /// after the merge and self-cleanup; the built-in `main` row stays.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/merge/registry); run via cargo test-e2e"]
+    fn registry_merge_removes_the_project_row() {
+        let _guard = testutil::CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn start_scan_locked(dir: &Path) -> anyhow::Result<()> {
+            testutil::scan_checkout_locked(dir)
+        }
+        let repo = Repo::new("registry-merge");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(
+                MOD,
+                FILE,
+                &[
+                    "Store",
+                    "ProjectStart",
+                    "MutationGuard",
+                    "LayersSerializer",
+                    "PlanBridge",
+                    "InitVersionGate",
+                ],
+            ),
+        );
+        repo.commit_all("seed code");
+        start_scan_locked(&repo.root).unwrap();
+
+        // The built-in `main` row must survive the project's removal.
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            reg.put(&registry::RegistryEntry::new(
+                "main",
+                repo.root.canonicalize().unwrap(),
+            ))
+            .unwrap();
+        }
+
+        let wt = project_start_at(&repo.apg_root(), "reg-merge").unwrap();
+        let wt_apg = wt.join(specs::LAYOUT);
+        layers::write_project(&wt_apg, &apg_projects_tier_nodes(), &[]).unwrap();
+        let plan_path = wt_apg
+            .join(specs::TRANS)
+            .join("plans")
+            .join("reg-merge.jsonl");
+        artifacts::write_jsonl_and_reingest(
+            &wt_apg,
+            &plan_path,
+            "reg-merge",
+            &apg_projects_plan_records("reg-merge"),
+        )
+        .unwrap();
+        plan_cmd::plan_verify_at(&wt_apg, "reg-merge").unwrap();
+
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            assert!(
+                reg.get("reg-merge").unwrap().is_some(),
+                "start must register the project before the merge"
+            );
+        }
+
+        // A stub rebuild reaches the merge success path without a real scan:
+        // the assertion is the registry row's removal, not the graph contents.
+        let stub_rebuild = |_dir: &Path| -> anyhow::Result<()> { Ok(()) };
+        project_merge_at(&repo.apg_root(), "reg-merge", Some(&stub_rebuild)).unwrap();
+
+        let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+        assert!(
+            reg.get("reg-merge").unwrap().is_none(),
+            "a merged project's registry row must be removed"
+        );
+        assert!(
+            reg.get("main").unwrap().is_some(),
+            "the built-in `main` row must stay"
+        );
+        drop(reg);
+        assert_project_gone(&repo, "reg-merge");
+        testutil::remove(&repo);
+    }
+
+    /// A deleted (abandoned) project's registry row is removed after the
+    /// worktree and branch are gone.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/delete/registry); run via cargo test-e2e"]
+    fn registry_delete_removes_the_project_row() {
+        let repo = Repo::new("registry-delete");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.commit_all("seed code");
+        start_scan(&repo.root).unwrap();
+
+        project_start_at(&repo.apg_root(), "doomed").unwrap();
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            assert!(
+                reg.get("doomed").unwrap().is_some(),
+                "start must register the project before the delete"
+            );
+        }
+
+        project_delete_at(&repo.apg_root(), "doomed").unwrap();
+
+        let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+        assert!(
+            reg.get("doomed").unwrap().is_none(),
+            "a deleted project's registry row must be removed"
+        );
+        drop(reg);
+        assert_project_gone(&repo, "doomed");
+        testutil::remove(&repo);
+    }
+
+    /// `apg project resolve <name>` prints exactly the registered worktree path;
+    /// an unknown name exits non-zero naming the project, the registry and the
+    /// registered names (`<none>` on an empty registry).
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/registry); run via cargo test-e2e"]
+    fn registry_resolve_prints_exactly_the_registered_worktree() {
+        let repo = Repo::new("registry-resolve");
+        let reg_path = registry_path_of(&repo);
+        assert!(!reg_path.exists(), "the fixture starts with no registry");
+
+        // An absent registry reads as empty: `<none>`.
+        let empty = testutil::ApgCommand::new(&["project", "resolve", "nope"])
+            .cwd(&repo.root)
+            .output();
+        assert!(
+            !empty.status.success(),
+            "an unknown name must exit non-zero"
+        );
+        let stderr = String::from_utf8_lossy(&empty.stderr);
+        assert!(stderr.contains("nope"), "{stderr}");
+        assert!(
+            stderr.contains(&reg_path.display().to_string()),
+            "the refusal must name the registry path: {stderr}"
+        );
+        assert!(
+            stderr.contains("<none>"),
+            "an empty registry must report `<none>`: {stderr}"
+        );
+
+        let wt = repo.root.join("phantom-worktree");
+        {
+            let reg = registry::Registry::open(&reg_path).unwrap();
+            reg.put(&registry::RegistryEntry::new("alpha", &wt))
+                .unwrap();
+        }
+
+        let found = testutil::ApgCommand::new(&["project", "resolve", "alpha"])
+            .cwd(&repo.root)
+            .output();
+        assert!(
+            found.status.success(),
+            "resolve alpha: {}",
+            String::from_utf8_lossy(&found.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&found.stdout).trim(),
+            wt.display().to_string(),
+            "resolve must print exactly the registered worktree path"
+        );
+
+        // A registered registry lists its names on an unknown lookup.
+        let unknown = testutil::ApgCommand::new(&["project", "resolve", "nope"])
+            .cwd(&repo.root)
+            .output();
+        assert!(!unknown.status.success());
+        let stderr = String::from_utf8_lossy(&unknown.stderr);
+        assert!(
+            stderr.contains("alpha"),
+            "the refusal must list the registered names: {stderr}"
+        );
+        testutil::remove(&repo);
+    }
+
+    /// Four simultaneous read-only `apg project resolve` calls over one
+    /// registered project all resolve: every child succeeds and prints exactly
+    /// the registered worktree path, so the registry read class serves
+    /// concurrent readers.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/registry); run via cargo test-e2e"]
+    fn registry_resolve_serves_four_concurrent_read_only_calls() {
+        let repo = Repo::new("registry-resolve-concurrent");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.commit_all("seed code");
+        testutil::scan_checkout(&repo.root).unwrap();
+
+        // The registry holds the canonicalised worktree, so the `/var` →
+        // `/private/var` temp symlink cannot split the store from the path
+        // `resolve` prints.
+        let wt_canon = repo.start_project("shared").canonicalize().unwrap();
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            reg.put(&registry::RegistryEntry::new("shared", &wt_canon))
+                .unwrap();
+        }
+
+        // Spawn all four before waiting on any: every child is live at the
+        // same time, so the reads genuinely overlap rather than run one after
+        // another.
+        let mut children: Vec<_> = (0..4)
+            .map(|_| {
+                testutil::ApgCommand::new(&["project", "resolve", "shared"])
+                    .cwd(&repo.root)
+                    .spawn()
+            })
+            .collect();
+
+        let expected = wt_canon.display().to_string();
+        for (i, child) in children.drain(..).enumerate() {
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "concurrent resolve #{i} must succeed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                expected,
+                "concurrent resolve #{i} must print exactly the registered worktree path"
+            );
+        }
+
+        testutil::remove(&repo);
+    }
+
+    /// `apg project reconstruct` rebuilds the rows from the git worktree list —
+    /// the main checkout as `main` plus each live project, both ownerless — and
+    /// drops a stale row that no worktree backs.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/reconstruct/registry); run via cargo test-e2e"]
+    fn registry_reconstruct_rebuilds_rows_from_the_worktree_list() {
+        let _guard = testutil::CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn start_scan_locked(dir: &Path) -> anyhow::Result<()> {
+            testutil::scan_checkout_locked(dir)
+        }
+        let repo = Repo::new("registry-reconstruct");
+        repo.write(
+            "code/seed.scan.jsonl",
+            &testutil::code_payload(MOD, FILE, &["Store"]),
+        );
+        repo.commit_all("seed code");
+        start_scan_locked(&repo.root).unwrap();
+
+        let wt = project_start_at(&repo.apg_root(), "live").unwrap();
+        // A stale row no worktree backs: reconstruct must drop it.
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            reg.put(&registry::RegistryEntry::new(
+                "ghost",
+                repo.root.join("bogus-worktree"),
+            ))
+            .unwrap();
+        }
+
+        let out = testutil::ApgCommand::new(&["project", "reconstruct"])
+            .cwd(&repo.root)
+            .output();
+        assert!(
+            out.status.success(),
+            "project reconstruct: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+        let mut rows = reg.entries().unwrap();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["live", "main"],
+            "reconstruct rebuilds from the worktree list"
+        );
+        let main = rows.iter().find(|r| r.name == "main").unwrap();
+        assert_eq!(main.worktree, repo.root.canonicalize().unwrap());
+        assert_eq!(main.branch.as_deref(), Some("main"));
+        assert_eq!(main.owner, None);
+        assert!(main.created_at > 0);
+        let live = rows.iter().find(|r| r.name == "live").unwrap();
+        assert_eq!(live.worktree, wt.canonicalize().unwrap());
+        assert_eq!(live.branch.as_deref(), Some("live"));
+        assert_eq!(live.owner, None, "a reconstructed project is ownerless");
+        assert!(
+            reg.get("ghost").unwrap().is_none(),
+            "reconstruct must drop a row no worktree backs"
+        );
+        drop(reg);
+        testutil::remove(&repo);
+    }
+
+    // ------------------------------------------------------------------
+    // project-binding (e2e): with `APG_PROJECT` present a read binds to the
+    // registered project's worktree. `apg plan render <project> --out -` is the
+    // driver — it calls `require_project` before touching any store and needs
+    // no `db.lbug`, so every refusal is proven without a database.
+    // ------------------------------------------------------------------
+
+    /// A valid row resolves the bound read to its own worktree: with
+    /// `APG_PROJECT=alpha` and the caller on the main checkout, `plan render`
+    /// reads the registered worktree's plan store (its title), never main's.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/process); run via cargo test-e2e"]
+    fn project_binding_valid_row_resolves_to_its_worktree() {
+        let repo = Repo::new("bind-valid");
+        let wt = repo.start_project("alpha");
+
+        // Distinct titles prove which store the bound read touched.
+        specs::write_jsonl(
+            &specs::plan_jsonl_path(&repo.apg_root(), "alpha"),
+            &plan_with_title("alpha", "Main alpha plan"),
+        )
+        .unwrap();
+        specs::write_jsonl(
+            &specs::plan_jsonl_path(&repo.project_apg_root("alpha"), "alpha"),
+            &plan_with_title("alpha", "Worktree alpha plan"),
+        )
+        .unwrap();
+
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            let mut row = registry::RegistryEntry::new("alpha", wt.canonicalize().unwrap());
+            row.branch = Some("alpha".to_string());
+            row.owner = Some("session-owner".to_string());
+            reg.put(&row).unwrap();
+        }
+
+        let out = testutil::ApgCommand::new(&["plan", "render", "alpha", "--out", "-"])
+            .cwd(&repo.root)
+            .env("APG_PROJECT", "alpha")
+            .env("APG_CALLER_SESSION", "session-owner")
+            .output();
+        assert!(
+            out.status.success(),
+            "a valid bound read must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("# Plan — Worktree alpha plan"),
+            "the bound read must render the registered worktree's store: {stdout}"
+        );
+        assert!(
+            !stdout.contains("Main alpha plan"),
+            "the bound read must never render main's store: {stdout}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// A stale row is refused before any store is read: a wrong worktree path
+    /// and a wrong branch each refuse naming the project, the worktree and the
+    /// branch (the row's, and for the branch case the actual checkout).
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/process); run via cargo test-e2e"]
+    fn project_binding_mismatched_worktree_and_branch_refuse() {
+        let repo = Repo::new("bind-mismatch");
+        let wt = repo.start_project("alpha");
+        let wt_canon = wt.canonicalize().unwrap();
+        let reg_path = registry_path_of(&repo);
+        let render = || {
+            testutil::ApgCommand::new(&["plan", "render", "alpha", "--out", "-"])
+                .cwd(&repo.root)
+                .env("APG_PROJECT", "alpha")
+                .output()
+        };
+
+        // (a) The row's worktree is not the live linked worktree of that name.
+        let bogus_wt = repo.root.join("not-a-worktree");
+        {
+            let reg = registry::Registry::open(&reg_path).unwrap();
+            let mut row = registry::RegistryEntry::new("alpha", &bogus_wt);
+            row.branch = Some("alpha".to_string());
+            row.owner = Some("session-owner".to_string());
+            reg.put(&row).unwrap();
+        }
+        let out = render();
+        assert!(!out.status.success(), "a mismatched worktree must refuse");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("alpha"), "{stderr}");
+        assert!(
+            stderr.contains(&bogus_wt.display().to_string()),
+            "the refusal must name the row's worktree: {stderr}"
+        );
+        assert!(
+            stderr.contains("branch `alpha`"),
+            "the refusal must name the row's branch: {stderr}"
+        );
+
+        // (b) The row's branch differs from the linked worktree's checkout.
+        {
+            let reg = registry::Registry::open(&reg_path).unwrap();
+            let mut row = registry::RegistryEntry::new("alpha", &wt_canon);
+            row.branch = Some("wrong-branch".to_string());
+            row.owner = Some("session-owner".to_string());
+            reg.put(&row).unwrap();
+        }
+        let out = render();
+        assert!(!out.status.success(), "a mismatched branch must refuse");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("alpha"), "{stderr}");
+        assert!(
+            stderr.contains(&wt_canon.display().to_string()),
+            "the refusal must name the worktree: {stderr}"
+        );
+        assert!(
+            stderr.contains("wrong-branch"),
+            "the refusal must name the row's recorded branch: {stderr}"
+        );
+        assert!(
+            stderr.contains("checked out"),
+            "the refusal must name the actual branch mismatch: {stderr}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// With the registry file lost a bound read refuses, naming the registry
+    /// path, and prints nothing from the main checkout's store — there is no
+    /// fallback.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/registry/process); run via cargo test-e2e"]
+    fn project_binding_lost_registry_refuses_with_no_fallback_to_main() {
+        let repo = Repo::new("bind-lost-registry");
+        // Main holds a renderable plan; a fallback would print it.
+        specs::write_jsonl(
+            &specs::plan_jsonl_path(&repo.apg_root(), "main"),
+            &plan_with_title("main", "Main fallback plan"),
+        )
+        .unwrap();
+        let reg_path = registry_path_of(&repo);
+        {
+            let reg = registry::Registry::open(&reg_path).unwrap();
+            reg.put(&registry::RegistryEntry::new(
+                "main",
+                repo.root.canonicalize().unwrap(),
+            ))
+            .unwrap();
+        }
+        std::fs::remove_file(&reg_path).unwrap();
+        assert!(!reg_path.exists(), "the registry file must be gone");
+
+        let out = testutil::ApgCommand::new(&["plan", "render", "main", "--out", "-"])
+            .cwd(&repo.root)
+            .env("APG_PROJECT", "main")
+            .output();
+        assert!(
+            !out.status.success(),
+            "a lost registry must refuse a bound read"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&reg_path.display().to_string()),
+            "the refusal must name the registry path: {stderr}"
+        );
+        assert!(stderr.contains("does not exist"), "{stderr}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.trim().is_empty(),
+            "a refused bound read must print nothing from main's store: {stdout}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// A row owned by another session refuses a caller whose session differs
+    /// and whose ancestor chain is empty, naming the project and the owner.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/process); run via cargo test-e2e"]
+    fn project_binding_unauthorised_session_refuses() {
+        let repo = Repo::new("bind-unauthorised");
+        let wt = repo.start_project("alpha");
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            let mut row = registry::RegistryEntry::new("alpha", wt.canonicalize().unwrap());
+            row.branch = Some("alpha".to_string());
+            row.owner = Some("other-session".to_string());
+            reg.put(&row).unwrap();
+        }
+
+        let out = testutil::ApgCommand::new(&["plan", "render", "alpha", "--out", "-"])
+            .cwd(&repo.root)
+            .env("APG_PROJECT", "alpha")
+            .env("APG_CALLER_SESSION", "caller-session")
+            .output();
+        assert!(
+            !out.status.success(),
+            "a non-owning session must be refused"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("alpha"), "{stderr}");
+        assert!(
+            stderr.contains("other-session"),
+            "the refusal must name the owner: {stderr}"
+        );
+        assert!(
+            stderr.contains("apg project claim alpha"),
+            "the refusal must carry the claim fix line: {stderr}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// The built-in `main` row (ownerless) stays readable by every session —
+    /// including from inside a project worktree — so `APG_PROJECT=main` reads
+    /// the main checkout's store from any caller identity.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/process); run via cargo test-e2e"]
+    fn project_binding_main_row_readable_from_every_session_and_worktree() {
+        let repo = Repo::new("bind-main-readable");
+        let wt = repo.start_project("alpha");
+        specs::write_jsonl(
+            &specs::plan_jsonl_path(&repo.apg_root(), "main"),
+            &plan_with_title("main", "Main home plan"),
+        )
+        .unwrap();
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            let mut row = registry::RegistryEntry::new("main", repo.root.canonicalize().unwrap());
+            row.branch = Some("main".to_string());
+            reg.put(&row).unwrap();
+        }
+
+        // Run inside the project worktree (its own `apg/.trans` marker makes
+        // walk-up resolve the worktree layout) under two session identities and
+        // with no session at all.
+        for session in [Some("session-a"), Some("session-b"), None] {
+            let mut cmd = testutil::ApgCommand::new(&["plan", "render", "main", "--out", "-"])
+                .cwd(&wt)
+                .env("APG_PROJECT", "main");
+            if let Some(s) = session {
+                cmd = cmd.env("APG_CALLER_SESSION", s);
+            }
+            let out = cmd.output();
+            assert!(
+                out.status.success(),
+                "main must stay readable for session {session:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("# Plan — Main home plan"),
+                "main's store must render from inside the worktree for {session:?}: {stdout}"
+            );
+        }
+
+        testutil::remove(&repo);
+    }
+
+    // ------------------------------------------------------------------
+    // project-claim (e2e): `apg project claim` replaces the row's single
+    // owner. Reconstruct leaves every row ownerless (so any bound use is
+    // refused until claimed); a claim reports the previous owner and ends
+    // the previous owner's authorisation.
+    // ------------------------------------------------------------------
+
+    /// `apg project reconstruct` rebuilds the live project's row ownerless, and
+    /// every bound use is refused until it is claimed: the refusal names the
+    /// project, the ownerless state, the caller's branch and one claim fix line.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/reconstruct/registry/process); run via cargo test-e2e"]
+    fn project_claim_ownerless_reconstructed_project_refuses_every_use_until_claimed() {
+        let repo = Repo::new("claim-ownerless");
+        let wt = repo.start_project("alpha");
+
+        // Seed an owned row so the reconstruct's owner reset is observable.
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            let mut row = registry::RegistryEntry::new("alpha", wt.canonicalize().unwrap());
+            row.branch = Some("alpha".to_string());
+            row.owner = Some("session-a".to_string());
+            reg.put(&row).unwrap();
+        }
+        let rebuilt = testutil::ApgCommand::new(&["project", "reconstruct"])
+            .cwd(&repo.root)
+            .output();
+        assert!(
+            rebuilt.status.success(),
+            "project reconstruct: {}",
+            String::from_utf8_lossy(&rebuilt.stderr)
+        );
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            let row = reg
+                .get("alpha")
+                .unwrap()
+                .expect("reconstruct must register the live linked worktree");
+            assert_eq!(row.owner, None, "a reconstructed project is ownerless");
+            assert_eq!(row.branch.as_deref(), Some("alpha"));
+            assert_eq!(row.worktree, wt.canonicalize().unwrap());
+        }
+
+        let out = testutil::ApgCommand::new(&["plan", "render", "alpha", "--out", "-"])
+            .cwd(&repo.root)
+            .env("APG_PROJECT", "alpha")
+            .env("APG_CALLER_SESSION", "session-a")
+            .output();
+        assert!(
+            !out.status.success(),
+            "an ownerless project must refuse every bound use until it is claimed"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("project `alpha`"), "{stderr}");
+        assert!(
+            stderr.contains("registered with no owner"),
+            "the refusal must name the ownerless state: {stderr}"
+        );
+        assert!(
+            stderr.contains("until it is claimed"),
+            "the refusal must say no session may use it until it is claimed: {stderr}"
+        );
+        assert!(
+            stderr.contains("branch `main`"),
+            "the refusal must name the caller's branch: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("apg project claim alpha").count(),
+            1,
+            "the refusal must carry exactly one claim fix line: {stderr}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// A claim replaces the single owner: the first claim reports
+    /// `previous owner: none`, a second claim reports the first session, and the
+    /// row carries exactly the latest owner.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/process); run via cargo test-e2e"]
+    fn project_claim_replaces_the_single_owner_and_reports_the_previous_owner() {
+        let repo = Repo::new("claim-replaces");
+        let wt = repo.start_project("alpha");
+        // The row a reconstruct leaves: live worktree, its branch, no owner.
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            let mut row = registry::RegistryEntry::new("alpha", wt.canonicalize().unwrap());
+            row.branch = Some("alpha".to_string());
+            reg.put(&row).unwrap();
+        }
+        let claim = |session: &str| {
+            testutil::ApgCommand::new(&["project", "claim", "alpha"])
+                .cwd(&repo.root)
+                .env("APG_CALLER_SESSION", session)
+                .output()
+        };
+        let owner_of = || {
+            registry::Registry::open(&registry_path_of(&repo))
+                .unwrap()
+                .get("alpha")
+                .unwrap()
+                .expect("alpha must stay registered")
+                .owner
+        };
+
+        let first = claim("session-a");
+        assert!(
+            first.status.success(),
+            "the first claim: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&first.stdout).trim(),
+            "Project `alpha` claimed by session `session-a` (previous owner: none).",
+            "the first claim must report the previous owner as none"
+        );
+        assert_eq!(owner_of(), Some("session-a".to_string()));
+
+        let second = claim("session-b");
+        assert!(
+            second.status.success(),
+            "the second claim: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&second.stdout).trim(),
+            "Project `alpha` claimed by session `session-b` (previous owner: session-a).",
+            "the second claim must report the session it replaced"
+        );
+        assert_eq!(
+            owner_of(),
+            Some("session-b".to_string()),
+            "the row must carry exactly the latest owner"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// A claim ends the previous owner's authorisation: after `session-b`
+    /// claims, `session-a` is refused naming `session-b` and the claim fix line,
+    /// while `session-b` reads the registered worktree's plan store.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/process); run via cargo test-e2e"]
+    fn project_claim_ends_the_previous_owners_authorisation() {
+        let repo = Repo::new("claim-authorisation");
+        let wt = repo.start_project("alpha");
+        // Distinct titles prove which store an authorised read touched.
+        specs::write_jsonl(
+            &specs::plan_jsonl_path(&repo.apg_root(), "alpha"),
+            &plan_with_title("alpha", "Main alpha plan"),
+        )
+        .unwrap();
+        specs::write_jsonl(
+            &specs::plan_jsonl_path(&repo.project_apg_root("alpha"), "alpha"),
+            &plan_with_title("alpha", "Worktree alpha plan"),
+        )
+        .unwrap();
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            let mut row = registry::RegistryEntry::new("alpha", wt.canonicalize().unwrap());
+            row.branch = Some("alpha".to_string());
+            reg.put(&row).unwrap();
+        }
+        for session in ["session-a", "session-b"] {
+            let out = testutil::ApgCommand::new(&["project", "claim", "alpha"])
+                .cwd(&repo.root)
+                .env("APG_CALLER_SESSION", session)
+                .output();
+            assert!(
+                out.status.success(),
+                "claim by {session}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let render = |session: &str| {
+            testutil::ApgCommand::new(&["plan", "render", "alpha", "--out", "-"])
+                .cwd(&repo.root)
+                .env("APG_PROJECT", "alpha")
+                .env("APG_CALLER_SESSION", session)
+                .output()
+        };
+
+        let refused = render("session-a");
+        assert!(
+            !refused.status.success(),
+            "the previous owner's authorisation must end after the claim"
+        );
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains("owned by session `session-b`"),
+            "the refusal must name the new owner: {stderr}"
+        );
+        assert!(
+            !stderr.contains("owned by session `session-a`"),
+            "the refusal must not name the previous owner: {stderr}"
+        );
+        assert!(
+            stderr.contains("apg project claim alpha"),
+            "the refusal must carry the claim fix line: {stderr}"
+        );
+
+        let allowed = render("session-b");
+        assert!(
+            allowed.status.success(),
+            "the new owner must be authorised: {}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&allowed.stdout);
+        assert!(
+            stdout.contains("# Plan — Worktree alpha plan"),
+            "the authorised read must render the registered worktree's store: {stdout}"
+        );
+        assert!(
+            !stdout.contains("Main alpha plan"),
+            "the authorised read must never render main's store: {stdout}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    // ------------------------------------------------------------------
+    // missing-worktree-database (e2e): a bound read and a durable write
+    // target the registered worktree's own `db.lbug`; its absence is that
+    // project's refusal, named with the database path and the scan fix, never
+    // a fall-through to the main checkout's database.
+    // ------------------------------------------------------------------
+
+    /// A bound `apg query` on a worktree with no database refuses, naming the
+    /// project, the worktree, the worktree's database path and the `apg scan`
+    /// fix line — and prints nothing, though the main checkout's database
+    /// exists and would answer the same query.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/spawned apg); run via cargo test-e2e"]
+    fn missing_worktree_database_query_refuses_named_without_falling_through() {
+        let (repo, wt_canon, wt_db) = missing_worktree_db_fixture("missing-db-query");
+
+        let out = testutil::ApgCommand::new(&["query", "MATCH (n:Scan) RETURN n.git_sha"])
+            .cwd(&repo.root)
+            .env("APG_PROJECT", "alpha")
+            .env("APG_CALLER_SESSION", "session-a")
+            .output();
+        assert!(
+            !out.status.success(),
+            "a bound read on a worktree with no database must refuse"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("project `alpha`"), "{stderr}");
+        assert!(
+            stderr.contains(&wt_canon.display().to_string()),
+            "the refusal must name the worktree: {stderr}"
+        );
+        assert!(
+            stderr.contains(&wt_db.display().to_string()),
+            "the refusal must name the worktree's database path: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "Fix: run `apg scan` inside `{}`",
+                wt_canon.display()
+            )),
+            "the refusal must carry the scan fix line: {stderr}"
+        );
+        // Main's database exists and answers this query; an empty stdout proves
+        // the read never fell through to it.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.trim().is_empty(),
+            "a refused bound read must not answer from main's database: {stdout}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// A bound durable write on the same missing worktree database refuses
+    /// immediately, naming the worktree's missing `db.lbug` and the `apg scan`
+    /// fix line, and creates no database (it never falls through to the main
+    /// checkout's, and there is no session to start).
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/spawned apg); run via cargo test-e2e"]
+    fn missing_worktree_database_write_refuses_named_without_creating_one() {
+        let (repo, wt_canon, wt_db) = missing_worktree_db_fixture("missing-db-write");
+
+        // A per-invocation write opens read-only, then upgrades under the
+        // blocking lock and opens the database write-capable; the missing
+        // database is refused before any node file is written or committed.
+        let out = testutil::ApgCommand::new(&[
+            "node",
+            "add",
+            "requirements",
+            "requirement",
+            "timer",
+            "--body",
+            "A workitem can be started",
+        ])
+        .cwd(&wt_canon)
+        .env("APG_PROJECT", "alpha")
+        .env("APG_CALLER_SESSION", "session-a")
+        .output();
+        assert!(
+            !out.status.success(),
+            "a durable write on a worktree with no database must refuse"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&wt_db.display().to_string()),
+            "the refusal must name the missing database: {stderr}"
+        );
+        assert!(
+            stderr.contains("run `apg scan` first"),
+            "the refusal must carry the scan fix line: {stderr}"
+        );
+        assert!(
+            !wt_db.exists(),
+            "a refused write must create no database: {}",
+            wt_db.display()
+        );
+        let wt_apg = wt_canon.join(specs::LAYOUT);
+        assert!(
+            !layers::node_file_path(&wt_apg, layers::Layer::Requirements, "requirement", "timer")
+                .exists(),
+            "a refused write must land no node file"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    // ------------------------------------------------------------------
+    // project-context refusals (e2e): every guarded mutation on the default
+    // branch, and every bound mutation/read refused by the registry binding,
+    // names the caller's current branch plus exactly one fix line.
+    // ------------------------------------------------------------------
+
+    /// A guarded plan mutation on the default branch refuses naming `main` and
+    /// one `apg project start` fix line (`require_project_context`'s
+    /// default-branch arm).
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg); run via cargo test-e2e"]
+    fn project_context_refusal_plan_add_on_default_branch_names_main_and_start() {
+        let repo = Repo::new("refusal-plan-add-main");
+        let out =
+            testutil::ApgCommand::new(&["plan", "add", "demo", "--title", "T", "--strategy", "S"])
+                .cwd(&repo.root)
+                .output();
+        assert!(
+            !out.status.success(),
+            "a plan mutation on the default branch must refuse"
+        );
+        assert_refusal_contract(
+            &String::from_utf8_lossy(&out.stderr),
+            "main",
+            "apg project start",
+        );
+        testutil::remove(&repo);
+    }
+
+    /// A guarded review mutation on the default branch refuses on the same
+    /// context arm, before any argument or store resolution (`apg review add`
+    /// carries no target here).
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg); run via cargo test-e2e"]
+    fn project_context_refusal_review_add_on_default_branch_names_main_and_start() {
+        let repo = Repo::new("refusal-review-add-main");
+        let out = testutil::ApgCommand::new(&["review", "add"])
+            .cwd(&repo.root)
+            .output();
+        assert!(
+            !out.status.success(),
+            "a review mutation on the default branch must refuse"
+        );
+        assert_refusal_contract(
+            &String::from_utf8_lossy(&out.stderr),
+            "main",
+            "apg project start",
+        );
+        testutil::remove(&repo);
+    }
+
+    /// A guarded node mutation on the default branch refuses on the same
+    /// context arm, before the per-invocation session opens.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg); run via cargo test-e2e"]
+    fn project_context_refusal_node_add_on_default_branch_names_main_and_start() {
+        let repo = Repo::new("refusal-node-add-main");
+        let out = testutil::ApgCommand::new(&[
+            "node",
+            "add",
+            "requirements",
+            "requirement",
+            "x",
+            "--body",
+            "y",
+        ])
+        .cwd(&repo.root)
+        .output();
+        assert!(
+            !out.status.success(),
+            "a node mutation on the default branch must refuse"
+        );
+        assert_refusal_contract(
+            &String::from_utf8_lossy(&out.stderr),
+            "main",
+            "apg project start",
+        );
+        testutil::remove(&repo);
+    }
+
+    /// A bound mutation whose caller stands on `main` rather than in the
+    /// registered row's worktree refuses naming the caller's branch, the row's
+    /// worktree and branch, and exactly one `apg project start alpha`.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/spawned apg); run via cargo test-e2e"]
+    fn project_context_refusal_bound_mutation_outside_the_worktree_names_main_and_start() {
+        let repo = Repo::new("refusal-bound-mutation-main");
+        let wt = repo.start_project("alpha");
+        let wt_canon = wt.canonicalize().unwrap();
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            let mut row = registry::RegistryEntry::new("alpha", &wt_canon);
+            row.branch = Some("alpha".to_string());
+            row.owner = Some("session-a".to_string());
+            reg.put(&row).unwrap();
+        }
+
+        let out =
+            testutil::ApgCommand::new(&["plan", "add", "alpha", "--title", "T", "--strategy", "S"])
+                .cwd(&repo.root)
+                .env("APG_PROJECT", "alpha")
+                .env("APG_CALLER_SESSION", "session-a")
+                .output();
+        assert!(
+            !out.status.success(),
+            "a bound mutation from outside the row's worktree must refuse"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_refusal_contract(&stderr, "main", "apg project start alpha");
+        assert!(
+            stderr.contains(&wt_canon.display().to_string()),
+            "the refusal must name the row's worktree: {stderr}"
+        );
+        assert!(
+            stderr.contains("branch `alpha`"),
+            "the refusal must name the row's branch: {stderr}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// A bound read of an ownerless row refuses naming the caller's branch and
+    /// exactly one `apg project claim alpha` (`require_owner`'s ownerless arm).
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/spawned apg); run via cargo test-e2e"]
+    fn project_context_refusal_bound_read_ownerless_names_main_and_claim() {
+        let repo = Repo::new("refusal-bound-ownerless");
+        let wt = repo.start_project("alpha");
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            let mut row = registry::RegistryEntry::new("alpha", wt.canonicalize().unwrap());
+            row.branch = Some("alpha".to_string());
+            reg.put(&row).unwrap();
+        }
+
+        let out = testutil::ApgCommand::new(&["plan", "render", "alpha", "--out", "-"])
+            .cwd(&repo.root)
+            .env("APG_PROJECT", "alpha")
+            .output();
+        assert!(
+            !out.status.success(),
+            "a bound read of an ownerless row must refuse"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_refusal_contract(&stderr, "main", "apg project claim alpha");
+        assert!(
+            stderr.contains("no owner"),
+            "the refusal must name the ownerless state: {stderr}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// A bound read of a row owned by another session refuses naming the
+    /// caller's branch, the owner, and exactly one `apg project claim alpha`.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/worktree/registry/spawned apg); run via cargo test-e2e"]
+    fn project_context_refusal_bound_read_other_owner_names_main_and_claim() {
+        let repo = Repo::new("refusal-bound-other-owner");
+        let wt = repo.start_project("alpha");
+        {
+            let reg = registry::Registry::open(&registry_path_of(&repo)).unwrap();
+            let mut row = registry::RegistryEntry::new("alpha", wt.canonicalize().unwrap());
+            row.branch = Some("alpha".to_string());
+            row.owner = Some("other-session".to_string());
+            reg.put(&row).unwrap();
+        }
+
+        let out = testutil::ApgCommand::new(&["plan", "render", "alpha", "--out", "-"])
+            .cwd(&repo.root)
+            .env("APG_PROJECT", "alpha")
+            .env("APG_CALLER_SESSION", "session-a")
+            .output();
+        assert!(
+            !out.status.success(),
+            "a bound read owned by another session must refuse"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_refusal_contract(&stderr, "main", "apg project claim alpha");
+        assert!(
+            stderr.contains("other-session"),
+            "the refusal must name the owner: {stderr}"
+        );
+
+        testutil::remove(&repo);
+    }
+
+    /// The detached/unborn-HEAD refusal is the one project-context family with
+    /// no branch clause — a checkout with no branch cannot name the caller's
+    /// current branch — so it asserts the fix contract alone.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg); run via cargo test-e2e"]
+    fn project_context_refusal_unborn_head_has_one_fix_and_no_branch_clause() {
+        let root = std::env::temp_dir().join(format!("apg-refusal-unborn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut opts = git2::RepositoryInitOptions::new();
+        opts.initial_head("refs/heads/main");
+        git2::Repository::init_opts(&root, &opts).unwrap();
+        std::fs::create_dir_all(root.join(specs::LAYOUT).join(specs::TRANS)).unwrap();
+
+        let out =
+            testutil::ApgCommand::new(&["plan", "add", "demo", "--title", "T", "--strategy", "S"])
+                .cwd(&root)
+                .output();
+        assert!(
+            !out.status.success(),
+            "a mutation on an unborn HEAD must refuse"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("detached or unborn HEAD"), "{stderr}");
+        assert!(stderr.contains("no project context"), "{stderr}");
+        assert_eq!(
+            stderr.matches("Fix:").count(),
+            1,
+            "exactly one fix line expected: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("apg project start").count(),
+            1,
+            "exactly one `apg project start` expected: {stderr}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

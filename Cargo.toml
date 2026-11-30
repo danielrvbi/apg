@@ -1,6 +1,6 @@
 [package]
 name = "apg"
-version = "0.29.2"
+version = "0.32.0"
 edition = "2024"
 description = "Program graph scanner + LadybugDB query CLI for opencode"
 license = "MIT"
@@ -19,3 +19,6 @@ parquet = { version = "55", default-features = false, features = ["snap"] }
 # git2 with default-features = false: no https/ssh transports → no OpenSSL.
 # The git CLI is never shelled out to; push/tag remain human-approved acts (R6).
 git2 = { version = "0.19", default-features = false }
+redb = "=5.0.0"
+blake3 = "1"
+postcard = { version = "1", features = ["use-std"] }

@@ -1,14 +1,13 @@
 //! The ingest → cleanup → DB-build pipeline: `run_pipeline` (assembly, fact
-//! recording, and the full-load reference) plus the win-C splice dispatch.
+//! recording, and the full-load reference) plus the splice dispatch.
 //!
-//! Extracted from the crate root as a cohesive single-responsibility module
-//! (phase-04 decomposition); no behaviour change — the same ingested graph, the
-//! same recorded facts, and the same derived `db.lbug` database.
+//! A cohesive single-responsibility module: the ingested graph, the recorded
+//! facts, and the derived `db.lbug` database.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use lbug::{Connection, Database};
+use lbug::{Connection, Database, SystemConfig};
 
 use crate::cleanup::{CleanupOptions, cleanup};
 use crate::logging::Log;
@@ -19,14 +18,22 @@ use crate::{cache, classify, graph, incremental, ingest, load, schema, session, 
 /// Consumes the merged scanner JSONL stream, ingests it, and loads the derived
 /// `db.lbug` database (SPEC §6).
 ///
-/// `input` carries the win-B incremental state when the scan is incremental
-/// (phase-02 task-7/task-8): the cached fact units to splice into the assembly
-/// and the store to record the completed scan back into. `None` on the full
-/// path (and for the hermetic test harness), where assembly is spool-only.
+/// `input` carries the incremental state when the scan is incremental: the
+/// cached fact units to splice into the assembly and the store to record the
+/// completed scan back into. `None` on the full path (and for the hermetic test
+/// harness), where assembly is spool-only.
 ///
 /// `progress` streams one symbol per admitted code node through the whole
-/// assembly (the spool and, on the win-B path, the cached-fact splice); the
-/// caller supplies the emitter, or `None` for a silent assembly.
+/// assembly (the spool and, on the incremental path, the cached-fact splice);
+/// the caller supplies the emitter, or `None` for a silent assembly.
+///
+/// Production always opens the derived database at the engine default (see
+/// [`run_pipeline_with`]); an in-process caller that needs a different
+/// `SystemConfig` calls that entry point directly.
+///
+/// Returns the recorded phase timings, except when the shared fact store is
+/// held by another writer: that named contention error is propagated so the
+/// scan exits non-zero instead of silently skipping the record.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_pipeline(
     records: impl IntoIterator<Item = schema::Record>,
@@ -38,25 +45,56 @@ pub(crate) fn run_pipeline(
     base: Option<&Path>,
     log: &mut Log,
     progress: Option<&mut Progress<'_>>,
-) -> timing::PipelineTimings {
-    // Phase-04 task-4: this function owns two reported phases. Ingest-assembly
+) -> anyhow::Result<timing::PipelineTimings> {
+    run_pipeline_with(
+        records,
+        blacklist,
+        path_excludes,
+        language,
+        config,
+        input,
+        base,
+        log,
+        progress,
+        None,
+    )
+}
+
+/// [`run_pipeline`] with the derived database's engine config supplied by the
+/// caller. `db_config` is applied at the full load's read-write
+/// `Database::new("db.lbug", …)`; `None` is exactly `SystemConfig::default()`,
+/// the engine default every production scan opens with.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pipeline_with(
+    records: impl IntoIterator<Item = schema::Record>,
+    blacklist: &[String],
+    path_excludes: &[String],
+    language: &str,
+    config: Option<&classify::ApgConfig>,
+    input: Option<&incremental::PipelineInput>,
+    base: Option<&Path>,
+    log: &mut Log,
+    progress: Option<&mut Progress<'_>>,
+    db_config: Option<SystemConfig>,
+) -> anyhow::Result<timing::PipelineTimings> {
+    // This function owns two reported phases. Ingest-assembly
     // covers the ingestor passes, cleanup, and the fact-store recording from
     // entry to the DB dispatch below; db-load covers that dispatch (splice OR
     // parquet/Database::new/create_schema/copy_from).
     let assembly_start = std::time::Instant::now();
-    // The assembly dispatch (phase-01 task-9): `warm` is the cached-fact splice,
+    // The assembly dispatch: `warm` is the cached-fact splice,
     // `delta` the target-only delta graph, and everything else the full scan.
     let warm = input.is_some_and(|i| i.warm);
     let delta = !warm && input.is_some_and(|i| i.reuse.is_some());
     // The incremental path's target-only spool, materialised here ONCE. It
-    // survives the whole function because the phase-3 full re-assembly fallback
+    // survives the whole function because the full re-assembly fallback
     // replays it; the delta ingest only borrows it.
     let mut delta_spool: Vec<schema::Record> = Vec::new();
     let (mut graph, report) = {
         // Stream the scanner JSONL straight into the ingestor. On the WARM path
         // the target-only spool is ingested here and the unaffected files'
         // cached fact units are spliced into the SAME in-memory graph
-        // (phase-02 task-7). The incremental path must NOT splice: the
+        // The incremental path must NOT splice: the
         // unaffected facts stay in the seed `db.lbug` and land as splice DML.
         let reuse_holder;
         let reuse = match input.and_then(|i| i.reuse.as_ref()).filter(|_| warm) {
@@ -84,13 +122,23 @@ pub(crate) fn run_pipeline(
             // `UnrepresentedAuthored` on every incremental scan. The tree-side
             // digest re-emits the same roster (`splice::seed`'s record stream).
             //
+            // Only when the target set is NON-empty: a zero-target incremental
+            // scan runs every frontend unfiltered (an empty target list means
+            // "no filter"), so the agent frontend already emits the full roster
+            // itself and is each Agent identity's one source. Re-emitting it
+            // here would stream those identities twice; the ingestor admits a
+            // same-source repeat once (dropping it), so the double-feed is
+            // redundant, and the roster keeps a single emitter.
+            //
             // Carry only the UNCHANGED definitions: the agent frontend re-emits
-            // a CHANGED definition into the target spool (a second, stale record
-            // for the same FQN would panic in `ingest_records` with a duplicate
-            // project node) and emits nothing for a DELETED one (a stale record
-            // would resurrect a ghost Agent the splice's disappear-by-path
-            // removal cannot detach). Both cases are in `targets_rel`.
+            // a CHANGED definition into the target spool, where it is already
+            // that FQN's one source (a stale repeat from the same definition
+            // path is withheld so it cannot be the record admitted first), and
+            // emits nothing for a DELETED one (a stale record would resurrect a
+            // ghost Agent the splice's disappear-by-path removal cannot
+            // detach). Both cases are in `targets_rel`.
             if let Some(input) = input
+                && !input.targets_rel.is_empty()
                 && let Some(previous) = input.previous.as_ref()
             {
                 delta_spool.extend(
@@ -130,7 +178,7 @@ pub(crate) fn run_pipeline(
 
     // The delta graph carries only the target files' nodes, so its cleanup must
     // recognise the far endpoints that still live in the seed `db.lbug` —
-    // `previous.scanned` ∪ `previous.planned` (phase-01 task-7). The warm and
+    // `previous.scanned` ∪ `previous.planned`. The warm and
     // full paths' graphs are not delta-shaped, so they keep the empty universe.
     let universe: BTreeSet<String> = if delta {
         input
@@ -169,7 +217,7 @@ pub(crate) fn run_pipeline(
         graph.unresolved_uses.len(),
     ));
 
-    // Win-B: record the just-assembled graph back into the shared
+    // Record the just-assembled graph back into the shared
     // content-addressed store (manifest, scan record, per-file fact units, the
     // portable dep/signature/overload indexes). Recording is a best-effort
     // cache write — a failure downgrades the next scan to a full scan, never
@@ -177,26 +225,55 @@ pub(crate) fn run_pipeline(
     if let Some(input) = input
         && let Some(store_root) = &input.store_root
     {
-        match incremental::record(
-            store_root,
-            &input.cache_key,
-            &input.scan_root,
-            &graph,
-            &input.manifest,
-            &input.sha,
-            // The SAME phase-2 re-emission target set that drove the frontend
-            // hand-off and the win-C splice, threaded through — never re-derived.
-            // Empty on the full-scan fallback, so `record` keeps its full-scan
-            // behaviour (phase-04 task-28 / task-13 AC (b)).
-            &input.targets_rel,
-        ) {
-            Ok(()) => log.ln("[scan] content-addressed facts recorded"),
-            Err(e) => log.ln(&format!("[scan] fact recording skipped: {e:#}")),
+        // A scan that ran every frontend (`warm == false`, no target set) holds
+        // the complete scaffolding, so it REPLACES each language's record
+        // immediately before `record` observes it — `record`'s full-scan
+        // `is_none()` guard then keeps the fresh row. The warm path ran no
+        // frontend and must not persist its replay, and the delta path's graph
+        // is target-only, so neither replaces.
+        if !warm
+            && input.targets_rel.is_empty()
+            && let Err(e) = incremental::replace_scaffolding(
+                store_root,
+                &input.cache_key,
+                &input.scan_root,
+                &graph,
+                &input.manifest,
+            )
+        {
+            // A failed replacement never commits, so recording on top of it
+            // would hand the next scan a poisoned baseline: skip the whole
+            // recording (contention still propagates), falling the next scan
+            // back to a full scan.
+            if crate::cache::store::is_contention(&e) {
+                return Err(e);
+            }
+            log.ln(&format!(
+                "[scan] scaffolding replacement skipped: {e:#} — facts not recorded"
+            ));
+        } else {
+            match incremental::record(
+                store_root,
+                &input.cache_key,
+                &input.scan_root,
+                &graph,
+                &input.manifest,
+                &input.sha,
+                // The SAME re-emission target set that drove the frontend
+                // hand-off and the splice, threaded through — never re-derived.
+                // Empty on the full-scan fallback, so `record` keeps its full-scan
+                // behaviour.
+                &input.targets_rel,
+            ) {
+                Ok(()) => log.ln("[scan] content-addressed facts recorded"),
+                Err(err) if crate::cache::store::is_contention(&err) => return Err(err),
+                Err(e) => log.ln(&format!("[scan] fact recording skipped: {e:#}")),
+            }
         }
     }
 
     // Ingest-assembly ends here; the DB build dispatch below is the db-load
-    // phase (phase-04 task-4).
+    // phase.
     let ingest_assembly = assembly_start.elapsed();
     let db_start = std::time::Instant::now();
 
@@ -207,88 +284,59 @@ pub(crate) fn run_pipeline(
         .ok()
         .and_then(|cwd| cwd.parent().map(Path::to_path_buf));
 
-    // Defense in depth (phase-03 lifecycle exclusivity): never unlink — or seed
-    // from — a DB a live session holds. `cmd_scan` refuses earlier; this guard
-    // catches a session that started mid-scan before the projected DB is
-    // replaced.
-    if let Some(apg_root) = &apg_root
-        && session::live_session(apg_root)
-    {
-        panic!(
-            "refused: a live apg session owns this db.lbug — run `apg session end` before scanning"
-        );
-    }
+    // A scan REPLACES `db.lbug`, so under the per-invocation session model it
+    // is a write: it takes the blocking worktree lock for its previous-database
+    // read and the whole rebuild, so a concurrent durable write runs whole
+    // before the replacement starts (the acquire waits, never `EAGAIN`) and a
+    // later reader, write, scan or merge waits for the rebuild. `cmd_scan`
+    // already holds this lock across the scan and the acquire is reentrant
+    // within the process; the hermetic harness, which calls the pipeline
+    // directly, takes it here. The previous-database facts themselves are read
+    // read-only.
+    let _lock = apg_root
+        .as_deref()
+        .map(crate::artifacts::acquire_spec_lock)
+        .transpose()?;
 
-    // Crash recovery (phase-02 task-8, cli-session-crash-recovery; phase-04
-    // task-7 adds the pending-state cause): there are two UNCLEAN EXITS, and
-    // both disable the `db.lbug`-reuse (splice-seed) fast path.
+    // Crash recovery: a previous database carrying pending state — a dirty row
+    // or a pending-removal identity, which
+    // `artifacts::db::db_has_pending_state` answers from a fail-closed read-only
+    // open — is ahead of the last durable state and must never seed the
+    // `db.lbug`-reuse (splice-seed) fast path. The derived index — `db.lbug`
+    // with its `.wal`/`.shm` sidecars, the one artifact — is discarded through
+    // the ONE shared `discard_derived_index(".")` below and the full load
+    // rebuilds it from the assembled graph (`apg/layers/**` + the scanned code)
+    // rather than seeding the splice from a database ahead of the durable state.
     //
-    // 1. A session socket that is present but fails a connect + `Ping`: the
-    //    killed process left the file behind while its own `db.lbug` handle
-    //    closed with its admitted-but-unsaved rows — the pending state — still
-    //    in the index. The on-disk `db.lbug` therefore reflects only the last
-    //    SAVED state plus that unsaved pending state, so it must never be
-    //    reused. Reclaim the stale socket.
-    //
-    // 2. With no live session holding the database (refused above), the
-    //    database itself still carries pending state — a dirty row or a
-    //    pending-removal identity (`artifacts::db::db_has_pending_state`). An
-    //    admitted but unsaved mutation likewise leaves the derived DB ahead of
-    //    the last saved state, so the same verdict applies whether or not a
-    //    socket survived.
-    //
-    // Either cause discards the derived index — `db.lbug` with its `.wal`/`.shm`
-    // sidecars, the one artifact — through the ONE shared
-    // `discard_derived_index(".")` below, and forces the full load to rebuild
-    // it from the assembled graph (`apg/layers/**` + the scanned code) rather
-    // than seeding the splice from the unsaved rows. A live session answers
-    // `Ping` (refused above) and a database with neither a stale socket nor
-    // pending state is the ordinary case — the reuse fast path is unchanged for
-    // both.
-    //
-    // Equivalently, either verdict IS the `db.lbug`-reuse (splice-seed) fast
-    // path being disabled: `force_full_load` short-circuits the
-    // `try_splice_build` reuse branch below (which would otherwise seed the new
-    // DB from the previous `db.lbug` via `input.reuse`) and the shared discard
-    // removes the index plus its `.wal`/`.shm` sidecars, so no stale seed
-    // survives to poison the rebuild.
-    let stale_socket = apg_root.as_ref().and_then(|root| {
-        let socket = session::socket_path(root);
-        (socket.exists() && !session::live_session_at(&socket)).then_some(socket)
-    });
-    // The second cause probes the database, so it also needs an `apg/` root —
-    // the hermetic harness has none and has nothing to probe.
+    // Equivalently, this verdict IS the `db.lbug`-reuse (splice-seed) fast path
+    // being disabled: `force_full_load` short-circuits the `try_splice_build`
+    // reuse branch below (which would otherwise seed the new DB from the
+    // previous `db.lbug` via `input.reuse`) and the shared discard removes the
+    // index plus its `.wal`/`.shm` sidecars, so no stale seed survives to poison
+    // the rebuild.
     let pending_state = apg_root
         .as_deref()
         .is_some_and(crate::artifacts::db::db_has_pending_state);
-    let force_full_load = stale_socket.is_some() || pending_state;
-    if let Some(socket) = &stale_socket {
-        log.ln(
-            "[load] session socket present but unreachable (unclean exit) — reclaiming it and rebuilding db.lbug from apg/layers/**",
-        );
-        let _ = std::fs::remove_file(socket);
-    }
+    let force_full_load = pending_state;
     if pending_state {
         log.ln(
-            "[load] database carries pending state (an admitted but unsaved mutation) — discarding it and rebuilding db.lbug from apg/layers/**",
+            "[load] database carries pending state (a database left pending by the retired save model) — discarding it and rebuilding db.lbug from apg/layers/**",
         );
-    }
-    if force_full_load {
         // cwd is `.trans`, so the derived index lives at ".".
         session::discard_derived_index(Path::new("."));
     }
 
-    // ---- DB build dispatch (win C, phase-03 task-4) ------------------------
+    // ---- DB build dispatch --------------------------------------------------
     //
-    // On the win-B incremental path the previous `db.lbug` already holds every
-    // unaffected row, so seed a copy of it, apply the phase-2 delta as DML
+    // On the incremental path the previous `db.lbug` already holds every
+    // unaffected row, so seed a copy of it, apply the delta as DML
     // (`splice`), and publish the database atomically instead of rebuilding
     // from scratch. The existing full load (remove + create_schema + copy_from)
     // stays the correctness reference and runs whenever the splice is ineligible
     // or fails mid-sequence. `input.reuse` is `Some`
     // exactly on the incremental path (it is `None` on every correctness
     // full-scan fallback), and `input.targets_rel`/`removed_fqns` are the SAME
-    // phase-2 sets that drove the frontend target hand-off.
+    // sets that drove the frontend target hand-off.
     let splice_report = match (input, apg_root.as_deref()) {
         (Some(input), Some(apg_root)) if !force_full_load => {
             try_splice_build(&graph, input, apg_root, log)
@@ -304,12 +352,12 @@ pub(crate) fn run_pipeline(
             report.unresolved_gc,
             report.scan_refreshed,
         ));
-        // Publish (phase-03 task-7; the publish cut narrows it to one artifact):
+        // Publish (the publish narrows it to one artifact):
         // the target state flips ONE artifact — the database — atomically, so
-        // the P2-assembled full in-memory graph lands as `db.lbug` alone, with
+        // the assembled full in-memory graph lands as `db.lbug` alone, with
         // no export argument left to carry.
     } else {
-        // Phase-03 task-5: EVERY full-load branch of the incremental path must
+        // EVERY full-load branch of the incremental path must
         // load the FULL graph. `graph` is the target-only delta graph above, so
         // re-assemble the full graph from the buffered spool plus the
         // unchanged-file reuse plan — covering both causes: `try_splice_build`
@@ -363,7 +411,7 @@ pub(crate) fn run_pipeline(
             );
         }
         log.ln("[load] Database::new...");
-        let db = Database::new("db.lbug", Default::default()).unwrap();
+        let db = Database::new("db.lbug", db_config.unwrap_or_default()).unwrap();
         log.ln("[load] Database::new done");
         let conn = Connection::new(&db).unwrap();
         log.ln("[load] create_schema...");
@@ -380,14 +428,14 @@ pub(crate) fn run_pipeline(
         let _ = std::fs::remove_dir_all(&dir);
         log.ln("[load] temp dir removed");
     }
-    timing::PipelineTimings {
+    Ok(timing::PipelineTimings {
         ingest_assembly,
         db_load: db_start.elapsed(),
-    }
+    })
 }
 
-/// The win-C DB-build dispatch (phase-03 task-4): try to seed the working
-/// `db.lbug` from the previous scan and apply the phase-2 delta as DML, then
+/// The DB-build dispatch: try to seed the working
+/// `db.lbug` from the previous scan and apply the delta as DML, then
 /// publish `db.lbug` atomically (`splice::publish`).
 ///
 /// Returns the splice report on success; `None` on any ineligibility or
@@ -399,10 +447,10 @@ pub(crate) fn run_pipeline(
 /// re-emitted target files' units, the ingested `scan_meta`/authored/transient
 /// rows, and the cross-cut rels whose far endpoint lives only in the seed. The
 /// unaffected code stays in the seed `db.lbug` and lands only as splice DML.
-/// `input` carries the same phase-2 target/removed sets that drove the frontend
+/// `input` carries the same target/removed sets that drove the frontend
 /// hand-off — the delete scope is never re-derived.
 ///
-/// The seed is EQUIVALENCE-GUARDED (feedback-101): the delta/manifest are
+/// The seed is EQUIVALENCE-GUARDED: the delta/manifest are
 /// shared across worktrees while `db.lbug` is local, so the splice is refused
 /// unless this worktree's seed was built from the same tree content the shared
 /// [`incremental::Prepared::recorded_content_key`] names — see
@@ -414,7 +462,7 @@ pub fn try_splice_build(
     apg_root: &Path,
     log: &mut Log,
 ) -> Option<splice::SpliceReport> {
-    // Eligibility: the win-B incremental path (a phase-2 delta/manifest exists)
+    // Eligibility: the incremental path (a delta/manifest exists)
     // with a previous DB to seed from. A full-scan fallback must never splice —
     // it has no target/removed set and its graph is the full universe.
     input.reuse.as_ref()?;
@@ -426,7 +474,7 @@ pub fn try_splice_build(
     // The seed is a WHOLE-FILE copy, so a previous DB that was not
     // checkpointed/closed cleanly (a leftover WAL/SHM sidecar) could lose its
     // unflushed rows in the copy. Fall back to the full load rather than
-    // publish an incomplete database (task-1 checkpoint guard).
+    // publish an incomplete database (the checkpoint guard).
     for suffix in [".wal", ".shm"] {
         let sidecar = PathBuf::from(format!("{}{suffix}", db.display()));
         if sidecar.exists() {
@@ -442,7 +490,7 @@ pub fn try_splice_build(
         log.ln("[load] splice: delta graph carries no Scan row — full load");
         return None;
     };
-    // The delete scope is the FINAL phase-2 target set (stage-1 ∪ the signature
+    // The delete scope is the FINAL target set (stage-1 ∪ the signature
     // cascade). The delta graph carries repo-relative identities now, so the
     // delete scope includes each target's repo-relative identity verbatim;
     // the absolute spelling is also included so a graph built from absolute
@@ -455,7 +503,7 @@ pub fn try_splice_build(
 
     // The content key guards cross-worktree drift; the assembled authored
     // identity additionally requires the seed DB to represent the delta
-    // graph's authored/transient rows (the win-C splice writes none), so a
+    // graph's authored/transient rows (the splice writes none), so a
     // spec-only change-set is refused here and the full load runs. The captured
     // snapshot resolves an authored→code edge whose target lives only in the
     // seed, so a delta graph's digest equals `seed_authored_identity(previous)`

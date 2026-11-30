@@ -7,6 +7,11 @@
   "out": [
     {
       "kind": "driven-by",
+      "target": "requirements.requirement.assembled-edges-end-at-a-real-node",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
       "target": "requirements.requirement.cached-fact-assembly-is-warm-only",
       "properties": {}
     },
@@ -47,22 +52,27 @@
     },
     {
       "kind": "driven-by",
+      "target": "requirements.requirement.reused-stream-reproduces-every-node",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.scan-admits-each-code-identity-once",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
       "target": "requirements.requirement.scan-reads-the-previous-database-first",
       "properties": {}
     },
     {
       "kind": "driven-by",
-      "target": "requirements.requirement.session-pending-state-never-fresh",
-      "properties": {}
-    },
-    {
-      "kind": "driven-by",
-      "target": "requirements.requirement.session-start-recovers-an-unclean-database",
-      "properties": {}
-    },
-    {
-      "kind": "driven-by",
       "target": "requirements.requirement.validated-authoring-requires-a-scanned-database",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.scaffolding-record-replaced-when-incomplete",
       "properties": {}
     }
   ],

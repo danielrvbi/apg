@@ -2,7 +2,7 @@
   "layer": "implementation",
   "type": "note",
   "name": "spec-writer-shell-operator-list",
-  "body": "The spec-writer shell rule enumerates chaining as `&&`, `;`, and `|` without `$()`; extend the operator list if the shell-wall prose must enumerate every operator.",
+  "body": "The spec-writer shell rule enumerates chaining as `&&`, `;`, and `|` without `$()`; extend the operator list if the shell-wall prose must enumerate every operator. The template is embedded in the binary via include_str!, so a corrected text reaches installed consumers only on the next install after a release, and the repository's own `.opencode/agents/spec-writer.md` is regenerated out-of-band post-release rather than by a change-set.",
   "properties": {},
   "out": [
     {

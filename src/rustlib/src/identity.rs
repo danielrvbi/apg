@@ -23,7 +23,7 @@ struct LocalCrate {
 /// * a package with EXACTLY ONE local crate target — the cargo package name is
 ///   preferred over the target/display name (`src/rustlib` declares
 ///   `[package] name = "apg-rustfrontend"` but `[[bin]] name = "rustfrontend"`,
-///   so the display name would shadow the package identity) (phase-05 task-10);
+///   so the display name would shadow the package identity);
 /// * a package whose local crates would otherwise COLLIDE on the same fallback
 ///   prefix — the default lib + bin package, where both targets carry the
 ///   package name: the bin gets a distinct `<pkg>-bin` prefix so the two crate
@@ -154,8 +154,8 @@ pub(crate) fn root_stem(root: &str) -> String {
 /// (synthetic/no-manifest, distinct-name multi-target package, foreign crate)
 /// renders [`fallback_prefix`] unchanged.
 pub(crate) fn crate_prefix(ctx: &Ctx<'_>, krate: Crate) -> String {
-    // The loaded project's override takes precedence (phase-05 task-10,
-    // libbin-fix): the cargo PACKAGE name for a single-target package, and the
+    // The loaded project's override takes precedence: the cargo PACKAGE name for
+    // a single-target package, and the
     // distinct `<pkg>-bin` prefix for the bin of a colliding lib + bin package.
     // Everything else renders its per-target display-name-then-root-module-name
     // fallback unchanged, so synthetic/no-manifest crates, distinct-name
@@ -184,10 +184,12 @@ pub(crate) fn module_fqn_with_prefix(ctx: &Ctx<'_>, m: Module, prefix: &str) -> 
     }
 }
 
-pub(crate) fn within_module_limit(ctx: &Ctx<'_>, krate: Crate, module_dirs: &[String]) -> bool {
-    if module_dirs.is_empty() {
-        return true;
-    }
-    let path = path_of(ctx, krate.root_file(ctx.db));
-    module_dirs.iter().any(|d| path.starts_with(d.as_str()))
+/// True when `path` is at or under any selected module dir. Comparison is
+/// component-wise (`Path::starts_with`), so `/ws/crates/a` never admits the
+/// `/ws/crates/ab` sibling; an empty set selects every path (flagless scan).
+pub(crate) fn within_module_limit(
+    path: &std::path::Path,
+    module_dirs: &[std::path::PathBuf],
+) -> bool {
+    module_dirs.is_empty() || module_dirs.iter().any(|d| path.starts_with(d))
 }

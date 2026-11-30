@@ -1,9 +1,9 @@
 import { Plugin } from "@opencode/plugin"
 import fs from "node:fs"
 import path from "node:path"
-import { fsScopeDecision, type ToolContext } from "../lib/apg.ts"
+import { fsScopeDecision, resolveProjectWorktree, sessionAncestors, type ToolContext } from "../lib/apg.ts"
 
-type ApgMvInput = { directory?: string; from: string; to: string }
+type ApgMvInput = { project: string; from: string; to: string }
 
 export default Plugin.define({
   id: "apg_mv",
@@ -13,25 +13,24 @@ export default Plugin.define({
         name: "apg_mv",
         options: { codemode: false },
         description:
-          "Move/rename a filesystem path inside the acting agent's granted globs. Resolves BOTH source and destination against the caller's project `directory`, then asserts the acting agent's `edit` permission on the resolved source and destination through opencode's permission engine — fail-closed: a missing permission surface or any denied path refuses the move, and nothing is moved. Then a plain fs rename (no git).",
+          "Move/rename a filesystem path inside the acting agent's granted globs. Resolves BOTH source and destination against the registered project's resolved worktree, then asserts the acting agent's `edit` permission on the resolved source and destination through opencode's permission engine — fail-closed: a missing permission surface or any denied path refuses the move, and nothing is moved. Then a plain fs rename (no git).",
         input: {
           type: "object",
           properties: {
-            directory: {
+            project: {
               type: "string",
-              description:
-                "Project root directory to resolve paths against. Defaults to the session's directory.",
+              description: "The registered project name (as recorded by `apg project start` / `apg init`). The tool resolves it to that project's worktree.",
             },
             from: {
               type: "string",
-              description: "Source path (absolute, or relative to `directory`).",
+              description: "Source path (absolute, or relative to the project's worktree).",
             },
             to: {
               type: "string",
-              description: "Destination path (absolute, or relative to `directory`).",
+              description: "Destination path (absolute, or relative to the project's worktree).",
             },
           },
-          required: ["from", "to"],
+          required: ["project", "from", "to"],
           additionalProperties: false,
         },
         async execute(raw, context) {
@@ -42,19 +41,22 @@ export default Plugin.define({
             messageID: context.messageID,
             id: context.id,
             location: ctx.location,
+            ancestors: await sessionAncestors(ctx.session, context.sessionID),
           }
           const { from, to } = input
           if (!from || !to) return { content: "Error: from and to are required" }
-          const directory = input.directory || ctx.location?.directory || ""
+          merged.projectName = input.project
+          merged.worktree = await resolveProjectWorktree(merged, input.project)
+          const worktree = merged.worktree
 
-          // Both endpoints resolve against the caller's `directory` (the stored
-          // argument contract), then the acting agent's `edit` permission is
-          // asserted for BOTH resolved paths in ONE call, so opencode's
+          // Both endpoints resolve against the registered project's resolved
+          // worktree, then the acting agent's `edit` permission is asserted for
+          // BOTH resolved paths in ONE call, so opencode's
           // any-deny/else-any-ask/else-allow precedence across the whole set
           // decides the operation: a move whose source is allowed but whose
           // destination is denied is refused.
-          const srcAbs = path.resolve(directory, from)
-          const dstAbs = path.resolve(directory, to)
+          const srcAbs = path.resolve(worktree, from)
+          const dstAbs = path.resolve(worktree, to)
           const decision = await fsScopeDecision(ctx.permission, merged, [srcAbs, dstAbs], [srcAbs, dstAbs])
           // FAIL-CLOSED: a `deny` rule (or a rejected prompt) throws a `Tool.Error`
           // carrying the reason; propagate it so the model sees the refusal rather

@@ -7,15 +7,15 @@ class ApgSql < Formula
   desc "T-SQL scanner frontend for apg"
   homepage "https://github.com/antz29/apg"
   url "https://github.com/antz29/apg.git",
-      tag:      "v0.29.2",
-      revision: "ee6363e0eef7024791fceeb21ded6dc7bd63fb28"
+      tag:      "v0.32.0",
+      revision: "e5f7527c42c454a8357a1787c8d81b8edc073369"
   license "MIT"
   head "https://github.com/antz29/apg.git", branch: "main"
 
   bottle do
-    root_url "https://github.com/antz29/apg/releases/download/v0.29.2"
-    rebuild 1
-    sha256 cellar: :any_skip_relocation, arm64_sequoia: "cb4f92287725bbd483bcddae54046d7997234566903b19af2c4d586dff535b5e"
+    root_url "https://github.com/antz29/apg/releases/download/v0.32.0"
+    rebuild 9
+    sha256 cellar: :any_skip_relocation, arm64_sequoia: "ff374c8ccff14099ac59509f056a58b06458ad72092c7eeebcea1148835cbfe5"
   end
 
   # A bottle block is merged here by the bottle workflow once this formula is

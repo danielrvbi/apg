@@ -1,13 +1,13 @@
-//! The content-addressed manifest and the global cache key — split out of the
-//! former single-file `src/cache.rs` (phase-04 task-19 wave F). Behaviour
-//! preserving: `crate::cache::<name>` keeps resolving through the re-exports in
+//! The content-addressed manifest and the global cache key.
+//! `crate::cache::<name>` resolves through the re-exports in
 //! [`crate::cache`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cache::{FactStore, WorktreeId};
 use crate::classify::ApgConfig;
 
 /// The scanner JSONL schema/format version folded into [`CacheKey`]. Bump when
@@ -18,7 +18,7 @@ pub const JSONL_SCHEMA_VERSION: &str = "1";
 /// ingestor's FQN rendering / node projection changes so cached units produced
 /// by an older projection are discarded.
 ///
-/// `2` (feedback-102): the cache additionally carries each language's global
+/// `2`: the cache additionally carries each language's global
 /// **module scaffolding** ([`crate::cache::ModuleScaffolding`]) — the
 /// pure-intermediate `Module` nodes and every `Module -> Module` `contains` edge
 /// that no per-file fact unit can express. A store written by the `1` projection
@@ -116,25 +116,28 @@ fn classification_render(cfg: &ApgConfig) -> String {
     out
 }
 
-/// The version/format/config identity that invalidates the whole cache when it
-/// drifts (`domain.value.cache-key`): binary version + JSONL schema/format +
-/// ingestor projection rules + the scan config (languages/excludes/modules) +
-/// the classification config. A mismatch forces a full scan for correctness,
-/// never as a heuristic.
+/// The format/config identity that invalidates the whole cache when it drifts
+/// (`domain.value.cache-key`): the store's explicit facts format version
+/// ([`crate::cache::FACTS_FORMAT_VERSION`]) + JSONL schema/format + ingestor
+/// projection rules + the scan config (languages/excludes/modules) + the
+/// classification config. A mismatch forces a full scan for correctness, never
+/// as a heuristic. The running binary's package version is deliberately not an
+/// input: a binary version bump alone never invalidates the cache, only a facts
+/// format change does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheKey {
-    pub binary_version: String,
+    pub format: u32,
     pub jsonl_schema: String,
     pub projection: String,
     pub config: String,
 }
 
 impl CacheKey {
-    /// Builds the key for a scan config: the binary's own version plus the
-    /// pinned schema/projection versions plus a stable digest of the scan
-    /// config (a sorted, `\0`-joined rendering so ordering never matters). The
-    /// classification-config identity is already canonical, so it folds in as
-    /// one opaque part.
+    /// Builds the key for a scan config: the store's explicit facts format
+    /// version plus the pinned schema/projection versions plus a stable digest
+    /// of the scan config (a sorted, `\0`-joined rendering so ordering never
+    /// matters). The classification-config identity is already canonical, so it
+    /// folds in as one opaque part.
     pub fn compute(config: &ScanConfigKey) -> CacheKey {
         let mut parts: Vec<String> = Vec::new();
         for (tag, vals) in [
@@ -153,7 +156,7 @@ impl CacheKey {
             parts.push(format!("cobol_dialect={dialect}"));
         }
         CacheKey {
-            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            format: crate::cache::FACTS_FORMAT_VERSION,
             jsonl_schema: JSONL_SCHEMA_VERSION.to_string(),
             projection: PROJECTION_RULES_VERSION.to_string(),
             config: digest_str(&parts.join("\0")),
@@ -165,7 +168,7 @@ impl CacheKey {
     pub fn token(&self) -> String {
         digest_str(&format!(
             "{}|{}|{}|{}",
-            self.binary_version, self.jsonl_schema, self.projection, self.config
+            self.format, self.jsonl_schema, self.projection, self.config
         ))
     }
 
@@ -235,6 +238,31 @@ pub fn blob_oid_of_file(path: &Path) -> Option<String> {
 /// gitignore check additionally drops `apg/.trans/` and any other ignored
 /// content.
 const SKIP_DIRS: &[&str] = &[".git", ".worktrees", "target", "node_modules"];
+
+/// The canonical checkout root a path belongs to: the git workdir when `root`
+/// is inside a repository (so a linked worktree hashes its own workdir), else
+/// the canonicalized path. The base [`worktree_id`] hashes and
+/// [`Manifest::load`] reports.
+fn canonical_root(root: &Path) -> PathBuf {
+    git2::Repository::discover(root)
+        .ok()
+        .and_then(|repo| {
+            repo.workdir()
+                .map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.to_path_buf()))
+        })
+        .unwrap_or_else(|| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
+}
+
+/// The per-worktree identity every worktree-scoped store row is keyed by: the
+/// first 16 bytes of BLAKE3 over the canonical checkout root's path. Stable
+/// across processes for one checkout and distinct for every linked worktree.
+pub fn worktree_id(root: &Path) -> WorktreeId {
+    let canonical = canonical_root(root);
+    let hash = blake3::hash(canonical.to_string_lossy().as_bytes());
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&hash.as_bytes()[..16]);
+    id
+}
 
 impl Manifest {
     /// Builds the manifest for the scan root `root` (the scanned directory, an
@@ -346,20 +374,38 @@ impl Manifest {
         }
     }
 
-    /// Persists the manifest as JSON under the shared store root
-    /// (`<store-root>/manifest.json`).
-    pub fn save(&self, store_root: &Path) -> anyhow::Result<()> {
-        std::fs::create_dir_all(store_root)?;
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(store_root.join("manifest.json"), json)?;
-        Ok(())
+    /// This manifest's worktree identity: the store row key every refs/scan/
+    /// delta write for it is scoped by.
+    pub fn worktree_id(&self) -> WorktreeId {
+        worktree_id(Path::new(&self.root))
     }
 
-    /// Loads a manifest previously saved under the shared store root, or
-    /// `None` when none exists / it is unreadable.
-    pub fn load(store_root: &Path) -> Option<Manifest> {
-        let text = std::fs::read_to_string(store_root.join("manifest.json")).ok()?;
-        serde_json::from_str(&text).ok()
+    /// Persists the manifest's `path -> blob OID` rows for this worktree in the
+    /// shared redb store, registering its canonical root beside them.
+    pub fn save(&self, store_root: &Path) -> anyhow::Result<()> {
+        let store = FactStore::at(store_root.to_path_buf()).load();
+        let id = self.worktree_id();
+        store.put_refs(id, &self.entries)?;
+        store.register_worktree(id, &self.root)?;
+        store.save_index()
+    }
+
+    /// Loads this worktree's manifest rows from the shared store, or `None`
+    /// when the worktree was never registered (no prior scan).
+    pub fn load(store_root: &Path, root: &Path) -> Option<Manifest> {
+        let store = FactStore::at(store_root.to_path_buf()).load();
+        let id = worktree_id(root);
+        if !store
+            .worktrees()
+            .iter()
+            .any(|(worktree, _)| *worktree == id)
+        {
+            return None;
+        }
+        Some(Manifest {
+            root: canonical_root(root).to_string_lossy().into_owned(),
+            entries: store.refs(id),
+        })
     }
 
     /// The OID recorded for `rel`, if any.

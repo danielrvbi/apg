@@ -1,8 +1,8 @@
 import { Plugin } from "@opencode/plugin"
-import { PROJECT_WORKTREE_DIRECTORY_DESCRIPTION, runCli, type ToolContext } from "../lib/apg.ts"
+import { resolveProjectWorktree, runInProject, sessionAncestors, type ToolContext } from "../lib/apg.ts"
 
 type ApgNodeInput = {
-  directory?: string
+  project: string
   action: string
   layer: string
   type: string
@@ -20,13 +20,13 @@ export default Plugin.define({
         name: "apg_node",
         options: { codemode: false },
         description:
-          "Durable node-file mutations (`apg node add|update|rm <layer> <type> <name> …`). One file per node under apg/layers/<layer>/<type>/<name>.json; the file name IS the identity and the FQN is `<layer>.<type>.<name>` (no project prefix). Layers/types: requirements (stakeholder/user/requirement/constraint), domain (group/actor/entity/value/service/constraint), solution (system/container/component/person/role/constraint), implementation (note/constraint — attach-only to code), global (constraint). `--body` carries the prose; `--property k=v` sets metadata (an entity requires kind=entity|event, a container takes kind=app|service|db|queue, a group takes attribute=core|supporting|generic and an optional root). The name is identity and is never updatable: `update` takes `--body`/`--property` only and MERGEs them (omitting `--unset-property` never drops a key; unsetting a key the node does not carry is refused, naming the present keys), preserving every incident in/out edge; `add` refuses an existing FQN (no implicit upsert — use `update` or `rm`); `rm` removes the node and strips its incident edges. Names are `[a-z0-9][a-z0-9-]*` (refused, never sanitized). Mutations are guarded — they only run inside a project worktree on the project branch. A durable `apg node` mutation requires a live session (`apg session start`): it lands in the worktree database at admission (projected so a routed read sees it, the node file it changes marked dirty) and is not durable until `apg session save`, which makes one atomic `apg/layers/**` write and exactly one commit; with no live session it refuses.",
+          "Durable node-file mutations (`apg node add|update|rm <layer> <type> <name> …`). One file per node under apg/layers/<layer>/<type>/<name>.json; the file name IS the identity and the FQN is `<layer>.<type>.<name>` (no project prefix). Layers/types: requirements (stakeholder/user/requirement/constraint), domain (group/actor/entity/value/service/constraint), solution (system/container/component/person/role/constraint), implementation (note/constraint — attach-only to code), global (constraint). `--body` carries the prose; `--property k=v` sets metadata (an entity requires kind=entity|event, a container takes kind=app|service|db|queue, a group takes attribute=core|supporting|generic and an optional root). The name is identity and is never updatable: `update` takes `--body`/`--property` only and MERGEs them (omitting `--unset-property` never drops a key; unsetting a key the node does not carry is refused, naming the present keys), preserving every incident in/out edge; `add` refuses an existing FQN (no implicit upsert — use `update` or `rm`); `rm` removes the node and strips its incident edges. Names are `[a-z0-9][a-z0-9-]*` (refused, never sanitized). Mutations are guarded — they only run inside a project worktree on the project branch. Every database access opens a per-invocation read-only session; a durable `apg node` mutation upgrades under the blocking worktree lock (waiting if held), writes its node file, makes exactly one git commit and projects the change into the database before returning, then releases back to read-only — no session is started, saved or ended and there is no pending set.",
         input: {
           type: "object",
           properties: {
-            directory: {
+            project: {
               type: "string",
-              description: PROJECT_WORKTREE_DIRECTORY_DESCRIPTION,
+              description: "The registered project name (as recorded by `apg project start` / `apg init`). The tool resolves it to that project's worktree.",
             },
             action: { type: "string", description: '"add", "update", or "rm" (required).' },
             layer: {
@@ -56,7 +56,7 @@ export default Plugin.define({
               description: "For update: property keys to delete explicitly (repeatable). Omitting this never drops a key.",
             },
           },
-          required: ["action", "layer", "type", "name"],
+          required: ["project", "action", "layer", "type", "name"],
           additionalProperties: false,
         },
         async execute(raw, context) {
@@ -67,7 +67,10 @@ export default Plugin.define({
             messageID: context.messageID,
             id: context.id,
             location: ctx.location,
+            ancestors: await sessionAncestors(ctx.session, context.sessionID),
           }
+          merged.projectName = input.project
+          merged.worktree = await resolveProjectWorktree(merged, input.project)
           const { action, layer, type, name } = input
           if (!action || !layer || !type || !name) {
             return { content: "Error: action, layer, type, and name are required" }
@@ -83,7 +86,7 @@ export default Plugin.define({
           if (action === "update") {
             for (const u of input.unsetProperties ?? []) cli.push("--unset-property", u)
           }
-          return { content: await runCli(merged, cli, input.directory) }
+          return { content: await runInProject(merged, cli) }
         },
       })
     })

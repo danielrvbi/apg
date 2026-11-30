@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "sibling-arm-proven-through-start",
+  "body": "The undecodable-sibling arm of `Registry::put` is proven through `apg project start` only, so a refactor that keeps start green by a different pre-check would leave the arm unproven; add a direct `put` test when that refactor happens.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.project_cmd_e2e.e2e.registry_start_ignores_an_undecodable_sibling_row",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

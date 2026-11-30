@@ -1,5 +1,4 @@
-//! Win-B git delta + correctness-only full-scan fallbacks (phase-02 tasks 3
-//! and 4).
+//! Git delta + correctness-only full-scan fallbacks.
 //!
 //! The delta is `git diff --name-status -M <recorded-commit>` for **committed**
 //! changes (`rust.apg.delta`), PLUS the index/working-tree/untracked state
@@ -7,7 +6,7 @@
 //! with `/` separators, matching the shared manifest.
 //!
 //! Two correctness/version gates force a **full scan** rather than an
-//! incremental one (task-4), never as a heuristic:
+//! incremental one, never as a heuristic:
 //!
 //! 1. the recorded commit is not an ancestor of HEAD (a rebase/force-push/history
 //!    rewrite makes a commit-range diff meaningless), or
@@ -19,17 +18,12 @@
 //!
 //! Everything here is libgit2 (the git CLI is never shelled out to, R6).
 
-// The phase-02 win-B surface: some accessors (e.g. `FullScanReason::tag`,
-// `Plan::requires_full_scan`) are exercised by the delta unit tests and the
-// phase-03 orchestration rather than by `cmd_scan` directly.
-#![allow(dead_code)]
-
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cache::{CacheKey, Manifest, ScanConfigKey};
+use crate::cache::{CacheKey, FactStore, Manifest, ScanConfigKey, worktree_id};
 
 /// The three status sets a git delta resolves to, plus the rename pairs. Paths
 /// are checkout-relative (`/`-separated).
@@ -138,40 +132,46 @@ impl FullScanReason {
 }
 
 /// The prior scan record persisted under the shared store root: the commit the
-/// scan ran at, the global cache key it ran under, and its content manifest.
+/// scan ran at, the global cache key it ran under, and its content-identity
+/// key. The per-file manifest is NOT part of the row — a worktree's refs rows
+/// are its manifest — so the row stays O(1) rather than one postcard entry per
+/// tracked file. The in-memory `manifest` is populated by the recording scan
+/// only (for [`ScanRecord::save`]'s worktree id); a loaded record decodes with
+/// an empty one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanRecord {
     pub sha: String,
     pub cache_key: CacheKey,
+    /// Never persisted: this worktree's per-file manifest lives in its refs
+    /// rows, and the recording scan keeps this copy in memory.
+    #[serde(skip)]
     pub manifest: Manifest,
-    /// The content-identity key of the tree this scan ran on (win A,
-    /// phase-01) — the same key the scan records in the database's `Scan` row
-    /// (the `scan_meta` record), and the same tree `manifest` describes. It is
-    /// captured here so the NEXT scan can verify that this worktree's LOCAL
-    /// `db.lbug` was built from the very tree the SHARED delta is derived from
-    /// (see `crate::splice::seed_checked`, feedback-101). A missing key (a
-    /// pre-hardening record, or one written before this field existed) makes
-    /// the win-C splice ineligible — equivalence cannot be verified.
+    /// The content-identity key of the tree this scan ran on — the same key
+    /// the scan records in the database's `Scan` row (the `scan_meta` record),
+    /// and the same tree `manifest` describes. It is captured here so the NEXT
+    /// scan can verify that this worktree's LOCAL `db.lbug` was built from the
+    /// very tree the SHARED delta is derived from (see
+    /// `crate::splice::seed_checked`). A missing key makes the incremental
+    /// splice ineligible — equivalence cannot be verified.
     #[serde(default)]
     pub content_key: Option<String>,
 }
 
 impl ScanRecord {
-    fn path(store_root: &Path) -> std::path::PathBuf {
-        store_root.join("scan.json")
-    }
-
-    /// Persists the record under the store root.
+    /// Persists the record in this worktree's redb scan row.
     pub fn save(&self, store_root: &Path) -> anyhow::Result<()> {
-        std::fs::create_dir_all(store_root)?;
-        std::fs::write(Self::path(store_root), serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        let store = FactStore::at(store_root.to_path_buf()).load();
+        let bytes = postcard::to_allocvec(self)?;
+        store.put_scan(self.manifest.worktree_id(), &bytes)?;
+        store.save_index()
     }
 
-    /// Loads a prior record, or `None` when none exists / it is unreadable.
-    pub fn load(store_root: &Path) -> Option<ScanRecord> {
-        let text = std::fs::read_to_string(Self::path(store_root)).ok()?;
-        serde_json::from_str(&text).ok()
+    /// Loads this worktree's prior record from the redb scan row, or `None`
+    /// when none was recorded / it is undecodable.
+    pub fn load(store_root: &Path, root: &Path) -> Option<ScanRecord> {
+        let store = FactStore::at(store_root.to_path_buf()).load();
+        let bytes = store.scan(worktree_id(root))?;
+        postcard::from_bytes(&bytes).ok()
     }
 }
 
@@ -213,7 +213,7 @@ impl ScanVerdict {
     }
 }
 
-/// The **pure** scan verdict (task-9): decided only from an in-memory scan
+/// The **pure** scan verdict: decided only from an in-memory scan
 /// record, the current cache key, the current HEAD and the recorded commit's
 /// ancestry — **no git discovery and no filesystem access**. This is the single
 /// source of truth the git wrappers [`full_scan_reason`]/[`plan`] consume, so
@@ -273,8 +273,10 @@ pub fn scan_verdict(
 }
 
 /// The in-memory recorded scan plus its verdict at a checkout — ONE git
-/// discovery, no filesystem walk. The warm-cache seed path consumes the
-/// returned record's manifest; [`full_scan_reason`]/[`plan`] are thin wrappers.
+/// discovery, no filesystem walk. The stored row is manifest-free: this
+/// worktree's refs rows are its manifest (see [`ScanRecord`]), so the decoded
+/// record carries only `sha`/`cache_key`/`content_key`.
+/// [`full_scan_reason`]/[`plan`] are thin wrappers.
 pub fn scan_state(
     apg_root: &Path,
     store_root: Option<&Path>,
@@ -283,7 +285,11 @@ pub fn scan_state(
     let repo = git2::Repository::discover(apg_root).ok();
     let head = repo.as_ref().and_then(head_oid);
     let head_str = head.map(|o| o.to_string());
-    let record = store_root.and_then(ScanRecord::load);
+    let record: Option<ScanRecord> = store_root.and_then(|store_root| {
+        let store = FactStore::at(store_root.to_path_buf()).load();
+        let bytes = store.scan(worktree_id(apg_root))?;
+        postcard::from_bytes(&bytes).ok()
+    });
     let ancestor = match (&repo, head, &record) {
         (Some(repo), Some(head), Some(record)) => git2::Oid::from_str(&record.sha)
             .ok()
@@ -301,7 +307,7 @@ pub fn scan_state(
     (record, verdict)
 }
 
-/// The full-scan predicate (task-4): `Some(reason)` when an incremental scan is
+/// The full-scan predicate: `Some(reason)` when an incremental scan is
 /// unsafe and the full pipeline must run. Applied before any delta is computed.
 ///
 /// `current_key` is the key this binary+config would compute now; a mismatch
@@ -410,7 +416,7 @@ pub fn compute(apg_root: &Path, recorded_sha: &str) -> anyhow::Result<Delta> {
 pub struct Plan {
     pub delta: Option<Delta>,
     pub full_scan: Option<FullScanReason>,
-    /// The recorded scan is at exactly HEAD under the current key (task-3): the
+    /// The recorded scan is at exactly HEAD under the current key: the
     /// shared store's recorded facts describe this tree, so the caller may
     /// assemble from them with zero frontends when the store is complete. The
     /// delta is `None` on this path — the recorded manifest IS the state.

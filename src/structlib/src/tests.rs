@@ -19,8 +19,6 @@ use crate::md::{build_doc, parse_headings, Doc};
 use crate::paths::repo_relative_dir;
 use crate::record::{write_rec, Rec};
 
-// ── shared helpers (kept at the `mod tests` root, reached by every tier) ──
-
 /// Runs a format emitter over `text` with a fresh id counter.
 fn emit(f: fn(&Path, &[u8], &str, &mut u64) -> Structure, path: &str, text: &str) -> Structure {
     let mut next = 1u64;
@@ -812,10 +810,10 @@ mod unit {
         assert!(!glob_match("*.md", "a.txt"));
     }
 
-    /// schema-alignment phase-03 task-9: the structural scope predicate declines
-    /// the repo-relative `.opencode/agents/` tree — each definition there is the
-    /// agent frontend's sole claim — while the rest of `.opencode` (its Markdown
-    /// included) stays claimed.
+    /// The structural scope predicate declines the repo-relative
+    /// `.opencode/agents/` tree — each definition there is the agent frontend's
+    /// sole claim — while the rest of `.opencode` (its Markdown included) stays
+    /// claimed.
     #[test]
     fn scope_rejects_agent_definitions_but_claims_other_opencode_markdown() {
         let root = Path::new("/repo");

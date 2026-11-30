@@ -14,8 +14,10 @@ use super::{load_plan, plan_project, require_apg_root, spec_has_requirement, wri
 
 /// Core of the plan-record `add` arm (`apg plan add <project>` — no second
 /// positional): writes the Plan record into the transient plan store
-/// (`.trans/plans/<project>.jsonl`) and refuses when that store already
-/// exists. The plan is the tier-4 bridge for a project whose requirements
+/// (`.trans/plans/<project>.jsonl`) and refuses only when that store already
+/// holds a Plan record — a store carrying transient feedback items alone is
+/// not a plan, so the new Plan record is appended to it and those items
+/// survive. The plan is the tier-4 bridge for a project whose requirements
 /// live in the layers store (`apg/layers/requirements/`, SPEC §5). The legacy
 /// spec-exists gate (the old `apg/specs/<project>.jsonl` and `apg spec init`)
 /// is gone: a plan without any requirement node files yet is allowed, but the
@@ -31,7 +33,12 @@ pub fn plan_init_at(
     strategy: &str,
 ) -> anyhow::Result<bool> {
     let path = specs::plan_jsonl_path(apg_root, project);
-    if path.exists() {
+    let mut records = if path.exists() {
+        specs::read_jsonl(&path)?
+    } else {
+        Vec::new()
+    };
+    if records.iter().any(|r| matches!(r, Record::Plan { .. })) {
         anyhow::bail!(
             "plan for `{project}` already exists at {} — use `apg plan update {project}` to change it or `apg plan rm {project}` to remove it",
             path.display()
@@ -40,11 +47,11 @@ pub fn plan_init_at(
     let has_requirements = crate::layers::read_existing_nodes(apg_root)?
         .iter()
         .any(|n| n.layer == "requirements" && n.node_type == "requirement");
-    let records = vec![Record::Plan {
+    records.push(Record::Plan {
         fqn: format!("{project}/plan"),
         title: title.to_string(),
         strategy: strategy.to_string(),
-    }];
+    });
     write_through(apg_root, project, &records)?;
     Ok(has_requirements)
 }
@@ -515,30 +522,28 @@ pub(crate) fn plan_rm(args: &[String]) -> anyhow::Result<()> {
 }
 
 /// Shared remove cascade: drop every node record at `fqns` plus every incident
-/// edge ([`artifacts::remove_node`]), then garbage-collect any `Note` record
-/// left with no remaining `Details` edge. `Feedback` is the deliberate
-/// exception: its record — and the `Reviews` edge naming what it reviewed —
-/// outlives the removed target, because a review item is closed by a reviewer,
-/// never dropped by the removal of the node it reviews
-/// (feedback-persists-across-target-loss). Pure: the caller rewrites the store
-/// exactly once ([`persist_rm`]), so all the cascade work is in memory and any
-/// failure before that single write leaves the on-disk plan untouched
-/// (plan-rm-atomic).
+/// edge ([`artifacts::remove_node`]), delete every `Feedback` record whose
+/// `Reviews` edge names a removed FQN together with that edge — a Feedback dies
+/// with its target (feedback-follows-its-target) — then garbage-collect any
+/// `Note` record left with no remaining `Details` edge. Pure: the caller
+/// rewrites the store exactly once ([`persist_rm`]), so all the cascade work is
+/// in memory and any failure before that single write leaves the on-disk plan
+/// untouched (plan-rm-atomic).
 pub(crate) fn cascade_remove(records: &mut Vec<Record>, fqns: &[String]) {
-    // `artifacts::remove_node` strips EVERY edge incident to a removed node —
-    // including the `Reviews` edge whose `to` is that node. Capture those
-    // references first and re-install them after the strip, so an orphaned
-    // Feedback still names the target it reviews.
+    // Capture the reviewing Feedback FQNs before the strip removes the
+    // `Reviews` edges that name their targets, then strip each one — its record
+    // and every incident edge — in the same pass as its target.
     let removed: BTreeSet<&str> = fqns.iter().map(String::as_str).collect();
-    let retained_reviews: Vec<Record> = records
+    let orphaned: BTreeSet<String> = records
         .iter()
-        .filter(|r| matches!(r, Record::Reviews { to, .. } if removed.contains(to.as_str())))
-        .cloned()
+        .filter_map(|r| match r {
+            Record::Reviews { from, to } if removed.contains(to.as_str()) => Some(from.clone()),
+            _ => None,
+        })
         .collect();
-    for fqn in fqns {
+    for fqn in fqns.iter().chain(orphaned.iter()) {
         artifacts::remove_node(records, fqn);
     }
-    records.extend(retained_reviews);
     // A Note whose only attachment was a removed node is an orphan: its
     // Details edge is gone, so the record must go too.
     let detailed: BTreeSet<String> = records
@@ -556,13 +561,95 @@ pub(crate) fn cascade_remove(records: &mut Vec<Record>, fqns: &[String]) {
 /// left as an empty file — an empty `<project>.jsonl` would make the next
 /// `apg plan add <project>` refuse as already-existing. The empty set is still
 /// re-ingested first so the branch DB drops the removed `<project>/…` nodes.
+///
+/// Feedback dies with its target (`feedback-follows-its-target`): before that
+/// write, the still-on-disk pre-cascade plan store is diffed against `records`
+/// to derive the removed plan-family FQNs, and every `Feedback` whose `Reviews`
+/// edge targets one of them is dropped — with that edge — from each tier
+/// mirror, rewriting through [`artifacts::write_jsonl_and_reingest`] only a
+/// mirror that lost records. The count removed (plan store + mirrors) is
+/// reported here, the one point all four `rm` arms share.
 fn persist_rm(apg_root: &Path, project: &str, records: &[Record]) -> anyhow::Result<()> {
-    write_through(apg_root, project, records)?;
-    if records.is_empty() {
-        let path = specs::plan_jsonl_path(apg_root, project);
-        if path.exists() {
-            std::fs::remove_file(&path)?;
+    let plan_path = specs::plan_jsonl_path(apg_root, project);
+    fn plan_family(r: &Record) -> Option<&str> {
+        match r {
+            Record::Plan { fqn, .. }
+            | Record::PlanPhase { fqn, .. }
+            | Record::Task { fqn, .. }
+            | Record::PlannedNode { fqn, .. } => Some(fqn.as_str()),
+            _ => None,
         }
+    }
+    fn feedback_fqn(r: &Record) -> Option<&str> {
+        match r {
+            Record::Feedback { fqn, .. } => Some(fqn.as_str()),
+            _ => None,
+        }
+    }
+
+    // Every caller holds the spec lock and the cascade is in memory only, so
+    // the file still holds the pre-cascade store: the exact baseline the
+    // write-through below replaces. Derive its removed plan-family FQNs and the
+    // plan-store feedback the cascade deleted.
+    let before = if plan_path.exists() {
+        specs::read_jsonl(&plan_path)?
+    } else {
+        Vec::new()
+    };
+    let surviving_plan: BTreeSet<&str> = records.iter().filter_map(plan_family).collect();
+    let removed: BTreeSet<&str> = before
+        .iter()
+        .filter_map(plan_family)
+        .filter(|fqn| !surviving_plan.contains(fqn))
+        .collect();
+    let surviving_feedback: BTreeSet<&str> = records.iter().filter_map(feedback_fqn).collect();
+    let mut deleted = before
+        .iter()
+        .filter_map(feedback_fqn)
+        .filter(|fqn| !surviving_feedback.contains(fqn))
+        .count();
+
+    // Sweep the five tier mirrors (`project_transient_files` also lists the
+    // plan store, which the write-through below owns): a Feedback whose Reviews
+    // target was removed dies with it, together with that edge. Only a mirror
+    // that lost records is rewritten, and only through the re-ingest funnel so
+    // the branch graph drops them too.
+    for mirror in specs::project_transient_files(apg_root, project) {
+        if mirror == plan_path || !mirror.exists() {
+            continue;
+        }
+        let stored = specs::read_jsonl(&mirror)?;
+        let orphaned: BTreeSet<String> = stored
+            .iter()
+            .filter_map(|r| match r {
+                Record::Reviews { from, to } if removed.contains(to.as_str()) => Some(from.clone()),
+                _ => None,
+            })
+            .collect();
+        if orphaned.is_empty() {
+            continue;
+        }
+        let lost = stored
+            .iter()
+            .filter(|r| matches!(r, Record::Feedback { fqn, .. } if orphaned.contains(fqn)))
+            .count();
+        let kept: Vec<Record> = stored
+            .into_iter()
+            .filter(|r| match r {
+                Record::Feedback { fqn, .. } => !orphaned.contains(fqn),
+                Record::Reviews { to, .. } => !removed.contains(to.as_str()),
+                _ => true,
+            })
+            .collect();
+        deleted += lost;
+        artifacts::write_jsonl_and_reingest(apg_root, &mirror, project, &kept)?;
+    }
+
+    println!("Deleted {deleted} feedback record(s) reviewing removed plan nodes");
+
+    write_through(apg_root, project, records)?;
+    if records.is_empty() && plan_path.exists() {
+        std::fs::remove_file(&plan_path)?;
     }
     Ok(())
 }
@@ -571,11 +658,12 @@ fn persist_rm(apg_root: &Path, project: &str, records: &[Record]) -> anyhow::Res
 /// still carries any phase/task/planned node (naming every dependent and the
 /// `--force` escape); `--force` cascades the WHOLE plan — the Plan record,
 /// every phase, task and planned node, every incident edge, and every Note
-/// orphaned by the removal — in one in-memory pass. Feedback records (and their
-/// `Reviews` edges) survive deliberately ([`cascade_remove`]), so
-/// [`persist_rm`] deletes the store only when the cascade left it empty: a
-/// store kept alive by surviving Feedback persists, and a later `apg plan add
-/// <project>` refuses on the existing file. An absent plan is an error and the
+/// orphaned by the removal — in one in-memory pass. Feedback dies with its
+/// target: the cascade deletes each Feedback whose `Reviews` target was
+/// removed, together with that `Reviews` edge, and [`persist_rm`] reports the
+/// count; it deletes the store when the cascade left it empty, while a store
+/// still holding a record that survived the removal persists and refuses the
+/// next `apg plan add <project>`. An absent plan is an error and the
 /// stored file is left untouched (nothing is written before the whole cascade
 /// is computed).
 pub fn plan_rm_at(apg_root: &Path, project: &str, force: bool) -> anyhow::Result<()> {
@@ -612,10 +700,12 @@ pub fn plan_rm_at(apg_root: &Path, project: &str, force: bool) -> anyhow::Result
 
 /// Core of the `rm phase` arm: refuse while the phase still has any task
 /// (naming the task and the `--force` escape). BOTH paths cascade the phase plus
-/// every incident edge and every Note orphaned by the removal (its Feedback
-/// records survive, [`cascade_remove`]); the `--force` path also removes the
-/// phase's tasks. A phase whose only dependents are Feedback/Note is removable
-/// WITHOUT `--force`. An absent phase is an error.
+/// every incident edge and every Note orphaned by the removal, then delete each
+/// Feedback whose `Reviews` target was removed, together with that `Reviews`
+/// edge, and [`persist_rm`] reports the count; the `--force` path also removes
+/// the phase's tasks. A phase whose only dependents are Feedback/Note is
+/// removable WITHOUT `--force` (the guard counts tasks only). An absent phase is
+/// an error.
 pub fn plan_rm_phase_at(apg_root: &Path, project: &str, n: u32, force: bool) -> anyhow::Result<()> {
     let _lock = artifacts::acquire_spec_lock(apg_root)?;
     let mut records = load_plan(apg_root, project)?;
@@ -651,8 +741,9 @@ pub fn plan_rm_phase_at(apg_root: &Path, project: &str, n: u32, force: bool) -> 
 /// Core of the `rm task` arm: refuse when the task is `done` or has ANY
 /// incident Feedback (naming the status/Feedback and the `--force` escape);
 /// `--force` cascades the task, its Contains edge, and any Note orphaned by the
-/// removal, while its Feedback records (and their `Reviews` edges) survive
-/// deliberately ([`cascade_remove`]). An absent task is an error.
+/// removal, then deletes each Feedback whose `Reviews` target was the removed
+/// task, together with that `Reviews` edge, and [`persist_rm`] reports the
+/// count. An absent task is an error.
 pub fn plan_rm_task_at(
     apg_root: &Path,
     project: &str,
@@ -811,7 +902,7 @@ fn task_operations_supplied(p: &artifacts::ParsedArgs) -> bool {
 
 /// `apg plan add <project>` (the plan itself — no second positional) /
 /// `apg plan add <project> phase <n> …` / `task <phase> <k> …` /
-/// `planned <kind> <fqn> …` (R23, PHASE_02). The create arm refuses when the
+/// `planned <kind> <fqn> …` (R23). The create arm refuses when the
 /// plan already exists and warns when the requirement tier is empty.
 pub(crate) fn plan_add(args: &[String]) -> anyhow::Result<()> {
     let p = parse_args(args);
@@ -822,8 +913,8 @@ pub(crate) fn plan_add(args: &[String]) -> anyhow::Result<()> {
     let _lock = artifacts::acquire_spec_lock(&apg_root)?;
     let Some(kind) = p.positional.get(1).map(|s| s.as_str()) else {
         // The plan-record create arm: `apg plan add <project>` (no second
-        // positional) creates the plan itself — the surface formerly spelled
-        // `apg plan init`. It refuses when the plan already exists.
+        // positional) creates the plan itself. It refuses when the plan
+        // already exists.
         let has_requirements = plan_init_at(
             &apg_root,
             project,
@@ -928,7 +1019,7 @@ pub(crate) fn plan_add(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Core of the `phase` add arm (extracted for tests): refuses an existing
+/// Core of the `phase` add arm: refuses an existing
 /// phase (no implicit upsert — the strict surface is add/update/rm), then
 /// appends the PlanPhase + Contains + Satisfies records and every prereq
 /// `Gates` edge — each gated through the same cycle check `apg plan update
@@ -992,7 +1083,7 @@ pub fn plan_add_phase_at(
     Ok(())
 }
 
-/// Core of the `task` add arm (extracted for tests): verifies the target
+/// Core of the `task` add arm: verifies the target
 /// phase exists (a task under a nonexistent `plan.phase-NN` is rejected
 /// before any write), refuses an existing task (no implicit upsert), validates
 /// the task's assignment and its operation edge set, and appends the Task +
@@ -1002,10 +1093,11 @@ pub fn plan_add_phase_at(
 /// operation ride beside it as the SCHEMA.md task edges: exactly one
 /// `assigned-to` Agent, at most one `implements` Component, and one per-kind
 /// operation edge per operation — `creates` → `{kind}_create` to the planned
-/// destination, `modifies`/`deletes` → `{kind}_{modify,delete}` to the live
-/// target, `renames`/`moves` → `{kind}_{rename,move}` to the live source plus
-/// a `target` edge to the planned destination. An empty operation set is a
-/// target-less activity.
+/// destination, `modifies` → `{kind}_modify` to the target, which may be a
+/// planned node licensed at verify by an earlier `creates` of the same FQN,
+/// `deletes` → `{kind}_delete` to the live target only, `renames`/`moves` →
+/// `{kind}_{rename,move}` to the live source plus a `target` edge to the
+/// planned destination. An empty operation set is a target-less activity.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_add_task_at(
     apg_root: &Path,
@@ -1067,7 +1159,7 @@ pub fn plan_add_task_at(
     Ok(())
 }
 
-/// Core of the `planned` add arm (extracted for tests): validates the node
+/// Core of the `planned` add arm: validates the node
 /// kind, refuses a FQN that is **real scanned code** and a FQN the plan
 /// already declares (no implicit upsert — the strict surface is add/update/rm),
 /// then appends the `Record::PlannedNode` + its parent `Contains` edge.
@@ -1133,10 +1225,11 @@ pub fn plan_add_planned_at(
 }
 
 /// One per-kind operation edge a task carries: `<kind>_<verb>` from the task to
-/// `target` — the planned destination of a `creates`, the live target of a
-/// `modifies`/`deletes`, the live source of a `renames`/`moves` — plus the
-/// renames/moves `target` edge destination in `new_fqn`. An empty operation set
-/// is a target-less activity.
+/// `target` — the planned destination of a `creates`, the live-or-planned target
+/// of a `modifies` (a planned target requires an earlier `creates` of the same
+/// FQN, licensed at verify), the live target of a `deletes`, the live source of
+/// a `renames`/`moves` — plus the renames/moves `target` edge destination in
+/// `new_fqn`. An empty operation set is a target-less activity.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskOperation {
     pub kind: String,
@@ -1191,8 +1284,11 @@ const TASK_VERBS: [&str; 5] = ["creates", "modifies", "deletes", "renames", "mov
 ///
 /// - `creates` — the target must NOT resolve in the scanned graph (it may be a
 ///   planned node or still absent); creating over existing real code is refused.
-/// - `modifies` / `deletes` — the target must resolve in the scanned graph; an
-///   unresolvable (or still-planned) FQN is refused.
+/// - `modifies` — the target must resolve in the scanned graph, or be a planned
+///   node (a planned-target `modifies` is licensed at verify by an earlier
+///   `creates`); an absent FQN is refused.
+/// - `deletes` — the target must resolve in the scanned graph as real code; an
+///   absent or still-planned FQN is refused.
 /// - `renames` / `moves` — the source must resolve in the scanned graph and the
 ///   destination FQN must not collide with existing real code.
 ///
@@ -1247,7 +1343,16 @@ pub(crate) fn validate_task_operations(
                     );
                 }
             }
-            "modifies" | "deletes" => match status {
+            "modifies" => match status {
+                crate::layers::CodeRefStatus::Real | crate::layers::CodeRefStatus::Pending => {}
+                crate::layers::CodeRefStatus::Drift => anyhow::bail!(
+                    "{} target `{}` does not resolve in the scanned graph — {} changes existing code (a creates would plan it)",
+                    op.verb,
+                    op.target,
+                    op.verb
+                ),
+            },
+            "deletes" => match status {
                 crate::layers::CodeRefStatus::Real => {}
                 crate::layers::CodeRefStatus::Pending => anyhow::bail!(
                     "{} target `{}` is a planned node, not scanned code — only a creates builds a planned node",

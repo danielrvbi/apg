@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "incomplete-record-test-poisons-a-leaf-module",
+  "body": "The fixture must poison a leaf module, not only the pure-intermediate one: dropping `go.scratch` alone leaves every declaration covered by `go.scratch.a`/`go.scratch.b`, so the record is legitimately trusted and the test would be vacuous. It needs the staged `gofrontend` and `go` on PATH (like `splice_e2e`'s Go arms), so it runs only where per-language frontends are staged; upgrade if the hermetic e2e selection must run it without a Go toolchain.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.incremental_e2e.e2e.incomplete_record_is_not_trusted_by_a_reuse_scan",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

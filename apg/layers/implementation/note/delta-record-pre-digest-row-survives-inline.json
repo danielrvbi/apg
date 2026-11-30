@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "delta-record-pre-digest-row-survives-inline",
+  "body": "The test's pre-delta-address assertion relies on `record` never collecting inline (collection runs in the scan driver after the record commit), so the superseded row is still readable under the pre-delta digest; if `record` ever deletes a superseded scaffolding row itself, that assertion must tolerate absence rather than expect the baseline row.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.incremental_e2e.e2e.delta_record_merges_the_index_and_keeps_skipped_scaffolding",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

@@ -2,7 +2,7 @@
   "layer": "domain",
   "type": "value",
   "name": "advisory-message",
-  "body": "The non-blocking wording or outstanding-feedback advisory a durable mutation returns to its caller.",
+  "body": "The non-blocking wording advisory a durable mutation returns to its caller.",
   "properties": {},
   "out": [],
   "in": [

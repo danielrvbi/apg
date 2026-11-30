@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "node-rm-count-reports-the-cmd-node-deletion",
+  "body": "node_rm_change reports the count returned by feedback_reviewing, while the mirror deletion rides cmd_node, so the message can only be truthful once cmd_node consumes the same selector; keep the two call sites landing together in this phase and treat the count as a report of the delete, never as an independent tally.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.node_cmd.node_rm_change",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

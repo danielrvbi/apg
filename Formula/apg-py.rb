@@ -9,15 +9,15 @@ class ApgPy < Formula
   desc "Python scanner frontend for apg"
   homepage "https://github.com/antz29/apg"
   url "https://github.com/antz29/apg.git",
-      tag:      "v0.29.2",
-      revision: "ee6363e0eef7024791fceeb21ded6dc7bd63fb28"
+      tag:      "v0.32.0",
+      revision: "e5f7527c42c454a8357a1787c8d81b8edc073369"
   license "MIT"
   head "https://github.com/antz29/apg.git", branch: "main"
 
   bottle do
-    root_url "https://github.com/antz29/apg/releases/download/v0.29.2"
-    rebuild 11
-    sha256 cellar: :any_skip_relocation, arm64_sequoia: "29d2128a63cd08cc6808581c1f98f10c31ba29e9e58ca46d10b64910026f0cc7"
+    root_url "https://github.com/antz29/apg/releases/download/v0.32.0"
+    rebuild 19
+    sha256 cellar: :any_skip_relocation, arm64_sequoia: "40c71e06a4a44a55f3b22414c255ec6cee211b49148c87663e538bcbda80f6f8"
   end
 
   # A bottle block is merged here by the bottle workflow once this formula is

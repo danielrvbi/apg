@@ -2,7 +2,7 @@
   "layer": "requirements",
   "type": "requirement",
   "name": "cli-session-required-for-durable-mutations",
-  "body": "A durable node or edge mutation runs only through a live session holding the worktree database, and with the session absent the command reports that a session is required.",
+  "body": "A durable mutation reaches the worktree database only by opening its own per-invocation session, which is the sole opener.",
   "properties": {
     "feature": "cli-session-substrate"
   },

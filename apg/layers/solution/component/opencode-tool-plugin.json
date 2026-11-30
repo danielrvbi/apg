@@ -162,11 +162,6 @@
     },
     {
       "kind": "implemented-by",
-      "target": "opencode-suite/tools/apg_session.ts",
-      "properties": {}
-    },
-    {
-      "kind": "implemented-by",
       "target": "opencode-suite/tools/apg_struct.ts",
       "properties": {}
     },
@@ -193,6 +188,11 @@
     {
       "kind": "realises",
       "target": "domain.service.plan-tooling",
+      "properties": {}
+    },
+    {
+      "kind": "realises",
+      "target": "domain.service.project-authorisation",
       "properties": {}
     },
     {

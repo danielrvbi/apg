@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "skipped-language-test-scaffolding-dominated",
+  "body": "The absent-record case is covered by the run-the-frontend assertion `reused_stream_without_its_record_runs_that_frontend`, which pins `prepare`'s target-set promotion for a language with no record keyed on its exact observed digest while a language with a record for those inputs stays a reuse candidate; the complete and legacy record replay coverage lives in `reused_stream_replays_its_language_root_and_module_rows`. A module contributed only by a per-file unit and absent from the scaffolding record is not distinguished by either arm; upgrade if a test must distinguish a unit-attested-only module. The proof pins `prepare`'s promotion decision over a real store and repo, not an observed frontend process: a spawned partial scan cannot construct the record-less-but-unchanged state without hand-seeding the store, so a CLI-level observation would add a factory, not evidence - upgrade if a CLI scenario can reach a record-less language naturally (e.g. a gc-visible record drop) and a spawned-run assertion is wanted. The test seeds a real git fixture (`Repo` + git2 commits); move it to `apg::testutil` when a shared prepare fixture is extracted rather than duplicating it.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.ingest_e2e.e2e.reused_stream_without_its_record_runs_that_frontend",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

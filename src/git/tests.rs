@@ -1,8 +1,9 @@
 use super::*;
 
-/// unit tier -- pure in-memory: no filesystem, database, git or process.
 mod unit {
     use super::*;
+    use std::path::Path;
+    use std::time::Duration;
 
     #[test]
     fn iso8601_formats_known_epochs() {
@@ -281,5 +282,287 @@ mod unit {
             (true, "1b6e0c21d8c6042d".to_string()),
             "an empty collection folds to the head-only key"
         );
+    }
+
+    /// `classify_freshness` folds constructed facts only. Pins that no
+    /// database or no HEAD sha is `NotApplicable` carrying the precondition's
+    /// labels through unchanged, an empty difference set is `Fresh`, and a
+    /// non-empty one is `Stale` carrying exactly those labels in order.
+    #[test]
+    fn classify_freshness_maps_not_applicable_fresh_and_stale() {
+        let current = || GitState {
+            sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            clean: true,
+            content_key: Some("0123456789abcdef".into()),
+        };
+        let recorded = || RecordedScan {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            clean: true,
+            content_key: Some("0123456789abcdef".into()),
+            modules: String::new(),
+        };
+
+        // No database: N/A even with a captured HEAD sha; the precondition's
+        // label passes through unchanged.
+        assert_eq!(
+            classify_freshness(current(), Some(recorded()), false, vec!["database"]),
+            FreshnessSnapshot::NotApplicable {
+                current: current(),
+                recorded: Some(recorded()),
+                differing: vec!["database"],
+            }
+        );
+        // Database present but no HEAD sha (no repo / unborn HEAD): N/A.
+        let unborn = GitState {
+            sha: None,
+            clean: false,
+            content_key: None,
+        };
+        assert_eq!(
+            classify_freshness(unborn.clone(), None, true, vec!["git sha"]),
+            FreshnessSnapshot::NotApplicable {
+                current: unborn,
+                recorded: None,
+                differing: vec!["git sha"],
+            }
+        );
+        // Database + HEAD + nothing differing is Fresh.
+        assert_eq!(
+            classify_freshness(current(), Some(recorded()), true, vec![]),
+            FreshnessSnapshot::Fresh {
+                current: current(),
+                recorded: Some(recorded()),
+            }
+        );
+        // Database + HEAD + differences is Stale, labels exactly in order.
+        assert_eq!(
+            classify_freshness(current(), Some(recorded()), true, vec!["sha", "clean"]),
+            FreshnessSnapshot::Stale {
+                current: current(),
+                recorded: Some(recorded()),
+                differing: vec!["sha", "clean"],
+            }
+        );
+    }
+
+    /// The freshness invariant is pinned on the
+    /// constructed verdicts — an empty difference set can never be `Stale`
+    /// (it is `Fresh`), and every `Stale` verdict carries a non-empty
+    /// `differing` list, so a stale result always names a differing input.
+    #[test]
+    fn classify_freshness_stale_always_names_a_differing_input() {
+        let current = GitState {
+            sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            clean: true,
+            content_key: Some("0123456789abcdef".into()),
+        };
+        assert!(matches!(
+            classify_freshness(current.clone(), None, true, vec![]),
+            FreshnessSnapshot::Fresh { .. }
+        ));
+        for labels in [
+            vec!["sha"],
+            vec!["sha", "clean"],
+            vec!["sha", "clean", "content", "modules"],
+        ] {
+            match classify_freshness(current.clone(), None, true, labels.clone()) {
+                FreshnessSnapshot::Stale { differing, .. } => {
+                    assert!(
+                        !differing.is_empty(),
+                        "a stale verdict always names at least one differing input"
+                    );
+                    assert_eq!(differing, labels, "stale labels carry through in order");
+                }
+                other => panic!("expected Stale for {labels:?}, got {other:?}"),
+            }
+        }
+    }
+
+    /// A transient lock/busy failure is classified retryable; a terminal one is
+    /// not. Both directions are asserted explicitly, and the wrapped case
+    /// confirms the whole `{err:#}` chain is scanned.
+    #[test]
+    fn is_transient_read_error_classifies_lock_busy_and_terminal() {
+        let transient = [
+            anyhow::Error::msg("Could not set lock on file /repo/apg/.trans/db.lbug"),
+            anyhow::Error::msg("resource temporarily unavailable"),
+            anyhow::Error::msg("could not set lock on file db.lbug")
+                .context("opening the database"),
+        ];
+        for err in transient {
+            assert!(
+                is_transient_read_error(&err),
+                "expected transient for `{err:#}`"
+            );
+        }
+
+        let terminal = [
+            anyhow::Error::msg("no such table: Foo"),
+            anyhow::Error::msg("clock skew detected"),
+            anyhow::Error::msg("blocked by policy"),
+            anyhow::Error::msg("some unrelated read error"),
+        ];
+        for err in terminal {
+            assert!(
+                !is_transient_read_error(&err),
+                "expected terminal for `{err:#}`"
+            );
+        }
+    }
+
+    /// A reader failing transiently N times (well under the bound) then
+    /// returning `Ok` retries exactly N times and succeeds; every injected
+    /// sleep is one `FRESHNESS_READ_STEP`.
+    #[test]
+    fn freshness_read_retry_retries_transient_until_success() {
+        let database = Path::new("/repo/apg/.trans/db.lbug");
+        let mut reads = 0;
+        let mut sleeps: Vec<Duration> = Vec::new();
+        let result = freshness_read_retry(
+            database,
+            || {
+                reads += 1;
+                if reads <= 3 {
+                    Err(anyhow::Error::msg("Could not set lock on file db.lbug"))
+                } else {
+                    Ok("row")
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(result.unwrap(), "row");
+        assert_eq!(reads, 4, "three transient failures then one success");
+        assert_eq!(sleeps, vec![FRESHNESS_READ_STEP; 3], "one step per retry");
+    }
+
+    /// A terminal failure returns at once: no sleep, one read, and a
+    /// `FreshnessReadFailure` whose `waited` is zero. Its `Display` names the
+    /// database and the underlying cause, and claims no wait, budget or
+    /// contention for a read that never retried.
+    #[test]
+    fn freshness_read_retry_does_not_retry_a_terminal_error() {
+        let database = Path::new("/repo/apg/.trans/db.lbug");
+        let mut reads = 0;
+        let mut slept = false;
+        let err = freshness_read_retry::<()>(
+            database,
+            || {
+                reads += 1;
+                Err(anyhow::Error::msg(
+                    "Permission denied (os error 13) reading db.lbug",
+                ))
+            },
+            |_| slept = true,
+        )
+        .unwrap_err();
+        assert_eq!(reads, 1, "a terminal error is read once");
+        assert!(!slept, "a terminal error never sleeps");
+        let failure = err
+            .downcast::<FreshnessReadFailure>()
+            .expect("the error is a FreshnessReadFailure");
+        assert_eq!(failure.waited, Duration::ZERO);
+        assert_eq!(failure.budget, FRESHNESS_READ_BUDGET);
+        let rendered = failure.to_string();
+        assert!(
+            rendered.contains("/repo/apg/.trans/db.lbug"),
+            "Display names the database path: {rendered}"
+        );
+        assert!(
+            rendered.contains("Permission denied (os error 13) reading db.lbug"),
+            "Display names the underlying cause: {rendered}"
+        );
+        for claim in [
+            "waited",
+            "budget",
+            "contention",
+            "another process",
+            "retry once the other process",
+        ] {
+            assert!(
+                !rendered.contains(claim),
+                "a terminal read makes no `{claim}` claim: {rendered}"
+            );
+        }
+    }
+
+    /// An always-transient reader stops at the budget with `waited == budget`,
+    /// the path it was given, the last read error, and the exact read/sleep
+    /// counts the constants imply; `Display` names the path and the budget.
+    #[test]
+    fn freshness_read_retry_exhausts_at_the_budget() {
+        let database = Path::new("/repo/apg/.trans/db.lbug");
+        let steps = (FRESHNESS_READ_BUDGET.as_millis() / FRESHNESS_READ_STEP.as_millis()) as usize;
+        let mut reads = 0;
+        let mut sleeps = 0usize;
+        let err = freshness_read_retry::<()>(
+            database,
+            || {
+                reads += 1;
+                Err(anyhow::Error::msg("database is locked"))
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap_err();
+        let failure = err
+            .downcast::<FreshnessReadFailure>()
+            .expect("the error is a FreshnessReadFailure");
+        assert_eq!(failure.budget, FRESHNESS_READ_BUDGET);
+        assert_eq!(failure.waited, FRESHNESS_READ_BUDGET);
+        assert_eq!(failure.database, database.to_path_buf());
+        assert!(
+            format!("{:#}", failure.source).contains("database is locked"),
+            "the source carries the last read error"
+        );
+        assert_eq!(
+            reads,
+            steps + 1,
+            "one final read discovers the exhausted budget"
+        );
+        assert_eq!(sleeps, steps, "one sleep per retry step the budget allows");
+        let rendered = failure.to_string();
+        assert!(
+            rendered.contains("/repo/apg/.trans/db.lbug"),
+            "Display names the database path: {rendered}"
+        );
+        assert!(
+            rendered.contains("waited 500ms of a 500ms budget"),
+            "Display names the waited/budget pair: {rendered}"
+        );
+        assert!(
+            rendered.contains("contention"),
+            "a retried read keeps the contention phrasing: {rendered}"
+        );
+        assert!(
+            rendered.contains("database is locked"),
+            "Display names the underlying cause: {rendered}"
+        );
+    }
+
+    /// A transient failure followed by a terminal one stops on the terminal
+    /// after exactly one step of wait.
+    #[test]
+    fn freshness_read_retry_stops_on_terminal_after_transient() {
+        let database = Path::new("/repo/apg/.trans/db.lbug");
+        let mut reads = 0;
+        let mut sleeps: Vec<Duration> = Vec::new();
+        let err = freshness_read_retry::<()>(
+            database,
+            || {
+                reads += 1;
+                if reads == 1 {
+                    Err(anyhow::Error::msg("Could not set lock on file db.lbug"))
+                } else {
+                    Err(anyhow::Error::msg("no such table: Foo"))
+                }
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(reads, 2);
+        assert_eq!(sleeps, vec![FRESHNESS_READ_STEP]);
+        let failure = err
+            .downcast::<FreshnessReadFailure>()
+            .expect("the error is a FreshnessReadFailure");
+        assert_eq!(failure.waited, FRESHNESS_READ_STEP);
     }
 }

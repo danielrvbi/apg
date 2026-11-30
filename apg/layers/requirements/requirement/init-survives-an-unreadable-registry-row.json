@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "init-survives-an-unreadable-registry-row",
+  "body": "`apg init` completes and writes a fresh built-in `main` row when the stored row cannot be decoded, so an index written by another binary version upgrades in place on the next init.",
+  "properties": {
+    "feature": "init-upgrade"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "requires",
+      "source": "requirements.user.apg-upgrader",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "source": "domain.service.project-registry",
+      "properties": {}
+    }
+  ]
+}

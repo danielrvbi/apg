@@ -270,8 +270,10 @@ Work the **one** dispatched `Feedback` item (read it with the read-only
   the printed worktree (`<main>/apg/.worktrees/<name>`). Your grants are
   worktree-rooted; the main checkout is denied.
 - A task reaches you through its `assigned-to` edge (`agent.sqllib-implementer`).
-- Durable spec mutations are the spec-writer's session acts; you hold no
-  `apg_node`/`apg_edge`/`apg_session` grant. Plan and feedback are transient.
+- Durable spec mutations are the spec-writer's, not yours — each durable write
+  takes the blocking worktree lock inside its one invocation (node file, one
+  commit, projection; no session to start, save or end). You hold no
+  `apg_node`/`apg_edge` grant. Plan and feedback are transient.
 - Tasks carry a verb (`creates`/`modifies`/`deletes`/`renames`/`moves`) and
   target; read them with `apg_plan_tasks`.
 

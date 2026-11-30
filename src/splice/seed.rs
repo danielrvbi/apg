@@ -1,14 +1,16 @@
-//! The seed half of the splice (phase-03 task-1): resolve and validate the
+//! The seed half of the splice: resolve and validate the
 //! previous `db.lbug`, whole-file copy it to a same-directory temp sibling, and
 //! open the copy read-write — the [`SeedDecision`] surface the pipeline
 //! dispatches on.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use lbug::{Connection, Database, SystemConfig};
+use lbug::{Connection, Database};
 
 use crate::artifacts::PreviousScan;
+use crate::artifacts::db::system_config;
 use crate::graph::{Graph, Node, NodeKind};
 use crate::load;
 use crate::schema::Record;
@@ -26,9 +28,9 @@ pub fn db_path(apg_root: &Path) -> PathBuf {
 /// the caller runs the existing full load. The previous DB is only ever read (it
 /// is opened read-only during validation) and is never modified.
 ///
-/// The caller (task-4) owns the disposition of the returned copy: pass it to
-/// task-2/task-3, or [`discard`](SeededDb::discard) it when abandoning the
-/// splice.
+/// The caller owns the disposition of the returned copy: pass it to the delta
+/// application and publish, or [`discard`](SeededDb::discard) it when abandoning
+/// the splice.
 pub fn seed(previous: &Path) -> SeedDecision {
     if !previous.exists() {
         return SeedDecision::FullLoad(SeedFallback::MissingPrevious);
@@ -48,14 +50,15 @@ pub fn seed(previous: &Path) -> SeedDecision {
         )));
     }
 
-    match Database::new(&temp_path, SystemConfig::default()) {
+    let opened = system_config(false).and_then(|config| Ok(Database::new(&temp_path, config)?));
+    match opened {
         Ok(db) => SeedDecision::Seed(SeededDb {
             db,
             temp_path,
             target_path: previous.to_path_buf(),
         }),
         Err(e) => {
-            // Never leave a half-seeded temp behind for task-3 to publish.
+            // Never leave a half-seeded temp behind for the publish to pick up.
             let _ = std::fs::remove_file(&temp_path);
             SeedDecision::FullLoad(SeedFallback::SeededCopyUnreadable(e.to_string()))
         }
@@ -73,20 +76,21 @@ pub fn seed_from_apg_root(apg_root: &Path) -> SeedDecision {
 /// pre-hardening DB). This is the identity of the tree the DB was BUILT from —
 /// the seed's own account of itself.
 pub fn recorded_content_key(previous: &Path) -> anyhow::Result<Option<String>> {
-    let db = Database::new(previous, SystemConfig::default().read_only(true))?;
+    let db = Database::new(previous, system_config(true)?)?;
     let conn = Connection::new(&db)?;
     let (_, rows) = query_rows(&conn, "MATCH (s:Scan) RETURN s.content_key AS content_key")?;
     Ok(rows.first().map(|r| cell(r, 0)).filter(|s| !s.is_empty()))
 }
 
-/// The equivalence-guarded seed (feedback-101).
+/// The equivalence-guarded seed.
 ///
 /// The delta/manifest are **shared** across worktrees
-/// (`<git-common-dir>/apg/facts`) while the seeded DB is **local** to this
-/// worktree. The splice is exact only when the LOCAL seed was built from the
-/// SAME tree content the shared [`crate::delta::ScanRecord`] (and hence the
-/// delta) was derived from. If another worktree (or main) scans in between, the
-/// shared record advances past this worktree's DB: the manifest diff no longer
+/// (`<git-common-dir>/apg`, holding `facts.db` and `facts.lock`) while the
+/// seeded DB is **local** to this worktree. The splice is exact only when the
+/// LOCAL seed was built from the SAME tree content the shared
+/// [`crate::delta::ScanRecord`] (and hence the delta) was derived from. If
+/// another worktree (or main) scans in between, the shared record advances past
+/// this worktree's DB: the manifest diff no longer
 /// describes the local DB, an empty/partial target set leaves the stale seeded
 /// rows in place, and the published DB is not a full rebuild — which the next
 /// freshness fast-path then reuses. `content_key` folds the HEAD sha and the
@@ -99,7 +103,7 @@ pub fn recorded_content_key(previous: &Path) -> anyhow::Result<Option<String>> {
 ///
 /// `assembled` is the assembled graph's authored/transient identity
 /// ([`assembled_authored_identity`]). Once the content key matches, the seed DB
-/// must ALSO represent the assembled authored/transient rows: the win-C splice
+/// must ALSO represent the assembled authored/transient rows: the splice
 /// writes no authored row, so a same-content seed that lacks those rows would
 /// publish a DB that cannot answer like a full rebuild. When the seed's own
 /// digest ([`seed_authored_identity`]) differs, the seed is refused with
@@ -139,10 +143,10 @@ pub fn seed_checked(previous: &Path, expected: Option<&str>, assembled: &str) ->
     seed(previous)
 }
 
-/// The pure content-key equivalence the seed guard applies (task-10): the seed
+/// The pure content-key equivalence the seed guard applies: the seed
 /// is current iff BOTH sides carry a key and they are equal. A missing key on
 /// either side is never equivalent — a seed DB or a shared record written before
-/// the phase-01 content key cannot be verified as the same tree, so the caller
+/// the content key cannot be verified as the same tree, so the caller
 /// runs the full load (the correctness reference) rather than publish a
 /// divergence. No filesystem, no database.
 pub fn seed_key_matches(seed: Option<&str>, expected: Option<&str>) -> bool {
@@ -157,7 +161,7 @@ pub fn seed_key_matches(seed: Option<&str>, expected: Option<&str>) -> bool {
 /// equivalence guard ([`seed_checked`]) compares against a seed DB's own
 /// authored/transient set.
 ///
-/// The win-C splice writes no authored/transient row (it applies only the code
+/// The splice writes no authored/transient row (it applies only the code
 /// delta), so a spec-only change-set would publish a DB that cannot answer like
 /// a full rebuild. The caller threads this digest — and a seed DB digest
 /// computed the same way (`seed_authored_identity`) — into the guard; an
@@ -509,13 +513,13 @@ fn snapshot_code_kind(label: &str) -> Option<NodeKind> {
 /// `seed_authored_identity(seed) == assembled_authored_identity(graph)` iff the
 /// seed DB already represents the assembled graph's authored/transient rows —
 /// the equivalence the seed guard ([`seed_checked`]) requires before letting the
-/// code-only win-C splice publish a DB that must answer like a full rebuild.
+/// code-only splice publish a DB that must answer like a full rebuild.
 ///
 /// Pure of side effects on the DB (read-only; no writes and no schema changes)
 /// and never panics: a missing, locked, or corrupt DB — or one missing a table —
 /// is returned as an `Err`.
 pub fn seed_authored_identity(previous: &Path) -> anyhow::Result<String> {
-    let db = Database::new(previous, SystemConfig::default().read_only(true))?;
+    let db = Database::new(previous, system_config(true)?)?;
     let conn = Connection::new(&db)?;
 
     // Every authored/transient node table and its columns in `create_schema`
@@ -744,11 +748,12 @@ pub fn tree_authored_identity(apg_root: &Path) -> anyhow::Result<String> {
 /// invalidation. No temp file is created on this path.
 ///
 /// This is the shared schema-shape question: the splice seed asks it for
-/// eligibility, and scan freshness and session recovery ask the same one
+/// eligibility, and scan freshness and crash recovery ask the same one
 /// comparison rather than probing the previous database a second time.
 pub(crate) fn validate_compatible(previous: &Path) -> Result<(), SeedFallback> {
-    let db = Database::new(previous, SystemConfig::default().read_only(true))
-        .map_err(|e| SeedFallback::Unreadable(e.to_string()))?;
+    let config = system_config(true).map_err(|e| SeedFallback::Unreadable(e.to_string()))?;
+    let db =
+        Database::new(previous, config).map_err(|e| SeedFallback::Unreadable(e.to_string()))?;
     let conn = Connection::new(&db).map_err(|e| SeedFallback::Unreadable(e.to_string()))?;
     let actual = extract_schema(&conn).map_err(|e| SeedFallback::Unreadable(e.to_string()))?;
     let expected = expected_schema()
@@ -786,15 +791,44 @@ pub struct TableShape {
 /// engine's internal table ordering never affects the comparison.
 pub type SchemaFingerprint = BTreeMap<String, TableShape>;
 
+/// The process-wide [`expected_schema`] cache: the fingerprint is deterministic
+/// for a given binary, so every `validate_compatible` call in the process (and
+/// every fixture that asks the same question) shares one derivation.
+static EXPECTED_SCHEMA: OnceLock<SchemaFingerprint> = OnceLock::new();
+
+/// Runs `build` at most once per process against `cell`, cloning the cached
+/// value for every call after the first. An errored build leaves `cell` unset —
+/// the failure is returned to this caller but never cached, so the next call
+/// runs `build` again and reports it again.
+pub(crate) fn cached_fingerprint(
+    cell: &OnceLock<SchemaFingerprint>,
+    build: impl FnOnce() -> anyhow::Result<SchemaFingerprint>,
+) -> anyhow::Result<SchemaFingerprint> {
+    if let Some(fingerprint) = cell.get() {
+        return Ok(fingerprint.clone());
+    }
+    let built = build()?;
+    // A concurrent builder may have won the race; the fingerprint is
+    // deterministic, so whichever value landed is correct.
+    let _ = cell.set(built);
+    Ok(cell
+        .get()
+        .expect("the fingerprint cell is populated above")
+        .clone())
+}
+
 /// This binary's expected schema fingerprint: run its own `create_schema`
-/// against a throwaway in-memory DB and introspect it. Deriving the expectation
-/// from the very DDL the full load uses makes the check self-maintaining — a
-/// schema change can never leave a stale expectation behind.
+/// against a throwaway in-memory DB and introspect it, once per process.
+/// Deriving the expectation from the very DDL the full load uses makes the
+/// check self-maintaining — a schema change can never leave a stale expectation
+/// behind.
 fn expected_schema() -> anyhow::Result<SchemaFingerprint> {
-    let db = Database::in_memory(SystemConfig::default())?;
-    let conn = Connection::new(&db)?;
-    load::create_schema(&conn)?;
-    extract_schema(&conn)
+    cached_fingerprint(&EXPECTED_SCHEMA, || {
+        let db = Database::in_memory(system_config(false)?)?;
+        let conn = Connection::new(&db)?;
+        load::create_schema(&conn)?;
+        extract_schema(&conn)
+    })
 }
 
 /// Reads the whole structural fingerprint of the open DB: every table's name,
@@ -933,7 +967,7 @@ pub(super) fn cypher_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
-/// The temp sibling of `target`, in the SAME directory as `target` so task-3's
+/// The temp sibling of `target`, in the SAME directory as `target` so the
 /// publish is an atomic, same-filesystem `rename`.
 fn temp_sibling(target: &Path) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -953,29 +987,30 @@ fn temp_sibling(target: &Path) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 /// A seeded working DB: the whole-file copy of the previous DB, open and ready
-/// for task-2's DML delta.
+/// for the DML delta.
 pub struct SeededDb {
-    /// The open copy. Task-2 opens a [`Connection`] on it and applies the delta.
+    /// The open copy. The delta application opens a [`Connection`] on it and
+    /// applies the delta.
     ///
-    /// This handle must be DROPPED before task-3 renames `temp_path` over
+    /// This handle must be DROPPED before the publish renames `temp_path` over
     /// `target_path`: a live handle keeps the old inode open, so the rename
     /// would swap the directory entry without the open handle writing to the
     /// published file.
     pub db: Database,
-    /// The temp sibling holding the copy; task-3 renames it over `target_path`.
+    /// The temp sibling holding the copy; the publish renames it over `target_path`.
     pub temp_path: PathBuf,
     /// The previous `db.lbug` the copy was seeded from, and the rename target.
     pub target_path: PathBuf,
 }
 
 impl SeededDb {
-    /// A fresh connection to the seeded copy — task-2's DML surface.
+    /// A fresh connection to the seeded copy — the delta's DML surface.
     pub fn conn(&self) -> anyhow::Result<Connection<'_>> {
         Ok(Connection::new(&self.db)?)
     }
 
     /// Removes the temp copy — the abandon path when the splice is dropped
-    /// before the task-3 publish (e.g. a delta-application failure falls back to
+    /// before the publish (e.g. a delta-application failure falls back to
     /// the full load). A missing temp is not an error.
     pub fn discard(&self) -> std::io::Result<()> {
         match std::fs::remove_file(&self.temp_path) {
@@ -1004,11 +1039,11 @@ pub enum SeedFallback {
     /// in between, so the shared manifest no longer describes this LOCAL DB.
     /// Seeding it and applying the delta would publish a DB that is not a full
     /// rebuild, so the caller runs the full load. Carries the seed's recorded
-    /// content-identity key and the expected (shared) one (feedback-101).
+    /// content-identity key and the expected (shared) one.
     StaleSeed { seed: String, recorded: String },
     /// The previous DB was built from the same tree content the delta was
     /// derived from, but its **authored/transient rows** are not the assembled
-    /// graph's — the win-C splice writes no authored/transient row, so seeding
+    /// graph's — the splice writes no authored/transient row, so seeding
     /// it would publish a DB that cannot answer like a full rebuild.
     /// Distinct from [`StaleSeed`](Self::StaleSeed), which is a content-key /
     /// worktree drift: this is the assembled identity's authored/transient
@@ -1048,7 +1083,7 @@ impl SeedFallback {
 /// The seed half's decision: splice from the seeded copy, or fall back to the
 /// existing full load.
 pub enum SeedDecision {
-    /// The previous DB was copied, opened, and is ready for task-2's delta.
+    /// The previous DB was copied, opened, and is ready for the delta application.
     Seed(SeededDb),
     /// The seed was invalidated — run the existing full load.
     FullLoad(SeedFallback),

@@ -2,7 +2,7 @@
   "layer": "domain",
   "type": "service",
   "name": "feedback-lifecycle",
-  "body": "The lifecycle carrying one review item from attachment through the writer's claim and the coordinator's action to the reviewer's terminal decision, reached even when the reviewed target is absent.",
+  "body": "The lifecycle carrying one review item from attachment through the writer's claim and the coordinator's action to the reviewer's terminal decision, and ending it when its reviewed target leaves the model.",
   "properties": {},
   "out": [
     {
@@ -12,22 +12,17 @@
     },
     {
       "kind": "driven-by",
-      "target": "requirements.requirement.feedback-persists-across-target-loss",
-      "properties": {}
-    },
-    {
-      "kind": "driven-by",
-      "target": "requirements.requirement.feedback-survives-target-removal",
-      "properties": {}
-    },
-    {
-      "kind": "driven-by",
-      "target": "requirements.requirement.node-rm-warns-on-outstanding-feedback",
+      "target": "requirements.requirement.read-only-verdicts-open-the-database-read-only",
       "properties": {}
     },
     {
       "kind": "driven-by",
       "target": "requirements.requirement.review-list-shows-orphaned-feedback",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.review-missing-target-names-searched-context",
       "properties": {}
     },
     {
@@ -52,7 +47,37 @@
     },
     {
       "kind": "driven-by",
-      "target": "requirements.requirement.review-missing-target-names-searched-context",
+      "target": "requirements.requirement.scan-prunes-only-a-departed-target",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.feedback-follows-its-target",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.target-removal-deletes-its-feedback",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.plan-add-refuses-only-on-a-plan-record",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.plan-rm-leaves-a-clean-store",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.restricted-scan-keeps-every-item",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "target": "requirements.requirement.rename-prunes-feedback-on-the-old-fqn",
       "properties": {}
     }
   ],
@@ -84,12 +109,12 @@
     },
     {
       "kind": "realises",
-      "source": "solution.component.review-record-retention",
+      "source": "solution.component.verify-feedback-stage",
       "properties": {}
     },
     {
       "kind": "realises",
-      "source": "solution.component.verify-feedback-stage",
+      "source": "solution.component.review-record-lifecycle",
       "properties": {}
     }
   ]

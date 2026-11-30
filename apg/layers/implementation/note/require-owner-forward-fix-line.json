@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "require-owner-forward-fix-line",
+  "body": "require_owner's ownerless fix line names `apg project claim`, implemented by project_claim, and owner matching is exact string equality on session ids; session identity needs normalisation only if ids ever vary.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.registry.require_owner",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

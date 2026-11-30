@@ -1,12 +1,11 @@
-//! Relocated e2e tests for the root crate (from `src/lib.rs`'s inline
-//! `#[cfg(test)] mod tests`). Real I/O only; every test is `#[ignore]`d
+//! E2E tests for the root crate. Real I/O only; every test is `#[ignore]`d
 //! and runs through `cargo test-e2e`.
 
 mod common;
 
-use apg::testutil::with_cwd;
+use apg::testutil::{fixture_db_config, with_cwd};
 use apg::*;
-use lbug::{Connection, Database, SystemConfig};
+use lbug::{Connection, Database};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,7 +14,7 @@ use std::process::Command;
 /// the `[package] version` line on every release: the assertions below fail
 /// on any drift (manifest/lockfile/compiled constant ahead of or behind the
 /// advertised release), so a bump commit cannot silently skip it.
-const RELEASE_VERSION: &str = "0.29.2";
+const RELEASE_VERSION: &str = "0.32.0";
 
 /// The `version = "..."` declared directly under a Cargo.toml `[package]`
 /// header.
@@ -266,6 +265,28 @@ fn winb_graph(
     (nodes, edges, unresolved)
 }
 
+/// The shared redb fact store's root: one database per repository.
+fn shared_store_root(repo: &std::path::Path) -> std::path::PathBuf {
+    repo.join(".git/apg")
+}
+
+/// Force the next scan onto a cold path: discard the redb store (+sidecars)
+/// and the transitional JSON records beside it, plus any pre-cutover `facts/`.
+fn clear_shared_fact_store(repo: &std::path::Path) {
+    let root = shared_store_root(repo);
+    for name in [
+        "facts.db",
+        "facts.db-wal",
+        "facts.db-shm",
+        "manifest.json",
+        "scan.json",
+    ] {
+        let _ = std::fs::remove_file(root.join(name));
+    }
+    let _ = std::fs::remove_dir_all(root.join("index"));
+    let _ = std::fs::remove_dir_all(root.join("facts"));
+}
+
 // -----------------------------------------------------------------------
 // Scan-database readers (the retired `graph.jsonl` export helpers).
 // Non-#[test] helpers, so they live at the `mod tests` root.
@@ -275,7 +296,7 @@ fn winb_graph(
 /// returns the raw rows (column order preserved, names discarded).
 fn db_query(repo_dir: &Path, query: &str) -> Vec<Vec<String>> {
     let path = repo_dir.join("apg/.trans/db.lbug");
-    let db = Database::new(&path, SystemConfig::default().read_only(true))
+    let db = Database::new(&path, fixture_db_config().read_only(true))
         .unwrap_or_else(|_| panic!("open {}", path.display()));
     let conn = Connection::new(&db).unwrap();
     let (_, rows) = splice::query_rows(&conn, query)
@@ -456,8 +477,8 @@ fn under_component(root: &Path, path: &str, name: &str) -> bool {
         .any(|c| matches!(c, std::path::Component::Normal(s) if s == name))
 }
 
-/// P9 roots a module/symbol FQN under a `<lang>.` segment; strip that root
-/// so an assertion holds both pre-rooting (bare) and post-rooting. Module
+/// Module and symbol FQNs are rooted under a `<lang>.` segment; strip that
+/// root so an assertion holds on the bare identity as well. Module
 /// identities here are `apg` / `apg-rustfrontend` (no dot), their symbols
 /// `apg.X` / `apg-rustfrontend.X`.
 fn strip_lang_root(fqn: &str) -> String {
@@ -602,8 +623,8 @@ fn md_scratch(tag: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) 
     (base, repo_dir, home)
 }
 
-/// The phase-07 Markdown acceptance fixture: a mixed Go + Markdown repo
-/// carrying every pinned AC shape — nested duplicate headings, a sibling
+/// The Markdown acceptance fixture: a mixed Go + Markdown repo carrying
+/// every pinned acceptance shape — nested duplicate headings, a sibling
 /// after a deeper heading (nearest preceding lower-level parent), a
 /// heading-less document, same-stem `README.md`/`README.markdown` in one
 /// directory, same-stem files in different directories, a subdirectory
@@ -636,16 +657,16 @@ fn md_mixed_fixture() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// Builds a real on-disk DB at `path` through the same
-/// `create_schema + copy_from` full load the scan path uses, so the dispatch
-/// under test sees a genuine previous database.
+/// Builds a real on-disk DB at `path`: the schema comes from the process
+/// [`apg::testutil::schema_db_at`] template, and the real `build_load_files +
+/// copy_from` leg then loads the rows, so the dispatch under test sees a
+/// genuine previous database.
 fn win_c_build_db(path: &Path, graph: &graph::Graph) {
     let ldir = path.parent().unwrap().join("load");
     std::fs::create_dir_all(&ldir).unwrap();
     load::build_load_files(graph, &ldir).unwrap();
-    let db = Database::new(path, SystemConfig::default()).unwrap();
+    let db = apg::testutil::schema_db_at(path);
     let conn = Connection::new(&db).unwrap();
-    load::create_schema(&conn).unwrap();
     load::copy_from(&conn, &ldir).unwrap();
     drop(conn);
     drop(db);
@@ -698,8 +719,8 @@ fn win_c_fixture(abs_file: &str, scan_sha: &str) -> graph::Graph {
     g
 }
 
-/// The incremental `PipelineInput` the dispatch fixtures pass: the win-B
-/// reuse plan (the eligibility marker) plus the phase-2 target set. `warm`
+/// The incremental `PipelineInput` the dispatch fixtures pass: the reuse
+/// plan (the eligibility marker) plus the incremental target set. `warm`
 /// stays false (this drives the incremental splice path) and `previous` is the
 /// empty snapshot — the fixture carries no captured previous-scan universe.
 fn win_c_input(base: &Path, scan_root: &Path, targets_rel: &[&str]) -> incremental::PipelineInput {
@@ -791,13 +812,16 @@ fn java_run(
         .output()
 }
 
-/// The shared `<git-common-dir>/apg/facts` store for a scratch repo.
+/// The per-worktree toolchain cache root (`<checkout>/apg/.trans/cache`) for a
+/// scratch repo — where the Go, Java and TypeScript frontends keep their own
+/// native build caches. Deliberately NOT the shared fact store
+/// (`.git/apg/facts.db`).
 fn java_store(repo_dir: &Path) -> PathBuf {
-    repo_dir.join(".git/apg/facts")
+    repo_dir.join("apg/.trans/cache")
 }
 
 /// The enumerated per-rel-type oracle: rel type -> row count for the four Java
-/// rel types the task names (`Calls`/`Uses`/`UnresolvedCall`/`UnresolvedUse`,
+/// rel types the oracle enumerates (`Calls`/`Uses`/`UnresolvedCall`/`UnresolvedUse`,
 /// i.e. wire `calls`/`uses`/`unresolved_call`/`unresolved_use`). Every type is
 /// present with `0` when it has no rows, so a dropped rel type is a divergence
 /// rather than an absent key.
@@ -815,8 +839,8 @@ fn java_rel_counts(repo_dir: &Path) -> std::collections::BTreeMap<String, usize>
     counts
 }
 
-/// The `UnresolvedTarget` set by FQN -> category (the task's oracle: the set
-/// must be EQUAL by FQN *with* categories, not by FQN alone).
+/// The `UnresolvedTarget` set by FQN -> category (the oracle: the set must
+/// be EQUAL by FQN *with* categories, not by FQN alone).
 fn java_unresolved(repo_dir: &Path) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
     for (fqn, cat) in db_unresolved(&db_records(repo_dir)) {
@@ -828,9 +852,9 @@ fn java_unresolved(repo_dir: &Path) -> std::collections::BTreeMap<String, String
 }
 
 /// The `(from, to)` endpoints of one edge kind in the database
-/// (`calls`/`uses`/…) — the positive half of the task-23 extension, where
-/// the re-emitted file's references into the TARGET package must appear as
-/// their real resolved FQNs (never a bare simple name or an error symbol).
+/// (`calls`/`uses`/…) — the positive half of the targeted-scan contract,
+/// where the re-emitted file's references into the TARGET package must appear
+/// as their real resolved FQNs (never a bare simple name or an error symbol).
 fn java_edges(repo_dir: &Path, kind: &str) -> std::collections::BTreeSet<(String, String)> {
     db_records(repo_dir)
         .iter()
@@ -862,29 +886,18 @@ fn java_project_class_simple_names(repo_dir: &Path) -> std::collections::BTreeSe
         .collect()
 }
 
-/// True when the shared store holds a Java CLASS-cache artifact — the
-/// `<cache-dir>/java/<cache-key>/surface.tsv` (or `classes/` dir) the
-/// targeted path consumes. The `<cache-dir>/java/<cache-key>/` directory
-/// itself is ALSO the FactStore's per-language fact-unit bucket, so its mere
-/// existence is not a class-cache artifact.
+/// True when the per-worktree toolchain cache holds a Java CLASS-cache
+/// artifact — the keyless `<cache-dir>/java/{surface.tsv,classes}` the
+/// targeted path consumes.
 fn java_class_cache_seeded(store: &Path) -> bool {
     let java = store.join("java");
-    let Ok(keys) = std::fs::read_dir(&java) else {
-        return false;
-    };
-    for k in keys.flatten() {
-        let d = k.path();
-        if d.join("surface.tsv").exists() || d.join("classes").is_dir() {
-            return true;
-        }
-    }
-    false
+    java.join("surface.tsv").exists() || java.join("classes").is_dir()
 }
 
 /// Recursively collects every Java class-cache artifact (`surface.tsv` file
-/// or `classes/` directory) under `root`. The task-25 no-hand-off control
-/// uses it to catch a fabricated/defaulted cache path ANYWHERE in the
-/// scratch tree, not merely under the shared store.
+/// or `classes/` directory) under `root`. The no-hand-off control uses it to
+/// catch a fabricated/defaulted cache path ANYWHERE in the scratch tree, not
+/// merely under the per-worktree cache root.
 fn collect_class_cache_artifacts(root: &Path, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -916,22 +929,16 @@ fn java_unchanged_package_compiles(log: &str) -> Option<usize> {
     None
 }
 
-/// The number of `.class` files anywhere under the shared store's Java class
-/// caches (`<store>/java/<cache-key>/classes`). The task-23 nested-root
-/// fixture carries a source javac cannot compile (`pkg.a.Broken`), so the
+/// The number of `.class` files under the per-worktree Java class cache
+/// (`<store>/java/classes`). The nested-root fixture carries a source javac
+/// cannot compile (`pkg.a.Broken`), so the
 /// compile batch cannot emit bytecode and the count is ZERO — the positive
 /// proof that the targeted scan's exact facts came from the corrected
 /// `-sourcepath` (the actual source roots), NOT from a bytecode cache. A
 /// non-zero count would mean the fixture could pass vacuously via the
 /// classpath, so the test asserts this observable.
 fn java_class_file_count(store: &Path) -> usize {
-    let java = store.join("java");
-    let Ok(keys) = std::fs::read_dir(&java) else {
-        return 0;
-    };
-    keys.flatten()
-        .map(|k| count_class_files(&k.path().join("classes")))
-        .sum()
+    count_class_files(&store.join("java/classes"))
 }
 
 /// Recursively counts `.class` files under a class dir.
@@ -951,39 +958,37 @@ fn count_class_files(dir: &Path) -> usize {
     n
 }
 
-/// The task-23 Java fixture (EXTENDED, feedback-134; nested-root corrected
-/// per phase-04 task-23): a changed package (`pkg.b`) whose type is
+/// The Java targeted-scan fixture: a changed package (`pkg.b`) whose type is
 /// referenced from an unchanged package (`pkg.c`) and which itself calls
 /// into an unchanged package (`pkg.a`) — the cross-package resolution shape
-/// note-87's divergence class exercised on jgrapht (resolved -> unresolved
-/// when the context is incomplete).
+/// the divergence class exercised on jgrapht (resolved -> unresolved when
+/// the context is incomplete).
 ///
 /// FIXTURE ROOT (REQUIRED): every source sits under a MAVEN-LIKE NESTED
 /// SOURCE ROOT — `proj/src/main/java/pkg/...` under the scan root — so the
 /// scan root is NOT a valid package root, exactly like jgrapht's Maven
 /// multi-module layout (`<root>/jgrapht-core/src/main/java/org/jgrapht/…`).
-/// This is what makes the pre-fix `-sourcepath <scan root>` silently
-/// INEFFECTIVE: javac looks for `<scan root>/pkg/a/A.java`, which does not
-/// exist, so a reference into a non-target package degrades to a javac
-/// error symbol. A fixture with `pkg/a/A.java` DIRECTLY under the scan root
-/// does NOT reproduce the divergence (the scan root WAS a valid package
-/// root there) and is exactly the wrong assumption the committed frontend
-/// fixture encoded before task-15's smallest falsifiable experiment.
+/// This is what makes a `-sourcepath <scan root>` silently INEFFECTIVE:
+/// javac looks for `<scan root>/pkg/a/A.java`, which does not exist, so a
+/// reference into a non-target package degrades to a javac error symbol. A
+/// fixture with `pkg/a/A.java` DIRECTLY under the scan root does NOT
+/// reproduce the divergence (the scan root WAS a valid package root there)
+/// and is exactly the wrong assumption an earlier frontend fixture encoded.
 ///
 /// On top of the nested root, the fixture carries:
 ///
 /// (a) `pkg.b.Target` — a TARGET-package declaration, declared in the
 ///     re-emitted package and referenced from the re-emitted `pkg.b.B` — so
 ///     the complete project-class index must cover the TARGET declarations
-///     too, not the unchanged-package surface alone (task-15/-35);
+///     too, not the unchanged-package surface alone;
 /// (b) `pkg.a.Broken` — a source javac cannot compile (it names the absent
 ///     package `missing`), dropped by `compileAndCollect`'s single-file
 ///     catch; its declarations must still contribute to the surface/class
 ///     dir, and (with the batch unable to emit bytecode) the class dir it
 ///     leaves behind is incomplete — the degraded-context shape the
 ///     frontend-level fixture (`CallGraphBuilderTest
-///     .writeIncompleteContextFixture`) demonstrates as pre-fix FAIL /
-///     post-fix PASS; and
+///     .writeIncompleteContextFixture`) demonstrates as FAIL under an
+///     incomplete context and PASS with the corrected one; and
 /// (c) the NON-TARGET `pkg.a` (and `pkg.c`) packages the target package
 ///     references, in the nested-root layout, so the missing non-target
 ///     resolution context actually bites.
@@ -1024,10 +1029,10 @@ fn java_edge_exactness_fixture() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// The task-25 fixture: a small target package (`pkg.target`) with several
-/// UNCHANGED packages around it, so a first targeted scan that still has to
-/// rebuild the class cache compiles a large fraction of the fixture (the
-/// pre-fix `compiling N unchanged-package file(s)` failure).
+/// The first-targeted-scan fixture: a small target package (`pkg.target`)
+/// with several UNCHANGED packages around it, so a first targeted scan that
+/// still has to rebuild the class cache compiles a large fraction of the
+/// fixture (the `compiling N unchanged-package file(s)` failure it catches).
 fn java_seeding_fixture() -> Vec<(&'static str, &'static str)> {
     vec![
         (
@@ -1070,8 +1075,8 @@ fn java_seeding_fixture() -> Vec<(&'static str, &'static str)> {
 // -----------------------------------------------------------------------
 
 /// The staged unified JS/TS frontend artifact the candidate runs
-/// (`<profile>/frontends/tsfrontend/scanner.mjs` — the BUILT output staged
-/// by task-3). Fails loudly naming the build when absent.
+/// (`<profile>/frontends/tsfrontend/scanner.mjs` — the BUILT output).
+/// Fails loudly naming the build when absent.
 fn ts_frontend_artifact() -> PathBuf {
     let apg = apg::testutil::apg_bin();
     let p = apg
@@ -1245,8 +1250,8 @@ fn db_file_ending(records: &[serde_json::Value], suffix: &str) -> Option<String>
         .find(|f| f.ends_with(suffix) || f.ends_with(bare))
 }
 
-/// Phase-06 task-12 fixture: a JS-only package with all four accepted JS
-/// extensions plus a `node_modules` dependency tree that must be skipped.
+/// A JS-only fixture package: all four accepted JS extensions plus a
+/// `node_modules` dependency tree that must be skipped.
 fn js_only_fixture() -> Vec<(&'static str, &'static str)> {
     vec![
         (
@@ -1272,7 +1277,7 @@ fn js_only_fixture() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// Phase-06 task-13 fixture: a mixed JS/TS package scanned ONCE under `ts`.
+/// A mixed JS/TS fixture package scanned ONCE under `ts`.
 /// Direction A: a `.js` file imports a `.ts` definition. Direction B: a
 /// `.ts` file imports a `.js` definition. Plus `package.json`
 /// `main`/`exports` self-name resolution, a JS workspace package resolved by
@@ -1319,8 +1324,8 @@ fn mixed_js_ts_fixture() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// Phase-06 task-14 fixture: dynamic `require(expr)` and computed access
-/// only — the never-fabricate rule for untyped JavaScript.
+/// A dynamic-JS fixture: `require(expr)` and computed access only — the
+/// never-fabricate rule for untyped JavaScript.
 fn dynamic_js_fixture() -> Vec<(&'static str, &'static str)> {
     vec![(
         "dynamic.js",
@@ -1328,8 +1333,8 @@ fn dynamic_js_fixture() -> Vec<(&'static str, &'static str)> {
     )]
 }
 
-/// Phase-06 task-15 fixture: a COPY of the whole ported `src/tslib` source
-/// set — `scanner.ts` and its `.mjs` sidecars plus its `package.json`
+/// A self-scan fixture: a COPY of the whole ported `src/tslib` source set —
+/// `scanner.ts` and its `.mjs` sidecars plus its `package.json`
 /// (`name: apg-tsfrontend`), skipping `node_modules` and every non-source
 /// file — as the scan target. Reading the real repo source is why this is
 /// e2e.
@@ -1475,9 +1480,9 @@ fn py_incremental_scratch(tag: &str, files: &[(&str, &str)]) -> (PathBuf, PathBu
     (base, repo_dir)
 }
 
-/// P9 roots a module/symbol FQN under a `<lang>.` segment; strip a leading
-/// Python root (`py.`/`python.`) so a module IDENTITY assertion holds both
-/// pre-rooting (bare `pkg`) and post-rooting (`py.pkg`). Only the Python
+/// Module and symbol FQNs are rooted under a `<lang>.` segment; strip a
+/// leading Python root (`py.`/`python.`) so a module IDENTITY assertion
+/// holds on the bare `pkg` and the rooted `py.pkg` alike. Only the Python
 /// fixtures (modules `pkg`/`pkg.sub`/`foo`/`bar`) are passed through it, so
 /// a real module named after a language token is never rewritten.
 fn strip_lang_prefix(fqn: &str) -> String {
@@ -1506,7 +1511,7 @@ fn write_py_config(repo_dir: &Path) {
         .unwrap();
 }
 
-/// Phase-08 task-17 fixture: a Python repo carrying the pinned acceptance
+/// A Python acceptance fixture: a repo carrying the pinned acceptance
 /// shapes — a package + sub-package, distinct-stem flat modules, a `.pyi`
 /// stub, a `*_test.py`, a `third_party/` file, a `site-packages/` tree
 /// (must yield NO code node) and a `.pyx` (never scanned).
@@ -1531,7 +1536,7 @@ fn py_acceptance_fixture() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// Phase-08 task-18 fixture: cross-file calls/uses, a project-class
+/// A Python resolution fixture: cross-file calls/uses, a project-class
 /// constructor call, a stdlib reference (`os.getcwd`), a hand-built `.venv`
 /// dependency (markers + stub site-packages, no interpreter) and in-root
 /// dynamic/unbound references (a call through a module-level callable alias
@@ -1582,7 +1587,7 @@ fn py_resolution_fixture() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// Phase-08 task-19 fixture: `pkg.a` calls `pkg.b.helper` — the unchanged,
+/// An incremental fixture: `pkg.a` calls `pkg.b.helper` — the unchanged,
 /// un-emitted target of the targeted re-scan scenario.
 fn py_incremental_fixture() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -1597,7 +1602,7 @@ fn py_incremental_fixture() -> Vec<(&'static str, &'static str)> {
 
 /// True when the database carries a resolve-only edge `from --kind--> to`,
 /// ROOTING-AGNOSTICALLY (a leading `py.`/`python.` root is normalised away
-/// on both endpoints, so the assertion holds pre- and post-P9).
+/// on both endpoints, so the assertion holds with or without the root).
 fn has_edge_between(records: &[serde_json::Value], kind: &str, from: &str, to: &str) -> bool {
     records.iter().any(|r| {
         r.get("type").and_then(|t| t.as_str()) == Some(kind)
@@ -1618,14 +1623,12 @@ fn has_edge_between(records: &[serde_json::Value], kind: &str, from: &str, to: &
 mod e2e {
     use super::*;
 
-    /// Phase-09 task-41 (COORDINATOR RE-SCOPE: the scratch-repo / in-place
-    /// drift oracle is dropped). An in-process test asserts the
-    /// implemented-by migration invariant through the ACTUAL rooting code:
-    /// every bare migration source FQN the phase re-points renders as its
-    /// rooted destination, so no authored `implemented-by` target can remain
-    /// un-rooted. `ingest` spools to a temp file, so this is e2e by the tier
-    /// law and is `#[ignore]`d. It reads NO `apg/layers` node files and no
-    /// `db.lbug`.
+    /// The implemented-by migration invariant through the ACTUAL rooting
+    /// code: every bare migration source FQN the migration re-points renders
+    /// as its rooted destination, so no authored `implemented-by` target can
+    /// remain un-rooted. `ingest` spools to a temp file, so this is e2e by
+    /// the tier law and is `#[ignore]`d. It reads NO `apg/layers` node files
+    /// and no `db.lbug`.
     #[test]
     #[ignore = "e2e tier: real I/O (temp spool dir); run via cargo test-e2e"]
     fn rooting_renders_every_implemented_by_migration_target() {
@@ -1709,8 +1712,8 @@ mod e2e {
             ),
             (
                 "rust",
-                "apg.session.Coordinator.start",
-                "rust.apg.session.Coordinator.start",
+                "apg.session.Session.open",
+                "rust.apg.session.Session.open",
             ),
         ];
         let function = |id: &str, parent: &str, name: &str| apg::schema::Record::Function {
@@ -1759,7 +1762,7 @@ mod e2e {
         }
     }
 
-    /// Phase-06 task-11: `auto_detect_languages` — a JS-only tree detects
+    /// `auto_detect_languages` — a JS-only tree detects
     /// `js`; a tree with `.ts` plus incidental `.js` detects `ts` ONCE (js
     /// suppressed, never js+ts as two frontends); a `node_modules`-only
     /// JavaScript tree never triggers `js` (the walk skips dependency dirs).
@@ -1846,7 +1849,8 @@ mod e2e {
         let ldir = dir.join(specs::TRANS).join("load");
         std::fs::create_dir_all(&ldir).unwrap();
         load::build_load_files(&graph, &ldir).unwrap();
-        let db = Database::new(dir.join(specs::TRANS).join("db.lbug"), Default::default()).unwrap();
+        let db =
+            Database::new(dir.join(specs::TRANS).join("db.lbug"), fixture_db_config()).unwrap();
         let conn = Connection::new(&db).unwrap();
         load::create_schema(&conn).unwrap();
         load::copy_from(&conn, &ldir).unwrap();
@@ -1864,13 +1868,89 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Phase-05 task-4 (E2E): on the MAIN checkout `apg query` — plain CSV and
-    /// `--json` — serves the transient Plan/PlanPhase/Task/Feedback projections
-    /// the `apg_plan` / `apg_plan_phases` / `apg_plan_tasks` readers run (plus
-    /// the Satisfies/Reviews/Gates joins those readers use), so main's own
-    /// branch-local `.trans` store is readable, not refused. The task is the
-    /// edge model: a title+status record whose assignment and operation are
-    /// edges joining a real Agent and Struct node, never the retired
+    /// The oracle for the schema-template routing. The process template
+    /// (`testutil::schema_template_db`) that every
+    /// `touch_db`/`schema_db_at` fixture copies must carry exactly the schema a
+    /// **freshly** `load::create_schema`d file-backed database does — the real
+    /// init path — and so must a `touch_db` fixture built from it. Every table,
+    /// every column (name/type/primary key) and every rel connection is
+    /// compared, not a count; a failure names the differing table and prints
+    /// both shapes, whose `Debug` carries each column.
+    #[test]
+    #[ignore = "e2e tier: real I/O (db.lbug/fs/create_schema); run via cargo test-e2e"]
+    fn schema_template_matches_fresh_schema() {
+        // The reference: the real init path, `create_schema` on a fresh file.
+        let fresh = {
+            let dir = std::env::temp_dir().join(format!("apg-schema-fresh-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = Database::new(dir.join("db.lbug"), fixture_db_config()).unwrap();
+            let conn = Connection::new(&db).unwrap();
+            load::create_schema(&conn).unwrap();
+            let fingerprint = splice::extract_schema(&conn).unwrap();
+            drop(conn);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+            fingerprint
+        };
+
+        // The process template itself, opened read-only.
+        let template = {
+            let db = Database::new(
+                testutil::schema_template_db(),
+                fixture_db_config().read_only(true),
+            )
+            .unwrap();
+            let conn = Connection::new(&db).unwrap();
+            splice::extract_schema(&conn).unwrap()
+        };
+
+        // A `touch_db` fixture, which copies the template into place.
+        let fixture = {
+            let root =
+                std::env::temp_dir().join(format!("apg-schema-fixture-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            testutil::touch_db(&root);
+            let db = Database::new(
+                root.join(specs::TRANS).join("db.lbug"),
+                fixture_db_config().read_only(true),
+            )
+            .unwrap();
+            let conn = Connection::new(&db).unwrap();
+            let fingerprint = splice::extract_schema(&conn).unwrap();
+            drop(conn);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&root);
+            fingerprint
+        };
+
+        let compared = [
+            ("process schema template", &template),
+            ("touch_db fixture", &fixture),
+        ];
+        assert!(
+            !fresh.is_empty(),
+            "a fresh `create_schema` database must declare tables"
+        );
+        for (label, got) in compared {
+            for table in fresh.keys().chain(got.keys()).collect::<BTreeSet<_>>() {
+                let (actual, expected) = (got.get(table), fresh.get(table));
+                assert!(
+                    actual == expected,
+                    "{label}: table `{table}` differs from a fresh `create_schema` database\n  \
+                     got:   {actual:#?}\n  fresh: {expected:#?}"
+                );
+            }
+        }
+    }
+
+    /// On the MAIN checkout `apg query` — plain CSV and `--json` — serves the
+    /// transient Plan/PlanPhase/Task/Feedback projections the `apg_plan` /
+    /// `apg_plan_phases` / `apg_plan_tasks` readers run (plus the
+    /// Satisfies/Reviews/Gates joins those readers use), so main's own
+    /// branch-local `.trans` store is readable, not refused. The contract is
+    /// the edge model: a title+status record whose assignment and operation
+    /// are edges joining a real Agent and Struct node, never the retired
     /// kind/tier/verb/target properties.
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/spawned apg/db.lbug); run via cargo test-e2e"]
@@ -1886,7 +1966,7 @@ mod e2e {
         {
             let db = Database::new(
                 apg_root.join(specs::TRANS).join("db.lbug"),
-                Default::default(),
+                fixture_db_config(),
             )
             .unwrap();
             let conn = Connection::new(&db).unwrap();
@@ -2180,9 +2260,10 @@ mod e2e {
     }
 
     /// The suite install derives from SUITE_TOOLS: the new project/layers
-    /// tools (apg_node/apg_edge/apg_project/apg_session/apg_plan_verify) embed
-    /// and install, and the retired spec/invariant tools are gone from both the
-    /// embed list and the installed set (a stale file in the target is pruned).
+    /// tools (apg_node/apg_edge/apg_project/apg_plan_verify) embed and install,
+    /// the retired spec/invariant tools and the retired `apg_session` tool are
+    /// gone from both the embed list and the installed set (a stale file in the
+    /// target is pruned).
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn suite_installs_node_edge_project_tools_and_retires_spec_invariant() {
@@ -2228,7 +2309,6 @@ mod e2e {
             "apg_node.ts",
             "apg_edge.ts",
             "apg_project.ts",
-            "apg_session.ts",
             "apg_plan_verify.ts",
             "apg_rm.ts",
             "apg_mv.ts",
@@ -2250,6 +2330,8 @@ mod e2e {
             "apg_invariants.ts",
             "apg_invariant_add.ts",
             "apg_plan_apply.ts",
+            // The mandatory-session lifecycle is gone: no `apg_session` tool.
+            "apg_session.ts",
         ] {
             assert!(
                 !dir.join("plugins").join(name).exists(),
@@ -2262,7 +2344,6 @@ mod e2e {
             "apg_node.ts",
             "apg_edge.ts",
             "apg_project.ts",
-            "apg_session.ts",
             "apg_plan_verify.ts",
             "apg_rm.ts",
             "apg_mv.ts",
@@ -2276,6 +2357,10 @@ mod e2e {
                 && !names.contains(&"apg_spec_add.ts")
                 && !names.contains(&"apg_spec_requirements.ts"),
             "no retired apg_spec tools remain in SUITE_TOOLS"
+        );
+        assert!(
+            !names.contains(&"apg_session.ts"),
+            "the retired apg_session tool must not be embedded"
         );
         assert!(
             !names.contains(&"apg_invariants.ts") && !names.contains(&"apg_invariant_add.ts"),
@@ -2341,13 +2426,477 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A fresh `apg init` writes `~/.config/opencode/package.json` (the suite's
+    /// manifest beside the installed tools) with the binary's embedded
+    /// `@opencode/plugin` pin, so the installed plugin files' import resolves.
+    /// The isolated HOME starts with no manifest at all; the `bun install` the
+    /// fresh manifest triggers runs against a stub `bun` on the child PATH, so
+    /// the test never reaches the network.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/isolated HOME/spawned apg/fs writes); run via cargo test-e2e"]
+    #[cfg(unix)]
+    fn suite_install_writes_the_embedded_plugin_pin_into_a_fresh_manifest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("apg-plugin-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let home = base.join("home");
+        // No `~/.config/opencode/package.json` anywhere in HOME: the manifest
+        // this test asserts is the one `apg init` writes from scratch.
+        scratch_repo_init(&repo_dir);
+        std::fs::write(repo_dir.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        scratch_commit_all(&repo_dir, "init source");
+
+        // A stub `bun` ahead of the real PATH: the fresh manifest makes init
+        // spawn `bun install`, which must exit cleanly without the network.
+        let stub_bin = base.join("bin");
+        std::fs::create_dir_all(&stub_bin).unwrap();
+        let bun = stub_bin.join("bun");
+        std::fs::write(&bun, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            stub_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let out = testutil::ApgCommand::new(&["init", "."])
+            .cwd(&repo_dir)
+            .env("HOME", home.to_str().unwrap())
+            .env("PATH", &path)
+            .output();
+        assert!(
+            out.status.success(),
+            "apg init failed in {}: {}{}",
+            repo_dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let manifest = std::fs::read_to_string(home.join(".config/opencode/package.json"))
+            .expect("a fresh `apg init` writes ~/.config/opencode/package.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&manifest).expect("the installed package.json is valid JSON");
+        assert_eq!(
+            parsed["dependencies"]["@opencode/plugin"], "2.4.3",
+            "the fresh manifest pins the embedded @opencode/plugin version: {manifest}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A re-run of `apg init` against an isolated HOME that already holds a
+    /// `~/.config/opencode/package.json` merges the binary's embedded
+    /// `@opencode/plugin` pin into it: the previous pin is bumped to the
+    /// embedded version and every other dependency and top-level key survives
+    /// untouched. The seeded manifest's installed plugin version differs from
+    /// the pin, so init spawns `bun install`; the stub `bun` on the child PATH
+    /// keeps the test off the network.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/isolated HOME/spawned apg/fs writes); run via cargo test-e2e"]
+    #[cfg(unix)]
+    fn suite_install_refresh_bumps_the_plugin_pin_and_preserves_other_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("apg-plugin-pin-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let home = base.join("home");
+        scratch_repo_init(&repo_dir);
+        std::fs::write(repo_dir.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        scratch_commit_all(&repo_dir, "init source");
+
+        // A pre-existing user manifest pinning an older plugin version beside
+        // its own dependency and top-level keys.
+        let opencode_dir = home.join(".config/opencode");
+        std::fs::create_dir_all(&opencode_dir).unwrap();
+        std::fs::write(
+            opencode_dir.join("package.json"),
+            r#"{"name":"keep-me","private":true,"scripts":{"check":"keep"},"dependencies":{"@opencode/plugin":"2.0.29","left-pad":"1.0.0"}}"#,
+        )
+        .unwrap();
+
+        // A stub `bun` ahead of the real PATH: the manifest's pin differs from
+        // the (absent) installed plugin, so init spawns `bun install`, which
+        // must exit cleanly without the network.
+        let stub_bin = base.join("bin");
+        std::fs::create_dir_all(&stub_bin).unwrap();
+        let bun = stub_bin.join("bun");
+        std::fs::write(&bun, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            stub_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let out = testutil::ApgCommand::new(&["init", "."])
+            .cwd(&repo_dir)
+            .env("HOME", home.to_str().unwrap())
+            .env("PATH", &path)
+            .output();
+        assert!(
+            out.status.success(),
+            "apg init failed in {}: {}{}",
+            repo_dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let manifest =
+            std::fs::read_to_string(opencode_dir.join("package.json")).expect("the manifest");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&manifest).expect("the installed package.json is valid JSON");
+        assert_eq!(
+            parsed["dependencies"]["@opencode/plugin"], "2.4.3",
+            "the refresh bumps the plugin pin to the embedded version: {manifest}"
+        );
+        assert_eq!(
+            parsed["dependencies"]["left-pad"], "1.0.0",
+            "an unrelated dependency must be preserved: {manifest}"
+        );
+        assert_eq!(
+            parsed["name"], "keep-me",
+            "top-level keys must be preserved: {manifest}"
+        );
+        assert_eq!(
+            parsed["private"], true,
+            "top-level keys must be preserved: {manifest}"
+        );
+        assert_eq!(
+            parsed["scripts"]["check"], "keep",
+            "nested top-level keys must be preserved: {manifest}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An unparseable `~/.config/opencode/package.json` is left byte-identical:
+    /// init cannot merge the embedded `@opencode/plugin` pin into invalid JSON, so
+    /// it warns (naming the manifest) instead of overwriting the user's file.
+    /// The isolated HOME seeds `{not valid json`; init still succeeds, and the
+    /// stub `bun` on the child PATH keeps the run off the network.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/isolated HOME/spawned apg/fs writes); run via cargo test-e2e"]
+    #[cfg(unix)]
+    fn suite_install_leaves_an_unparseable_manifest_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("apg-plugin-pin-unparseable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let home = base.join("home");
+        scratch_repo_init(&repo_dir);
+        std::fs::write(repo_dir.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        scratch_commit_all(&repo_dir, "init source");
+
+        // A pre-existing user manifest that is not JSON at all: init must leave
+        // it untouched (never overwrite invalid content) and warn instead.
+        let opencode_dir = home.join(".config/opencode");
+        std::fs::create_dir_all(&opencode_dir).unwrap();
+        let manifest_path = opencode_dir.join("package.json");
+        std::fs::write(&manifest_path, b"{not valid json").unwrap();
+        let before = std::fs::read(&manifest_path).unwrap();
+
+        // A stub `bun` ahead of the real PATH: the absent installed plugin still
+        // triggers `bun install`, which must exit cleanly without the network.
+        let stub_bin = base.join("bin");
+        std::fs::create_dir_all(&stub_bin).unwrap();
+        let bun = stub_bin.join("bun");
+        std::fs::write(&bun, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            stub_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let out = testutil::ApgCommand::new(&["init", "."])
+            .cwd(&repo_dir)
+            .env("HOME", home.to_str().unwrap())
+            .env("PATH", &path)
+            .output();
+        assert!(
+            out.status.success(),
+            "apg init failed in {}: {}{}",
+            repo_dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let after = std::fs::read(&manifest_path).unwrap();
+        assert_eq!(
+            before,
+            after,
+            "an unparseable manifest must be left byte-identical: {}",
+            manifest_path.display()
+        );
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("warning:") && stderr.contains("is not valid JSON"),
+            "init must warn that the manifest is unparseable: {stderr}"
+        );
+        assert!(
+            stderr.contains(manifest_path.to_str().unwrap()),
+            "the warning must name the unparseable manifest: {stderr}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An unreadable `~/.config/opencode/package.json` is left byte-identical:
+    /// init cannot merge the embedded `@opencode/plugin` pin into a manifest it
+    /// cannot read, so it warns (naming the manifest and the read error) instead
+    /// of overwriting the user's file. The isolated HOME seeds valid JSON, then
+    /// drops it to mode `0o000` so the child's `read_to_string` fails with
+    /// `EACCES`; init still succeeds, and the stub `bun` on the child PATH keeps
+    /// the run off the network.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/isolated HOME/spawned apg/fs writes); run via cargo test-e2e"]
+    #[cfg(unix)]
+    fn suite_install_leaves_an_unreadable_manifest_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("apg-plugin-pin-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let home = base.join("home");
+        scratch_repo_init(&repo_dir);
+        std::fs::write(repo_dir.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        scratch_commit_all(&repo_dir, "init source");
+
+        // A pre-existing user manifest that is valid JSON but unreadable: init
+        // must leave it untouched (never overwrite content it could not read)
+        // and warn instead.
+        let opencode_dir = home.join(".config/opencode");
+        std::fs::create_dir_all(&opencode_dir).unwrap();
+        let manifest_path = opencode_dir.join("package.json");
+        std::fs::write(
+            &manifest_path,
+            r#"{"dependencies":{"@opencode/plugin":"2.0.29"}}"#,
+        )
+        .unwrap();
+        let before = std::fs::read(&manifest_path).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // A stub `bun` ahead of the real PATH: the absent installed plugin still
+        // triggers `bun install`, which must exit cleanly without the network.
+        let stub_bin = base.join("bin");
+        std::fs::create_dir_all(&stub_bin).unwrap();
+        let bun = stub_bin.join("bun");
+        std::fs::write(&bun, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            stub_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let out = testutil::ApgCommand::new(&["init", "."])
+            .cwd(&repo_dir)
+            .env("HOME", home.to_str().unwrap())
+            .env("PATH", &path)
+            .output();
+        assert!(
+            out.status.success(),
+            "apg init failed in {}: {}{}",
+            repo_dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Readable again for the parent process, then compared byte-for-byte.
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let after = std::fs::read(&manifest_path).unwrap();
+        assert_eq!(
+            before,
+            after,
+            "an unreadable manifest must be left byte-identical: {}",
+            manifest_path.display()
+        );
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("warning:") && stderr.contains("could not read"),
+            "init must warn that the manifest is unreadable: {stderr}"
+        );
+        assert!(
+            stderr.contains(manifest_path.to_str().unwrap()),
+            "the warning must name the unreadable manifest: {stderr}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `apg init` re-runs `bun install` only when the installed
+    /// `@opencode/plugin` version differs from the pin this binary embeds: a
+    /// matching `node_modules/@opencode/plugin/package.json` needs no network
+    /// work, while a stale installed version triggers the install. The stub
+    /// `bun` on the child PATH only records its invocation under the isolated
+    /// HOME, so the test observes the decision without reaching the network.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/isolated HOME/spawned apg/fs writes); run via cargo test-e2e"]
+    #[cfg(unix)]
+    fn cmd_init_reruns_bun_install_when_the_installed_plugin_version_differs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("apg-init-bun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        scratch_repo_init(&repo_dir);
+        std::fs::write(repo_dir.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        scratch_commit_all(&repo_dir, "init source");
+
+        // A stub `bun` ahead of the real PATH: it records each invocation in
+        // the (per-run, isolated) HOME instead of touching the network.
+        let stub_bin = base.join("bin");
+        std::fs::create_dir_all(&stub_bin).unwrap();
+        let bun = stub_bin.join("bun");
+        std::fs::write(
+            &bun,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/bun-calls.log\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            stub_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        // An isolated HOME whose installed `@opencode/plugin` is at
+        // `installed`, beside a manifest pinning the embedded version.
+        let seed_home = |tag: &str, installed: &str| {
+            let home = base.join(tag);
+            let opencode_dir = home.join(".config/opencode");
+            std::fs::create_dir_all(opencode_dir.join("node_modules/@opencode/plugin")).unwrap();
+            std::fs::write(
+                opencode_dir.join("package.json"),
+                r#"{"dependencies":{"@opencode/plugin":"2.4.3"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                opencode_dir.join("node_modules/@opencode/plugin/package.json"),
+                format!(r#"{{"name":"@opencode/plugin","version":"{installed}"}}"#),
+            )
+            .unwrap();
+            home
+        };
+        let run_init = |home: &Path| {
+            let out = testutil::ApgCommand::new(&["init", "."])
+                .cwd(&repo_dir)
+                .env("HOME", home.to_str().unwrap())
+                .env("PATH", &path)
+                .output();
+            assert!(
+                out.status.success(),
+                "apg init failed in {}: {}{}",
+                repo_dir.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Differing installed version: init must re-run `bun install`.
+        let stale_home = seed_home("stale", "2.0.29");
+        let log = stale_home.join("bun-calls.log");
+        run_init(&stale_home);
+        let calls = std::fs::read_to_string(&log).unwrap_or_else(|e| {
+            panic!(
+                "a differing installed plugin version must re-run `bun install` ({e}); log {}",
+                log.display()
+            )
+        });
+        assert!(
+            calls.contains("install"),
+            "the stub `bun` must be invoked with `install`, got: {calls}"
+        );
+
+        // Equal installed version: nothing to reinstall, so init must not
+        // spawn `bun` at all.
+        let current_home = seed_home("current", "2.4.3");
+        let log = current_home.join("bun-calls.log");
+        run_init(&current_home);
+        assert!(
+            !log.exists(),
+            "a matching installed plugin version needs no `bun install`; calls: {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A failed `bun install` is non-fatal: `apg init` still succeeds, warning
+    /// (naming the `~/.config/opencode` dir it could not install into) instead
+    /// of aborting. The stub `bun` first on the child PATH exits 1, so the test
+    /// exercises the failure branch without reaching the network.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/isolated HOME/spawned apg/fs writes); run via cargo test-e2e"]
+    #[cfg(unix)]
+    fn suite_install_warns_and_continues_when_bun_install_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("apg-init-bun-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let home = base.join("home");
+        scratch_repo_init(&repo_dir);
+        std::fs::write(repo_dir.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        scratch_commit_all(&repo_dir, "init source");
+
+        // A stub `bun` ahead of the real PATH that always fails: the absent
+        // installed plugin triggers `bun install`, whose non-zero exit must
+        // warn without failing init.
+        let stub_bin = base.join("bin");
+        std::fs::create_dir_all(&stub_bin).unwrap();
+        let bun = stub_bin.join("bun");
+        std::fs::write(&bun, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            stub_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let out = testutil::ApgCommand::new(&["init", "."])
+            .cwd(&repo_dir)
+            .env("HOME", home.to_str().unwrap())
+            .env("PATH", &path)
+            .output();
+        assert!(
+            out.status.success(),
+            "a failed `bun install` must not fail `apg init` in {}: {}{}",
+            repo_dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("warning: could not bun install"),
+            "init must warn that `bun install` failed: {stderr}"
+        );
+        let opencode_dir = home.join(".config/opencode");
+        assert!(
+            stderr.contains(opencode_dir.to_str().unwrap()),
+            "the warning must name the ~/.config/opencode dir: {stderr}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The init success line reports each population's count against its OWN
-    /// total. The pre-fix `install_suite` folded the 40 suite files and the 7
-    /// agents into one counter, so a fresh `apg init` printed
-    /// `installed/updated 47 of 40 suite files + 7 agents`. A fresh install
-    /// writes every file, so each count equals its own population's total; a
-    /// re-run against the same isolated HOME writes nothing and reports both
-    /// populations already up to date.
+    /// total: the suite files and the agents are counted separately, never
+    /// folded into one counter, so a fresh `apg init` never prints a folded
+    /// `installed/updated 47 of 40 suite files + 7 agents` line. A fresh
+    /// install writes every file, so each count equals its own population's
+    /// total; a re-run against the same isolated HOME writes nothing and
+    /// reports both populations already up to date.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch repo/isolated HOME/spawned apg/fs writes); run via cargo test-e2e"]
     fn init_report_line_counts_suite_files_and_agents_separately() {
@@ -2780,9 +3329,9 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The one NEW non-regression assertion for init's duplicate-install
-    /// warning with the guard in place: a project `.opencode/` file shadowing
-    /// an installed suite file is named on its own indented stderr line beside
+    /// The duplicate-install warning assertion: a project `.opencode/` file
+    /// shadowing an installed suite file is named on its own indented stderr
+    /// line beside
     /// the installed suite dir, and init still exits 0 and deletes nothing.
     ///
     /// Deliberately NOT re-asserted here — the retained harnesses own those
@@ -2853,9 +3402,180 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The read-guard prose holds for exactly the six prompts this change
-    /// touches: the four distributed agents rewritten by read-guard-prose
-    /// (spec-review/spec-writer/plan-writer/plan-review), the newly distributed
+    /// An `apg init` over a registry whose stored `main` row cannot be decoded
+    /// completes: the write-side lookup treats the row as absent, upserts a
+    /// fresh one, and the run reaches its suite install. The plant is the
+    /// realistic one — a row another binary version wrote — written straight
+    /// into the redb store as non-postcard bytes.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/isolated HOME/spawned apg/redb store/fs writes); run via cargo test-e2e"]
+    fn init_heals_an_undecodable_main_registry_row_and_completes_the_suite_install() {
+        let base = std::env::temp_dir().join(format!("apg-init-heal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let home = base.join("home");
+        // Isolated HOME with the suite dependency dir pre-created so `apg init`
+        // never shells out to `bun install`.
+        std::fs::create_dir_all(home.join(".config/opencode/node_modules/@opencode/plugin"))
+            .unwrap();
+        scratch_repo_init(&repo_dir);
+        std::fs::write(repo_dir.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        scratch_commit_all(&repo_dir, "init source");
+        let run_init = || {
+            testutil::ApgCommand::new(&["init", "."])
+                .cwd(&repo_dir)
+                .env("HOME", home.to_str().unwrap())
+                .output()
+        };
+
+        let out = run_init();
+        assert!(
+            out.status.success(),
+            "the first init exits 0: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let main_root = repo_dir.canonicalize().unwrap();
+        let reg_path = registry::registry_path(&main_root);
+
+        // Plant the undecodable row: bytes that are not a postcard-encoded
+        // `RegistryEntry`, as another binary version would have left them.
+        {
+            let db = redb::Database::open(&reg_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn
+                    .open_table(redb::TableDefinition::<&str, &[u8]>::new("projects"))
+                    .unwrap();
+                table
+                    .insert("main", &b"\xa5\xa5\xa5 not a postcard row"[..])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        // The raw read refuses the planted row, so the plant is real.
+        {
+            let reg = registry::Registry::open(&reg_path).unwrap();
+            let err = reg
+                .get("main")
+                .expect_err("the planted row must not decode")
+                .to_string();
+            assert!(
+                err.contains("cannot decode"),
+                "the read names the undecodable row; got:\n{err}"
+            );
+        }
+
+        let out = run_init();
+        assert!(
+            out.status.success(),
+            "init over an undecodable `main` row must succeed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // A decodable fresh row: the garbage was replaced, not merely hidden.
+        let reg = registry::Registry::open(&reg_path).unwrap();
+        let main = reg
+            .get("main")
+            .unwrap()
+            .expect("init heals the `main` row rather than dropping it");
+        assert_eq!(main.name, "main");
+        assert_eq!(
+            main.worktree, main_root,
+            "the fresh row names the canonical main root"
+        );
+        assert_eq!(main.branch.as_deref(), Some("main"));
+        assert_eq!(main.owner, None, "main has no owning session");
+        assert!(main.created_at > 0, "the fresh row carries a creation time");
+        drop(reg);
+
+        // The run reached its suite install: the expected files landed in the
+        // isolated HOME.
+        for rel in [
+            "plugins/apg_query.ts",
+            "lib/apg.ts",
+            "agents/codebase-navigator.md",
+            "package.json",
+        ] {
+            assert!(
+                home.join(".config/opencode").join(rel).is_file(),
+                "the suite install wrote `{rel}`"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An `apg init` that fails before its `main` registry row — the store is
+    /// present but unopenable — fails, and leaves the layout version
+    /// byte-identical to the version it started from: the version write is the
+    /// last mutation of the upgrade act, so a re-run resumes the upgrade
+    /// instead of short-circuiting on a version that claims work it never did.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/isolated HOME/spawned apg/fs writes); run via cargo test-e2e"]
+    fn init_failing_before_its_registry_row_leaves_the_layout_version_unchanged() {
+        let base = std::env::temp_dir().join(format!("apg-init-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let home = base.join("home");
+        // Isolated HOME with the suite dependency dir pre-created so `apg init`
+        // never shells out to `bun install`.
+        std::fs::create_dir_all(home.join(".config/opencode/node_modules/@opencode/plugin"))
+            .unwrap();
+        scratch_repo_init(&repo_dir);
+        std::fs::write(repo_dir.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        scratch_commit_all(&repo_dir, "init source");
+
+        // A layout written by an older apg, whose project registry cannot be
+        // opened at all (bytes that are not a redb database).
+        let apg_dir = repo_dir.join(specs::LAYOUT);
+        std::fs::create_dir_all(apg_dir.join(specs::TRANS)).unwrap();
+        let config = apg_dir.join("config.json");
+        std::fs::write(
+            &config,
+            "{\n  \"default\": \"src\",\n  \"types\": [],\n  \"version\": \"0.0.0\"\n}\n",
+        )
+        .unwrap();
+        let config_before = std::fs::read(&config).unwrap();
+        let reg_path = registry::registry_path(&repo_dir.canonicalize().unwrap());
+        std::fs::write(&reg_path, vec![0xA5u8; 4096]).unwrap();
+
+        let out = testutil::ApgCommand::new(&["init", "."])
+            .cwd(&repo_dir)
+            .env("HOME", home.to_str().unwrap())
+            .output();
+        assert!(
+            !out.status.success(),
+            "init over an unopenable registry must fail; stdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("project registry") && stderr.contains(&reg_path.display().to_string()),
+            "the failure names the registry {}; got:\n{stderr}",
+            reg_path.display()
+        );
+
+        // The version names only a completed upgrade: the failure before the
+        // registry row leaves the previous version and its exact bytes.
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            config_before,
+            "the failed init leaves apg/config.json byte-identical"
+        );
+        assert_eq!(
+            apg::version_gate::config_version(&apg_dir).as_deref(),
+            Some("0.0.0"),
+            "the layout version stays on the previous version"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The read-guard prose holds for exactly the six prompts:
+    /// the four distributed agents (spec-review/spec-writer/plan-writer/
+    /// plan-review), the distributed
     /// implementation-phase-reviewer.md, and agent-builder.md, whose
     /// common-shape and step-6 verify text make every generated agent inherit
     /// the rule. `codebase-navigator.md` is deliberately excluded (see below).
@@ -2924,7 +3644,7 @@ mod e2e {
     /// discovery and enumeration included — the first tool call is a graph
     /// query, and `read`/`grep`/`glob` confirm and anchor a graph result or
     /// read artifacts the graph does not model; they never discover a graph
-    /// fact. The navigator's rule names both artifact classes; 0.17.0 SHRINKS
+    /// fact. The navigator's rule names both artifact classes and shrinks
     /// the not-in-graph class to "no symbols, not no node" — Ruby sources
     /// (`apg-ruby` is pending) and binaries have no frontend, so they appear
     /// only as residual `misc` `File` nodes with no Module/Struct/Function
@@ -3052,8 +3772,8 @@ mod e2e {
     /// The navigator's permission grants and dispatch/isolation protocol are
     /// embedded in the shipped prose: the navigator holds the
     /// `apg_review_action` grant and the user-gated `ask`-effect `apg_scan`
-    /// grant (no agent grants `apg_scan` `allow`, and the removed in-prompt
-    /// scan-consent ritual must stay absent while the stale-graph refresh
+    /// grant (no agent grants `apg_scan` `allow`, and the in-prompt
+    /// scan-consent ritual stays absent while the stale-graph refresh
     /// intent remains), and carries the dispatch protocol (dispatch one open
     /// item to its owning writer → receive the single ACTIONED/WONT-FIX claim
     /// → shallow claim-vs-change check → action or re-dispatch); the two
@@ -3268,7 +3988,7 @@ mod e2e {
         );
     }
 
-    /// Phase-02 task-4: the shipped `researcher.md` template is a hidden
+    /// The shipped `researcher.md` template is a hidden
     /// read-only subagent whose COMPLETE `permissions:` array is pinned
     /// rule-for-rule (full-array equality, so an unlisted or reordered grant
     /// fails), whose skeleton is one H1 opening the body plus exactly the five
@@ -3279,8 +3999,8 @@ mod e2e {
     /// never whole-array equality — carrying the researcher's two scratch
     /// markdown allows spelled identically.
     ///
-    /// Both templates are read from disk through `env!("CARGO_MANIFEST_DIR")`:
-    /// the `AGENTS` embed of `researcher.md` lands only in phase 3.
+    /// Both templates are read from disk through `env!("CARGO_MANIFEST_DIR")`
+    /// rather than from the embedded `AGENTS` constant.
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn researcher_agent_pins_its_grants_skeleton_and_result_file_prose() {
@@ -3572,7 +4292,6 @@ mod e2e {
             ("apg_unresolved", "*", "allow"),
             ("apg_hunk", "*", "allow"),
             ("apg_project", "*", "allow"),
-            ("apg_session", "*", "allow"),
             ("apg_node", "*", "allow"),
             ("apg_edge", "*", "allow"),
             ("apg_plan", "*", "allow"),
@@ -3632,7 +4351,7 @@ mod e2e {
 
     /// The coordinator-mediated cycle's writer side is read-only: the embedded
     /// spec-writer and plan-writer prompts hold the read-only `apg_review`
-    /// channel and no longer carry the `apg_review_action` literal anywhere
+    /// channel and do not carry the `apg_review_action` literal anywhere
     /// (they read the transient store and return an ACTIONED/WONT-FIX claim;
     /// the coordinator actions the item), and the agent-builder template
     /// re-points the implementer and every test-implementer it scaffolds to
@@ -3697,7 +4416,7 @@ mod e2e {
         }
     }
 
-    /// Phase-02 tasks 4/5 (e2e): the embedded `spec-writer.md` and
+    /// The embedded `spec-writer.md` and
     /// `spec-review.md` prompts state the note-confinement model — a note
     /// attaches only to implementation-layer code and its `details` edge names
     /// exactly one code FQN — naming both laws
@@ -3732,7 +4451,7 @@ mod e2e {
         }
     }
 
-    /// Phase-03 tasks 2/3 (e2e): the embedded `spec-writer.md` and
+    /// The embedded `spec-writer.md` and
     /// `spec-review.md` prompts state the structure-over-prose body budget — a
     /// tier-1–3 authored body is one present-tense sentence of at most 244
     /// characters, with the detail living in the structure (nodes and edges)
@@ -3768,8 +4487,8 @@ mod e2e {
         }
     }
 
-    /// Phase-04 (e2e): the embedded agent-prompt templates state the change-set's
-    /// three disciplines — the `agent-builder.md` implementer Ponytail discipline
+    /// The embedded agent-prompt templates state three disciplines — the
+    /// `agent-builder.md` implementer Ponytail discipline
     /// (fixed level `ultra`, and the `NOTE:`-line shortcut exception in place of
     /// an inline `shortcut:` comment), the `implementation-phase-reviewer.md`
     /// senior-review discipline (`What this change does:` summary + the
@@ -3830,6 +4549,47 @@ mod e2e {
         }
     }
 
+    /// Every distributed agent template states the suite's
+    /// project binding — a required registered project name, no `directory` or
+    /// other path selector, and the `apg project claim` verb for an ownerless
+    /// project. The nine template names are asserted present in the embedded
+    /// `AGENTS` set, and the three needles are pinned as literals per prompt.
+    #[test]
+    #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
+    fn agent_prompts_state_the_required_project_binding() {
+        fn agent(name: &str) -> &'static str {
+            AGENTS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, c)| *c)
+                .unwrap_or_else(|| panic!("{name} is in the embedded AGENTS set"))
+        }
+
+        for name in [
+            "codebase-navigator.md",
+            "spec-writer.md",
+            "plan-writer.md",
+            "spec-review.md",
+            "plan-review.md",
+            "implementation-phase-reviewer.md",
+            "agent-builder.md",
+            "migration-agent.md",
+            "researcher.md",
+        ] {
+            let prompt = agent(name);
+            for needle in [
+                "required registered project name",
+                "no `directory` or other path selector",
+                "apg project claim",
+            ] {
+                assert!(
+                    prompt.contains(needle),
+                    "{name} must carry the project-binding prose {needle:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn scaffold_gitignore_adds_layout_entries_once() {
@@ -3875,7 +4635,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The upgrade guide (task-4) must cover the version field's meaning,
+    /// The upgrade guide must cover the version field's meaning,
     /// the mismatch detection, and the upgrade steps — the R10 block text
     /// points users at it.
     #[test]
@@ -3921,12 +4681,12 @@ mod e2e {
     fn readme_documents_release_version() {
         let readme =
             std::fs::read_to_string(format!("{}/README.md", env!("CARGO_MANIFEST_DIR"))).unwrap();
-        // The README pins the 0.29.x line, not an exact patch, so patch releases
+        // The README pins the 0.32.x line, not an exact patch, so patch releases
         // don't require a README edit.
-        assert!(readme.contains("apg 0.29.x"), "README --version examples");
-        assert!(readme.contains("0.29.x"), "README tagged-release prose");
+        assert!(readme.contains("apg 0.32.x"), "README --version examples");
+        assert!(readme.contains("0.32.x"), "README tagged-release prose");
         assert!(
-            readme.contains("--version 0.29.x"),
+            readme.contains("--version 0.32.x"),
             "README Linux installer pin option"
         );
         // No stale release records: the previous versions must be fully replaced.
@@ -3934,8 +4694,8 @@ mod e2e {
         assert!(!readme.contains("0.11"), "README must not reference 0.11");
     }
 
-    /// Phase-03 task-3: the committed `apg/config.json` must classify the
-    /// relocated test layout as `test` while production stays `src`. Reads the
+    /// The committed `apg/config.json` must classify the test layout as
+    /// `test` while production stays `src`. Reads the
     /// repo's own committed config from disk (the release-version guards'
     /// `env!("CARGO_MANIFEST_DIR")` mechanism), so it guards the config AS
     /// COMMITTED — never a branch scan, because the apg repo's own graph is
@@ -4012,28 +4772,26 @@ mod e2e {
         }
     }
 
-    /// Phase-7 task-1 (E2E, top-level dispatch): the strict-mutation surface's
-    /// refusal sweep, under mandatory-session. Every create arm — `node add`,
-    /// `edge add`, `plan add` (the plan itself), and `plan add
+    /// The strict-mutation surface's
+    /// refusal sweep, under the per-invocation session contract. Every create
+    /// arm — `node add`, `edge add`, `plan add` (the plan itself), and `plan add
     /// phase|task|planned` — refuses an existing entity (non-zero, error naming
     /// the `update`/`rm` follow-up, no store change); `rm` on an absent plan
     /// entity is non-zero, never a silent no-op.
     ///
-    /// The durable `node`/`edge` arms run inside a live `apg session start`
-    /// process: the top-level `cmd_node`/`cmd_edge` dispatch forwards each
-    /// mutation to the coordinator, which stages it in its write-back buffer
-    /// (projected at admission, NON-durable until `apg session save`). A refused
-    /// re-add changes nothing; an accepted `rm` of an existing node proceeds
-    /// into the buffer, while a `rm` of a never-existing node is refused (the
-    /// strict refusal restored by phase-01 task-40), not admitted as a buffered
-    /// no-op; `save` is the
-    /// single durability point (asserted), and the session ends cleanly before
-    /// the transient `plan` arms (which take the same extended flock).
+    /// The durable `node`/`edge` arms each run as their OWN invocation: the
+    /// top-level `cmd_node`/`cmd_edge` dispatch takes the blocking worktree
+    /// lock, opens the database write-capable, and inside that one critical
+    /// section writes the node files, makes exactly ONE commit and projects the
+    /// change — then releases. A refused re-add changes nothing; an accepted
+    /// `rm` of an existing node proceeds, while an `rm` of a never-existing node
+    /// is refused (the strict refusal), not admitted as a no-op; each accepted
+    /// mutation lands exactly one commit. No session is started, saved or ended,
+    /// and the transient `plan` arms run as their own per-invocation writes.
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn strict_surface_top_level_dispatch_refuses_existing_and_absent_rm() {
         let (apg_root, repo, wt) = strict_surface_fixture("dispatch-refusal");
-        let home = repo.root.join("home");
 
         // A whole-model-valid base (SPEC §8.1): a Stakeholder requiring an
         // anchor Requirement, covered by a Service (with its leaf Group,
@@ -4074,9 +4832,8 @@ mod e2e {
 
         let before_commits = testutil::commit_count(&wt);
 
-        // A routed read helper: while the session is live the DB is owned by
-        // the coordinator, so a direct open is out of contract — reads go
-        // through a separate `apg query` process routed to the session.
+        // A read-only invocation helper: every read opens the worktree
+        // database read-only in its own process and takes no lock.
         let query = |q: &str| -> String {
             let out = testutil::spawn_apg(&["query", q], &wt);
             assert!(
@@ -4091,15 +4848,9 @@ mod e2e {
                 .unwrap_or_default()
         };
 
-        // Durable mutations are mandatory-session: open one. The top-level
-        // `cmd_node`/`cmd_edge` dispatch below forwards each durable write to
-        // it, which stages the change in its write-back buffer (projected into
-        // the held DB at admission, NON-durable until `apg session save`).
-        let session = testutil::start_session_process(&wt, &home);
-        assert!(
-            apg::session::live_session(&apg_root),
-            "the durable arms must run under a live session"
-        );
+        // Each durable mutation below is its own invocation: the top-level
+        // `cmd_node`/`cmd_edge` dispatch takes the blocking lock, writes the
+        // node files, makes one commit and projects the change.
 
         // --- node add refuses an existing FQN (naming update/rm) ---
         with_cwd(&wt, || {
@@ -4116,18 +4867,20 @@ mod e2e {
             ]))
         })
         .unwrap();
-        // The admitted write is visible to a routed read at admission but stays
-        // buffered: no node file lands until `apg session save`.
+        // The invocation made its write durable: the node file landed and the
+        // read-only invocation sees it.
         let r1_path =
             layers::node_file_path(&apg_root, layers::Layer::Requirements, "requirement", "r1");
         assert!(
-            !r1_path.exists(),
-            "an admitted node must stay buffered until save"
+            r1_path.exists(),
+            "the add invocation must land its node file"
         );
+        let r1_bytes = std::fs::read(&r1_path).unwrap();
         assert_eq!(
             query("MATCH (n:Requirement {fqn: 'requirements.requirement.r1'}) RETURN count(n)"),
             "1"
         );
+        let commits_after_r1 = testutil::commit_count(&wt);
         let err = with_cwd(&wt, || {
             node_cmd::cmd_node(&argv(&["add", "requirements", "requirement", "r1"])).unwrap_err()
         });
@@ -4135,8 +4888,17 @@ mod e2e {
         assert!(msg.contains("already exists"), "{msg}");
         assert!(msg.contains("apg node update"), "{msg}");
         assert!(msg.contains("apg node rm"), "{msg}");
-        // A refused re-add writes nothing and changes no buffered state.
-        assert!(!r1_path.exists(), "a refused re-add must write nothing");
+        // A refused re-add writes nothing and lands no commit.
+        assert_eq!(
+            std::fs::read(&r1_path).unwrap(),
+            r1_bytes,
+            "a refused re-add must not rewrite the node file"
+        );
+        assert_eq!(
+            testutil::commit_count(&wt),
+            commits_after_r1,
+            "a refused re-add must not commit"
+        );
         assert_eq!(
             query("MATCH (n:Requirement {fqn: 'requirements.requirement.r1'}) RETURN count(n)"),
             "1"
@@ -4174,12 +4936,19 @@ mod e2e {
             "requirements.requirement.r2",
         ]);
         with_cwd(&wt, || node_cmd::cmd_edge(&edge)).unwrap();
+        let commits_after_contains = testutil::commit_count(&wt);
         let err = with_cwd(&wt, || node_cmd::cmd_edge(&edge).unwrap_err());
         let msg = err.to_string();
         assert!(msg.contains("already exists"), "{msg}");
         assert!(msg.contains("apg edge update"), "{msg}");
         assert!(msg.contains("apg edge rm"), "{msg}");
-        // The duplicate added neither a second out-half nor an in-half.
+        // The duplicate added neither a second out-half nor an in-half, and
+        // landed no commit.
+        assert_eq!(
+            testutil::commit_count(&wt),
+            commits_after_contains,
+            "a refused duplicate edge must not commit"
+        );
         assert_eq!(
             query(
                 "MATCH (:Requirement {fqn: 'requirements.requirement.r1'})-[:Contains]->(:Requirement {fqn: 'requirements.requirement.r2'}) RETURN count(*)"
@@ -4187,12 +4956,10 @@ mod e2e {
             "1"
         );
 
-        // --- rm of an EXISTING node proceeds into the buffer ---
-        // (An absent-node rm is refused inside the session, not admitted as a
-        // buffered no-op: `node_rm_change` bails on an identity absent from the
-        // cumulative effective set — the refusal restored by phase-01 task-40.
-        // This assertion was re-added by phase-01 task-41, un-dropping what
-        // task-28 removed.)
+        // --- rm of an EXISTING node proceeds and lands its own commit ---
+        // (An absent-node rm is refused, not admitted as a no-op:
+        // `node_rm_change` bails on an identity absent from the effective set —
+        // the refusal restored by phase-01 task-40.)
         with_cwd(&wt, || {
             node_cmd::cmd_node(&argv(&["rm", "requirements", "requirement", "r1"]))
         })
@@ -4200,20 +4967,21 @@ mod e2e {
         assert_eq!(
             query("MATCH (n:Requirement {fqn: 'requirements.requirement.r1'}) RETURN count(n)"),
             "0",
-            "the buffered rm must be visible to a routed read"
+            "the rm invocation must project the removal"
         );
-        assert!(!r1_path.exists(), "a buffered rm must not touch disk");
+        assert!(!r1_path.exists(), "the rm must remove the node file");
 
-        // --- rm of an ABSENT node is refused inside the session ---
+        // --- rm of an ABSENT node is refused ---
         // The same strict refusal as the direct path: an identity that never
-        // existed is non-zero (naming `does not exist`), never a buffered
-        // no-op. Nothing is written and no delete is staged.
+        // existed is non-zero (naming `does not exist`), never a no-op. Nothing
+        // is written and no commit lands.
         let ghost_path = layers::node_file_path(
             &apg_root,
             layers::Layer::Requirements,
             "requirement",
             "ghost",
         );
+        let commits_before_ghost = testutil::commit_count(&wt);
         let err = with_cwd(&wt, || {
             node_cmd::cmd_node(&argv(&["rm", "requirements", "requirement", "ghost"])).unwrap_err()
         });
@@ -4224,33 +4992,33 @@ mod e2e {
             "a refused absent-node rm must write nothing"
         );
         assert_eq!(
-            query("MATCH (n:Requirement {fqn: 'requirements.requirement.ghost'}) RETURN count(n)"),
-            "0",
-            "a refused absent-node rm must not stage a delete"
-        );
-
-        // --- `apg session save` is the single durability point: the buffered
-        // set (r2 written, r1 added-then-removed) lands in exactly one commit ---
-        let save = testutil::spawn_apg(&["session", "save"], &wt);
-        assert!(
-            save.status.success(),
-            "{}",
-            String::from_utf8_lossy(&save.stderr)
+            testutil::commit_count(&wt),
+            commits_before_ghost,
+            "a refused absent-node rm must not commit"
         );
         assert_eq!(
-            String::from_utf8_lossy(&save.stdout).trim(),
-            "Session saved"
+            query("MATCH (n:Requirement {fqn: 'requirements.requirement.ghost'}) RETURN count(n)"),
+            "0",
+            "a refused absent-node rm must not project a delete"
         );
+
+        // --- every accepted durable mutation landed exactly one commit ---
+        // Seven accepted invocations above: add r1, requires owner→r1, add r2,
+        // requires owner→r2, driven-by svc→r2, contains r1→r2, rm r1.
+        assert_eq!(
+            testutil::commit_count(&wt),
+            before_commits + 7,
+            "each accepted durable mutation lands exactly one commit"
+        );
+        // The committed node files agree: r1 is gone, r2 survives, and r2's
+        // incident `contains` in-half from r1 was dropped by the rm commit.
         assert!(
             !r1_path.exists(),
-            "the buffered `rm r1` must land (no node file)"
+            "the `rm r1` must have removed its node file"
         );
         let r2_path =
             layers::node_file_path(&apg_root, layers::Layer::Requirements, "requirement", "r2");
-        assert!(
-            r2_path.exists(),
-            "save must land the buffered `r2` node file"
-        );
+        assert!(r2_path.exists(), "r2's node file must exist");
         let r2 =
             layers::read_node_file(&apg_root, layers::Layer::Requirements, "requirement", "r2")
                 .unwrap();
@@ -4258,7 +5026,7 @@ mod e2e {
             !r2.in_edges
                 .iter()
                 .any(|e| e.kind == "contains" && e.source == "requirements.requirement.r1"),
-            "the saved `rm r1` must drop r2's incident `contains` in-half"
+            "the `rm r1` must drop r2's incident `contains` in-half"
         );
         assert!(
             r2.in_edges
@@ -4266,32 +5034,6 @@ mod e2e {
                 .any(|e| e.kind == "requires" && e.source == "requirements.stakeholder.owner"),
             "r2's `requires` in-half from the seeded Stakeholder must survive"
         );
-        assert_eq!(
-            testutil::commit_count(&wt),
-            before_commits + 1,
-            "the whole buffered set must land in exactly one commit"
-        );
-
-        // End the session cleanly; the transient plan arms below take the same
-        // extended flock, so they run once it has ended.
-        let end = testutil::spawn_apg(&["session", "end"], &wt);
-        assert!(
-            end.status.success(),
-            "{}",
-            String::from_utf8_lossy(&end.stderr)
-        );
-        let sout = session.child.wait_with_output().unwrap();
-        assert!(
-            sout.status.success(),
-            "{}",
-            String::from_utf8_lossy(&sout.stderr)
-        );
-        assert!(
-            !apg::session::live_session(&apg_root),
-            "the session must be ended before the transient plan arms"
-        );
-
-        // --- plan add refuses an existing plan, naming update/rm ---
         with_cwd(&wt, || plan_cmd::cmd_plan(&argv(&["add", "foo"]))).unwrap();
         let plan_path = specs::plan_jsonl_path(&apg_root, "foo");
         let plan_before = std::fs::read_to_string(&plan_path).unwrap();
@@ -4440,13 +5182,15 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-04 task-4 (acceptance): the `apg node` / `apg edge` command
+    /// The `apg node` / `apg edge` command
     /// surface is transparent — the SAME literal forms the CLI documents appear
     /// in `help_text`, the node/edge suite tools, and the distributed agent
-    /// prompts. Phase-04 task-10 extends the same pinning to the session
-    /// surface: `help_text` documents start|save|end|abort, the `apg_session`
-    /// suite tool is embedded, and the navigator/agent-builder/spec-writer
-    /// prompts carry the caller-owned-session guidance.
+    /// prompts. The same pinning covers the per-invocation session
+    /// contract: `help_text` documents that each invocation opens read-only and
+    /// a durable write upgrades under the blocking worktree lock for one
+    /// critical section, there is no `apg_session` tool, and the
+    /// navigator/agent-builder/spec-writer prompts carry the per-invocation
+    /// guidance.
     ///
     /// The expected strings are PINNED here as literals, not read back from the
     /// consts: a test that compares `AGENTS`/`SUITE_TOOLS` to themselves is a
@@ -4462,8 +5206,21 @@ mod e2e {
             "Durable node-file model mutations:",
             "add/update/rm (type-as-argument, writes apg/layers;",
             "add/update/rm (kind/from/to;",
-            // Phase-04 task-4 documented the session surface: the help block
-            // names the coordinator and each of start/save/abort/end.
+            // The per-invocation session contract: one invocation opens
+            // read-only and a durable write upgrades under the blocking lock.
+            "Each invocation opens a read-only session; a",
+            "durable apg node/edge write upgrades under the",
+            "worktree's blocking lock for one critical",
+            "once and projects into db.lbug — then releases",
+            "back to read-only. Reads never take the lock.",
+        ] {
+            assert!(
+                help.contains(needle),
+                "help must contain {needle:?}: {help}"
+            );
+        }
+        // The retired daemon lifecycle is gone from the help surface.
+        for retired in [
             "apg session <sub> …",
             "Session-scoped single-writer coordinator",
             "start — own db.lbug exclusively",
@@ -4472,8 +5229,8 @@ mod e2e {
             "end — release the DB/socket and exit, refusing",
         ] {
             assert!(
-                help.contains(needle),
-                "help must contain {needle:?}: {help}"
+                !help.contains(retired),
+                "help must not document the retired session surface {retired:?}"
             );
         }
 
@@ -4493,15 +5250,14 @@ mod e2e {
             tool("apg_edge.ts").contains("apg edge add|update|rm <kind> <from> <to>"),
             "apg_edge.ts must carry the pinned edge command form"
         );
-        // Phase-04 task-1 added the apg_session tool; it is embedded (and thus
-        // installed by `apg init`) and carries the pinned session command forms.
-        let session_tool = tool("apg_session.ts");
-        for needle in ["apg session save", "apg session end", "apg session abort"] {
-            assert!(
-                session_tool.contains(needle),
-                "apg_session.ts must carry the pinned session form {needle:?}"
-            );
-        }
+        // The retired `apg_session` tool is not embedded (and thus never
+        // installed): the per-invocation contract has no session lifecycle.
+        assert!(
+            !SUITE_TOOLS
+                .iter()
+                .any(|(name, _)| *name == "apg_session.ts"),
+            "the retired apg_session tool must not be embedded"
+        );
 
         // 3. The distributed agent prompts: the authoring prompts carry the
         // exact command forms; the reviewer prompts name the authoring
@@ -4536,32 +5292,32 @@ mod e2e {
                 "implementation-phase-reviewer.md",
                 "`apg_node`/`apg_edge`/`apg_plan_add`",
             ),
-            // Phase-04 tasks 5/6/14 added caller-owned-session guidance to the
-            // three authoring prompts: each carries the heading and the
-            // mandatory-admission refusal wording.
+            // The per-invocation session guidance in the three authoring
+            // prompts: each carries the heading and the blocking-lock wording,
+            // and none carries the retired caller-owned-session lifecycle.
             (
                 "spec-writer.md",
-                "### Caller-owned sessions (a durable mutation needs a live session)",
+                "### Per-invocation writes (no session to manage)",
             ),
             (
                 "codebase-navigator.md",
-                "### Caller-owned sessions (a durable mutation needs a live session)",
+                "### Per-invocation sessions (a durable write locks the worktree)",
             ),
             (
                 "agent-builder.md",
-                "### Caller-owned sessions (a durable mutation needs a live session)",
+                "### Per-invocation durable writes (no session daemon)",
             ),
             (
                 "spec-writer.md",
-                "session the mutation refuses and names `apg session start`.",
+                "Inside one critical section the invocation writes the node file, makes **exactly one git commit**",
             ),
             (
                 "codebase-navigator.md",
-                "With no live session it refuses and names",
+                "session is started, saved or ended, and `apg session save` is removed (not a no-op)",
             ),
             (
                 "agent-builder.md",
-                "live session the mutation refuses and names `apg session start`.",
+                "There is no session to start, save, end or abort and no",
             ),
         ];
         for (name, needle) in pinned {
@@ -4571,24 +5327,16 @@ mod e2e {
             );
         }
 
-        // The session lifecycle is driven through the `apg_session` tool's
-        // `action` argument (never bash), and no distributed agent grants
-        // `find *` — `find -exec` runs arbitrary commands past every bash deny.
-        assert!(
-            session_tool.contains(r#"enum: ["start", "save", "end", "abort"]"#),
-            "apg_session.ts must expose the start/save/end/abort actions"
-        );
-        for name in [
-            "spec-writer.md",
-            "codebase-navigator.md",
-            "agent-builder.md",
-        ] {
-            assert!(
-                agent(name).contains("`apg_session` `action: save`"),
-                "agent prompt {name} must drive save through apg_session"
-            );
-        }
+        // No distributed agent carries the retired caller-owned-session
+        // lifecycle guidance, and none grants `find *` — `find -exec` runs
+        // arbitrary commands past every bash deny.
         for (name, content) in AGENTS {
+            for retired in ["### Caller-owned sessions", "`apg_session` `action: save`"] {
+                assert!(
+                    !content.contains(retired),
+                    "agent prompt {name} must not carry the retired session guidance {retired:?}"
+                );
+            }
             assert!(
                 !content.contains(r#""find *""#),
                 "agent prompt {name} must not grant `find *`"
@@ -4607,131 +5355,85 @@ mod e2e {
         }
     }
 
-    /// Phase-03 task-23 / phase-02 task-14 (e2e): the full read-routing contract.
-    /// With a session live, a separate routed `apg query` process returns the
-    /// post-mutation state — including an UNSAVED buffered change (read-your-
-    /// writes through the session's held projection) — with no lock error and
-    /// without waiting for the session to end. A NON-routing direct `db.lbug`
-    /// open is out of contract for both reasons the routing exists: the
-    /// session's cache/projection is not on disk, and the session holds the DB's
-    /// lock, so lbug errors rather than waiting. `apg session save` is the single
-    /// durability point; the session's buffer must be clean before `apg session
-    /// end` (a dirty end is refused), and after the clean save + end a fresh
-    /// query opens the DB directly and reads the saved state.
+    /// The per-invocation read/write contract. A durable `apg node add` is one
+    /// invocation: it opens the worktree database read-write under the blocking
+    /// worktree lock, writes its node file, makes exactly one commit and
+    /// projects the change, then releases. A separate `apg query` invocation
+    /// opens the database **read-only** and returns the committed state — no
+    /// daemon, no socket and no routed forward, and it takes no lock. The
+    /// database is openable read-only after the write (and write-capable only
+    /// while no writer holds the lock).
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
-    fn read_access_during_a_live_session_routes_and_after_end_reads_directly() {
+    fn write_upgrades_in_its_own_invocation_and_a_read_opens_read_only() {
         let (repo, wt, wt_apg) = testutil::project_with_db("read-access");
-        let home = repo.root.join("home");
-        let session = testutil::start_session_process(&wt, &home);
 
-        // A routed mutation lands in the write-back buffer and is projected
-        // write-through into the session-held DB — but it is NOT yet durable.
-        // A lone `global.constraint` keeps the model whole-model-valid (SPEC §8.1).
+        // A durable write is its own invocation: the node file lands, exactly
+        // one commit is made and the change is projected. A lone
+        // `global.constraint` keeps the model whole-model-valid (SPEC §8.1).
+        let commits_before = testutil::commit_count(&wt);
         let add = testutil::spawn_apg(&["node", "add", "global", "constraint", "live"], &wt);
         assert!(
             add.status.success(),
             "{}",
             String::from_utf8_lossy(&add.stderr)
         );
+        let live_file =
+            layers::node_file_path(&wt_apg, layers::Layer::Global, "constraint", "live");
         assert!(
-            !layers::node_file_path(&wt_apg, layers::Layer::Global, "constraint", "live").exists(),
-            "a routed mutation must stay buffered (unsaved) until `session save`"
+            live_file.exists(),
+            "the write invocation must land its node file"
+        );
+        assert_eq!(
+            testutil::commit_count(&wt),
+            commits_before + 1,
+            "the write invocation must land exactly one commit"
         );
 
-        // Routed read: the session's route exposes the UNSAVED buffered change
-        // (read-your-writes), with no lock error and no wait for end.
+        // A separate read-only invocation sees the committed change, and a
+        // read-only open succeeds (reads take no lock).
         let query = "MATCH (n:Constraint {fqn: 'global.constraint.live'}) RETURN count(n)";
-        let routed = testutil::spawn_apg(&["query", query], &wt);
+        let read = testutil::spawn_apg(&["query", query], &wt);
         assert!(
-            routed.status.success(),
-            "a routed read must succeed while the session is live: {}",
-            String::from_utf8_lossy(&routed.stderr)
+            read.status.success(),
+            "a read-only invocation must succeed: {}",
+            String::from_utf8_lossy(&read.stderr)
         );
         assert_eq!(
-            String::from_utf8_lossy(&routed.stdout)
+            String::from_utf8_lossy(&read.stdout)
                 .lines()
                 .last()
                 .map(str::trim),
             Some("1"),
-            "the live routed read must see the unsaved buffered change"
+            "the read-only invocation must see the committed write"
+        );
+        assert!(
+            apg::artifacts::ArtifactDb::open_read_only(&wt_apg).is_ok(),
+            "the database must open in the read-only class after the write"
         );
 
-        // Non-routing direct open: out of contract while the session holds the DB
-        // (errors on the lock, never waits).
-        let err = match apg::artifacts::ArtifactDb::open(&wt_apg) {
-            Ok(_) => {
-                panic!("a non-routing direct DB open must fail while the session holds the DB")
-            }
-            Err(e) => format!("{e:#}"),
-        };
-        assert!(err.contains("Could not set lock on file"), "{err}");
-
-        // `apg session save` is the durability point: the buffered node file
-        // lands and the buffer clears, so the session can be ended cleanly (a
-        // dirty end is refused).
-        let save = testutil::spawn_apg(&["session", "save"], &wt);
+        // No daemon, socket or pending set is left behind.
         assert!(
-            save.status.success(),
-            "{}",
-            String::from_utf8_lossy(&save.stderr)
-        );
-        assert!(
-            layers::node_file_path(&wt_apg, layers::Layer::Global, "constraint", "live").exists(),
-            "save must land the buffered node file"
-        );
-
-        // End the (now clean) session; a fresh query opens the DB directly and
-        // reads the saved state.
-        let end = testutil::spawn_apg(&["session", "end"], &wt);
-        assert!(
-            end.status.success(),
-            "{}",
-            String::from_utf8_lossy(&end.stderr)
-        );
-        let out = session.child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            !apg::session::live_session(&wt_apg),
-            "the session must be ended before the direct read"
-        );
-
-        let fresh = testutil::spawn_apg(&["query", query], &wt);
-        assert!(
-            fresh.status.success(),
-            "{}",
-            String::from_utf8_lossy(&fresh.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&fresh.stdout)
-                .lines()
-                .last()
-                .map(str::trim),
-            Some("1"),
-            "after a clean `session save` + `session end` the direct reader sees the saved state"
+            !wt_apg.join(specs::TRANS).join("session.sock").exists(),
+            "a per-invocation write must leave no session socket"
         );
 
         testutil::remove(&repo);
     }
 
-    /// Phase-05 task-11 / phase-01 mandatory-session rewrite (e2e): metadata
-    /// mutations require NO code re-scan. A live `apg session start` process
-    /// owns the DB and the single-writer lock, so the durable `node add`/`node
-    /// rm` and `edge add`/`edge rm` are admitted into its write-back buffer and
-    /// projected into the held `db.lbug` AT ADMISSION — a NEW routed `apg query`
-    /// process observes each one immediately (read-your-writes) with NO save and
-    /// no scan; `apg session save` is then the single durability point. The
-    /// transient `plan` add/rm (task/planned) and `review` add/action/resolve
-    /// take the same extended flock, so they run once the session has ended and
-    /// are likewise observed by a NEW `apg query` process. The "no scan invoked"
-    /// evidence is concrete: `db.lbug`'s inode never changes (a scan unlinks and
-    /// recreates it), the scan's `scanned_at` scan-meta is never restamped (a
-    /// scan writes a new timestamp; the mutation re-anchor preserves it), and
-    /// the scan pipeline's `apg-frontend.log` is never recreated.
+    /// Under the per-invocation session contract, metadata
+    /// mutations require NO code re-scan. Each durable `node add`/`node rm` and
+    /// `edge add`/`edge rm` runs as its OWN invocation: it takes the blocking
+    /// worktree lock, writes its node files, makes exactly one commit and
+    /// projects into `db.lbug` inside that critical section — a NEW `apg query`
+    /// invocation observes each one immediately (read-your-writes) with no save
+    /// and no scan. The transient `plan` add/rm (task/planned) and `review`
+    /// add/action/resolve are likewise per-invocation writes and observed by a
+    /// NEW `apg query` process. The "no scan invoked" evidence is concrete:
+    /// `db.lbug`'s inode never changes (a scan unlinks and recreates it), the
+    /// scan's `scanned_at` scan-meta is never restamped (a scan writes a new
+    /// timestamp; the write-through re-anchor preserves it), and the scan
+    /// pipeline's `apg-frontend.log` is never recreated.
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn metadata_mutations_are_immediately_queryable_without_a_scan() {
@@ -4790,8 +5492,8 @@ mod e2e {
         let db_path = wt_apg.join(specs::TRANS).join("db.lbug");
         let log_path = wt_apg.join(specs::TRANS).join("apg-frontend.log");
         let inode_before = std::fs::metadata(&db_path).unwrap().ino();
-        // Routed read: a live session owns the database, so the scan's
-        // recorded `scanned_at` is read through `apg query`.
+        // Read-only invocation: the scan's recorded `scanned_at` is read in a
+        // separate `apg query` process.
         let scanned_at = || -> String {
             let out = testutil::spawn_apg(&["query", "MATCH (s:Scan) RETURN s.scanned_at"], &wt);
             assert!(
@@ -4835,19 +5537,13 @@ mod e2e {
                 .unwrap_or_default()
         };
 
-        // (0) Durable mutations are mandatory-session: one live `apg session
-        // start` process owns the DB and its single-writer lock, so the durable
-        // writes below are admitted into its write-back buffer (not written to
-        // disk) and projected into the held `db.lbug` at admission — a NEW
-        // routed `apg query` observes each one with no save and no scan.
-        let session = testutil::start_session_process(&wt, &home);
-        assert!(
-            apg::session::live_session(&wt_apg),
-            "the durable mutations must run under a live session"
-        );
+        // (0) Every durable write below is its own invocation: it takes the
+        // blocking worktree lock, writes its node files, makes one commit and
+        // projects into `db.lbug`; a NEW `apg query` observes each one with no
+        // save and no scan.
         let before_commits = testutil::commit_count(&wt);
 
-        // --- durable node add/rm + edge add/rm (admitted into the session) ---
+        // --- durable node add/rm + edge add/rm, each its own invocation ---
         mutate(&["node", "add", "requirements", "requirement", "r1"]);
         assert_eq!(
             query("MATCH (n:Requirement {fqn: 'requirements.requirement.r1'}) RETURN count(n)"),
@@ -4903,9 +5599,8 @@ mod e2e {
             query("MATCH (n:Requirement {fqn: 'requirements.requirement.r1'}) RETURN count(n)"),
             "0"
         );
-        // A durable target for the review section below (saved by this session:
-        // the transient plan/review mutations take the same extended flock as
-        // the live session, so they run only after it has ended).
+        // A durable target for the review section below (committed by its own
+        // invocation).
         mutate(&["node", "add", "requirements", "requirement", "reviewed"]);
         mutate(&[
             "edge",
@@ -4928,23 +5623,29 @@ mod e2e {
             "requirements.requirement.reviewed",
         ]);
 
-        // The writes stay BUFFERED: no node file has landed and no commit has
-        // been made — `apg session save` is the one durability point.
-        for name in ["r1", "r2", "reviewed"] {
+        // Each accepted invocation made its write durable: the surviving node
+        // files are on disk, the removed one is gone, and exactly one commit
+        // landed per accepted mutation (ten above).
+        assert!(
+            !layers::node_file_path(&wt_apg, layers::Layer::Requirements, "requirement", "r1")
+                .exists(),
+            "the `rm r1` must have removed its node file"
+        );
+        for name in ["r2", "reviewed"] {
             assert!(
-                !layers::node_file_path(&wt_apg, layers::Layer::Requirements, "requirement", name)
+                layers::node_file_path(&wt_apg, layers::Layer::Requirements, "requirement", name)
                     .exists(),
-                "`{name}` must stay buffered until save"
+                "the add invocation must land `{name}`'s node file"
             );
         }
         assert_eq!(
             testutil::commit_count(&wt),
-            before_commits,
-            "a buffered mutation must not create a commit before save"
+            before_commits + 10,
+            "each accepted durable mutation lands exactly one commit"
         );
 
-        // --- no re-scan while the session is live: projection inode, scan_meta,
-        // and the scan log are untouched ---
+        // --- no re-scan: projection inode, scan_meta, and the scan log are
+        // untouched by the metadata mutations ---
         assert_eq!(
             std::fs::metadata(&db_path).unwrap().ino(),
             inode_before,
@@ -4960,71 +5661,14 @@ mod e2e {
             "a metadata mutation must not enter the scan pipeline"
         );
 
-        // --- `apg session save` is the single durability point: the whole
-        // buffered set lands as node files in exactly one commit ---
-        let save = testutil::spawn_apg(&["session", "save"], &wt);
-        assert!(
-            save.status.success(),
-            "{}",
-            String::from_utf8_lossy(&save.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&save.stdout).trim(),
-            "Session saved"
-        );
-        assert!(
-            layers::node_file_path(&wt_apg, layers::Layer::Requirements, "requirement", "r2")
-                .exists(),
-            "save must land the buffered `r2` node file"
-        );
-        assert!(
-            layers::node_file_path(
-                &wt_apg,
-                layers::Layer::Requirements,
-                "requirement",
-                "reviewed"
-            )
-            .exists(),
-            "save must land the buffered `reviewed` node file"
-        );
-        assert!(
-            !layers::node_file_path(&wt_apg, layers::Layer::Requirements, "requirement", "r1")
-                .exists(),
-            "the buffered `rm r1` must land (no node file)"
-        );
-        assert_eq!(
-            testutil::commit_count(&wt),
-            before_commits + 1,
-            "the whole buffered set must land in exactly one commit"
-        );
-
-        // --- end the session cleanly; a fresh query then reads the saved state
-        // directly ---
-        let end = testutil::spawn_apg(&["session", "end"], &wt);
-        assert!(
-            end.status.success(),
-            "{}",
-            String::from_utf8_lossy(&end.stderr)
-        );
-        let sout = session.child.wait_with_output().unwrap();
-        assert!(
-            sout.status.success(),
-            "{}",
-            String::from_utf8_lossy(&sout.stderr)
-        );
-        assert!(
-            !apg::session::live_session(&wt_apg),
-            "the session must be ended"
-        );
         assert_eq!(
             query("MATCH (n:Requirement {fqn: 'requirements.requirement.r2'}) RETURN count(n)"),
             "1",
-            "after session end the direct reader sees the saved durable state"
+            "the read-only invocation sees the committed durable state"
         );
 
-        // --- transient plan: phase/task/planned add + rm (no live session:
-        // these take the same extended flock, so they run once it has ended;
-        // each is still immediately queryable without a scan) ---
+        // --- transient plan: phase/task/planned add + rm (each its own
+        // per-invocation write; still immediately queryable without a scan) ---
         mutate(&["plan", "add", "foo", "--title", "F", "--strategy", "S"]);
         assert_eq!(
             query("MATCH (p:Plan {fqn: 'foo/plan'}) RETURN count(p)"),
@@ -5091,7 +5735,7 @@ mod e2e {
         );
 
         // --- transient review: add/action/resolve (the target `reviewed` is the
-        // durable requirement the live session saved above) ---
+        // durable requirement committed by its own invocation above) ---
         mutate(&[
             "review",
             "add",
@@ -5135,30 +5779,28 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-01 task-26 (acceptance): real-CLI read-your-writes across the
-    /// mandatory-session + write-back contract, without a scan. A live
-    /// `apg session start` process owns the DB and the single-writer lock, so
-    /// the durable mutations (`apg node add` ×2 and `apg edge add`) are admitted
-    /// into its write-back buffer rather than written to disk. A NEW `apg query`
-    /// process routes through that live session and resolves foo + the buffered
-    /// edge — read-your-writes with no re-scan and no save yet. `apg session
-    /// save` is then the single durability point, after which the node files
-    /// land and the session ends cleanly. The no-scan premise is concrete:
-    /// `db.lbug`'s inode never changes (a scan unlinks and recreates it), the
-    /// scan's `scanned_at` scan-meta is never restamped, and the scan pipeline's
-    /// `apg-frontend.log` is never recreated.
+    /// Real-CLI read-your-writes across the
+    /// per-invocation session contract, without a scan. Each durable mutation
+    /// (`apg node add` ×2 and `apg edge add`) is its OWN invocation: it opens
+    /// the worktree database write-capable under the blocking lock, writes its
+    /// node files, makes exactly one commit and projects the change, then
+    /// releases. A NEW `apg query` process opens the database read-only and
+    /// resolves foo + the committed edge — read-your-writes with no re-scan and
+    /// no save step. The no-scan premise is concrete: `db.lbug`'s inode never
+    /// changes (a scan unlinks and recreates it), the scan's `scanned_at`
+    /// scan-meta is never restamped, and the scan pipeline's `apg-frontend.log`
+    /// is never recreated.
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn acceptance_read_your_writes_across_the_real_cli_without_a_scan() {
         use std::os::unix::fs::MetadataExt;
 
         let (repo, wt, wt_apg) = testutil::project_with_db("accept-ryw");
-        let home = repo.root.join("home");
 
         let db_path = wt_apg.join(specs::TRANS).join("db.lbug");
         let log_path = wt_apg.join(specs::TRANS).join("apg-frontend.log");
-        // Routed read: a live session owns the database, so the scan's
-        // recorded `scanned_at` is read through `apg query`.
+        // Read-only invocation: the scan's recorded `scanned_at` is read in a
+        // separate `apg query` process.
         let scanned_at = || -> String {
             let out = testutil::spawn_apg(&["query", "MATCH (s:Scan) RETURN s.scanned_at"], &wt);
             assert!(
@@ -5178,19 +5820,14 @@ mod e2e {
         // pipeline.
         let _ = std::fs::remove_file(&log_path);
 
-        // (0) Open the live session: durable mutations are mandatory-session, so
-        // one live `apg session start` process owns the DB and its single-writer
-        // lock, and every mutation below lands in its write-back buffer.
-        let session = testutil::start_session_process(&wt, &home);
-        assert!(
-            apg::session::live_session(&wt_apg),
-            "the acceptance mutations must run under a live session"
-        );
+        // (0) Each durable mutation below is its own invocation: it takes the
+        // blocking worktree lock, writes its node files, makes one commit and
+        // projects the change.
         let before_commits = testutil::commit_count(&wt);
 
-        // (1) The durable mutations return successfully, admitted into the
-        // session's buffer. A Stakeholder `requires` a Requirement — the minimal
-        // whole-model-valid authored pair/edge (SPEC §8.1).
+        // (1) The durable mutations each succeed in their own invocation. A
+        // Stakeholder `requires` a Requirement — the minimal whole-model-valid
+        // authored pair/edge (SPEC §8.1).
         let mutations: [&[&str]; 11] = [
             &["node", "add", "requirements", "stakeholder", "foo"],
             &["node", "add", "requirements", "requirement", "bar"],
@@ -5251,22 +5888,22 @@ mod e2e {
             );
         }
 
-        // The mutations stay BUFFERED: no node file has landed and no commit has
-        // been made — `apg session save` is the one durability point.
+        // The mutations are durable immediately: every node file landed and
+        // exactly one commit was made per accepted invocation (eleven above).
         let foo_file =
             layers::node_file_path(&wt_apg, layers::Layer::Requirements, "stakeholder", "foo");
         assert!(
-            !foo_file.exists(),
-            "the mutation must stay buffered until save"
+            foo_file.exists(),
+            "the invocation must land the stakeholder node file"
         );
         assert_eq!(
             testutil::commit_count(&wt),
-            before_commits,
-            "a buffered mutation must not create a commit before save"
+            before_commits + 11,
+            "each accepted durable mutation lands exactly one commit"
         );
 
-        // (2) A NEW `apg query` process, routed through the live session,
-        // resolves foo AND the buffered edge — no flush/session-end/save.
+        // (2) A NEW `apg query` process, opening the database read-only,
+        // resolves foo AND the committed edge — no save step.
         let q = testutil::spawn_apg(
             &[
                 "query",
@@ -5281,7 +5918,7 @@ mod e2e {
                 .last()
                 .map(str::trim),
             Some("1"),
-            "a NEW process must read the buffered mutation through the session"
+            "a NEW process must read the committed mutation"
         );
         let edge_q = testutil::spawn_apg(
             &[
@@ -5301,7 +5938,7 @@ mod e2e {
                 .last()
                 .map(str::trim),
             Some("1"),
-            "a NEW process must read the buffered edge through the session, unsaved"
+            "a NEW process must read the committed edge"
         );
 
         // (3) No `apg scan` was invoked.
@@ -5320,43 +5957,7 @@ mod e2e {
             "a metadata mutation must not enter the scan pipeline"
         );
 
-        // (4) `apg session save` is the single durability point: the buffered
-        // mutations land as node files in exactly one commit.
-        let save = testutil::spawn_apg(&["session", "save"], &wt);
-        assert!(
-            save.status.success(),
-            "{}",
-            String::from_utf8_lossy(&save.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&save.stdout).trim(),
-            "Session saved"
-        );
-        assert!(foo_file.exists(), "save must land the buffered node file");
-        assert_eq!(
-            testutil::commit_count(&wt),
-            before_commits + 1,
-            "the buffered mutations must land in exactly one commit"
-        );
-
-        // (5) End the session cleanly; a fresh query then reads the saved state
-        // directly.
-        let end = testutil::spawn_apg(&["session", "end"], &wt);
-        assert!(
-            end.status.success(),
-            "{}",
-            String::from_utf8_lossy(&end.stderr)
-        );
-        let sout = session.child.wait_with_output().unwrap();
-        assert!(
-            sout.status.success(),
-            "{}",
-            String::from_utf8_lossy(&sout.stderr)
-        );
-        assert!(
-            !apg::session::live_session(&wt_apg),
-            "the session must be ended"
-        );
+        // (4) The committed state is what a fresh read-only invocation sees.
         let direct = testutil::spawn_apg(
             &[
                 "query",
@@ -5375,20 +5976,26 @@ mod e2e {
                 .last()
                 .map(str::trim),
             Some("1"),
-            "after session end the direct reader sees the saved mutation"
+            "a fresh read-only invocation sees the committed mutation"
+        );
+        // No daemon, socket or pending set is left behind.
+        assert!(
+            !wt_apg.join(specs::TRANS).join("session.sock").exists(),
+            "a per-invocation write must leave no session socket"
         );
 
         testutil::remove(&repo);
     }
 
-    /// Phase-01 task-20 (acceptance): the hermetic external-project scratch-repo
+    /// The hermetic external-project scratch-repo
     /// acceptance — a FRESH NON-FIXTURE repo driven by a REAL `apg init` + REAL
     /// `apg scan` (the genuine added dimension; every other test uses the
-    /// hermetic `scan_checkout` payload fixture) — under the mandatory-session +
-    /// write-back contract. A live session admits a BURST of durable mutations
-    /// into its write-back buffer, read-your-writes is observed through the
-    /// session, `apg session save` is the single durability point (one commit),
-    /// and the session ends cleanly.
+    /// hermetic `scan_checkout` payload fixture) — under the per-invocation
+    /// session contract. A BURST of N concurrent durable mutations, each its
+    /// own `apg` invocation, queues on the blocking worktree lock (never a lock
+    /// error) and each writes its node files, makes exactly one commit and
+    /// projects its change; read-your-writes is observed through fresh
+    /// read-only invocations.
     ///
     /// The already-built artifact is resolved through the `apg.testutil`
     /// binary-locating helper (`ApgCommand`) — no nested `cargo build`. Each
@@ -5396,8 +6003,7 @@ mod e2e {
     /// 2024 forbids process-wide `env::set_var`, and `apg init` installs the
     /// suite into `$HOME/.config/opencode`). A real source file is committed BEFORE
     /// scanning so `auto_detect_languages` selects just the Go frontend. The
-    /// project context is established with `apg project start`, the live session
-    /// is started with a real `apg session start` process, and every
+    /// project context is established with `apg project start`, and every
     /// durable-write assertion runs with cwd inside
     /// `<scratch>/apg/.worktrees/<name>`. Both the `/tmp` scratch repo and the
     /// isolated HOME are torn down at the end.
@@ -5502,20 +6108,10 @@ mod e2e {
         );
         let wt_apg = wt.join(specs::LAYOUT);
 
-        // ---- (a) open the live session; the burst is admitted into its buffer ----
-        // Durable mutations are mandatory-session: one live `apg session start`
-        // process owns the DB and the single-writer lock, and every mutation
-        // below is admitted into its write-back buffer rather than written to
-        // disk. The burst of N separate `apg` processes (each its own binary
-        // invocation) routes through that one live session, so the serial
-        // application and the zero-lock-error property are preserved by
-        // construction.
-        let session = testutil::start_session_process(&wt, &home);
-        assert!(
-            apg::session::live_session(&wt_apg),
-            "the acceptance burst must run under a live session"
-        );
-        let before_commits = testutil::commit_count(&wt);
+        // ---- (a) each mutation is its own per-invocation write ----
+        // Every `run_in` below is a separate `apg` invocation: it takes the
+        // blocking worktree lock, writes its node files, makes exactly one
+        // commit and projects its change, then releases.
 
         const N: usize = 6;
         // A Stakeholder requiring `hub` roots the hub and (via the burst's
@@ -5614,6 +6210,7 @@ mod e2e {
             ],
         );
         let home_burst = home_s.clone();
+        let before_burst = testutil::commit_count(&wt);
         let mut kids = Vec::with_capacity(N);
         for i in 0..N {
             let to = format!("requirements.requirement.leaf-{i}");
@@ -5647,23 +6244,32 @@ mod e2e {
             );
         }
 
-        // The whole burst is BUFFERED: no node file has landed and no commit has
-        // been made — `apg session save` is the one durability point.
+        // Each burst invocation made its write durable: the hub's node file
+        // exists, its N out-edges are all present, and exactly N commits landed
+        // — one per queued invocation, with no lock error.
+        let hub_file =
+            layers::node_file_path(&wt_apg, layers::Layer::Requirements, "requirement", "hub");
         assert!(
-            !layers::node_file_path(&wt_apg, layers::Layer::Requirements, "requirement", "hub")
-                .exists(),
-            "the burst must stay buffered until save"
+            hub_file.exists(),
+            "the burst invocation must land the hub's node file"
+        );
+        let hub =
+            layers::read_node_file(&wt_apg, layers::Layer::Requirements, "requirement", "hub")
+                .unwrap();
+        assert_eq!(
+            hub.out.len(),
+            N,
+            "the burst store must equal the serial application"
         );
         assert_eq!(
             testutil::commit_count(&wt),
-            before_commits,
-            "a buffered burst must not create a commit before save"
+            before_burst + N,
+            "each burst invocation lands exactly one commit"
         );
 
-        // ---- (b) read-your-writes through the live session ----
-        // The session projected the cumulative buffer into its held DB, so a
-        // SEPARATE `apg query` process (routed through the socket) sees the
-        // hub's N buffered out-edges before any save.
+        // ---- (b) read-your-writes through fresh read-only invocations ----
+        // A SEPARATE `apg query` process (opening the database read-only) sees
+        // the hub's N committed out-edges.
         let burst_read = testutil::spawn_apg(
             &[
                 "query",
@@ -5682,11 +6288,11 @@ mod e2e {
                 .last()
                 .map(str::trim),
             Some("6"),
-            "a NEW apg query process must read the buffered burst through the session"
+            "a NEW apg query process must read the committed burst"
         );
 
-        // An immediate read-your-writes across the real CLI, still unsaved.
-        // `foo` is a lone `solution.role` (unconstrained: whole-model-valid).
+        // An immediate read-your-writes across the real CLI. `foo` is a lone
+        // `global.constraint` (unconstrained: whole-model-valid).
         run_in(&wt, &["node", "add", "global", "constraint", "foo"]);
         let q = testutil::spawn_apg(
             &[
@@ -5702,61 +6308,22 @@ mod e2e {
                 .last()
                 .map(str::trim),
             Some("1"),
-            "a NEW apg query process must read foo through the session with no save"
+            "a NEW apg query process must read the committed write"
         );
 
-        // ---- (c) `apg session save` is the single durability point ----
-        let save = testutil::spawn_apg(&["session", "save"], &wt);
-        assert!(
-            save.status.success(),
-            "{}",
-            String::from_utf8_lossy(&save.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&save.stdout).trim(),
-            "Session saved"
-        );
-        // The whole buffered burst is now durable, and it equals the serial
-        // application: the hub carries all N out-edges, in exactly one commit.
-        let hub =
-            layers::read_node_file(&wt_apg, layers::Layer::Requirements, "requirement", "hub")
-                .unwrap();
-        assert_eq!(
-            hub.out.len(),
-            N,
-            "the burst store must equal the serial application"
-        );
-        assert_eq!(
-            testutil::commit_count(&wt),
-            before_commits + 1,
-            "the whole burst must land in exactly one commit"
-        );
-
-        // ---- (d) session lifecycle: end cleanly, then a direct read sees the
-        // saved state and db.lbug is consistent with the node files ----
-        let end = testutil::spawn_apg(&["session", "end"], &wt);
-        assert!(
-            end.status.success(),
-            "{}",
-            String::from_utf8_lossy(&end.stderr)
-        );
-        let sout = session.child.wait_with_output().unwrap();
-        assert!(
-            sout.status.success(),
-            "{}",
-            String::from_utf8_lossy(&sout.stderr)
-        );
-        assert!(
-            !apg::session::live_session(&wt_apg),
-            "the session must be ended"
-        );
+        // ---- (c) no daemon: db.lbug is directly openable, a fresh read-only
+        // invocation sees the committed state, and the database is consistent
+        // with the node files ----
         assert!(
             apg::artifacts::ArtifactDb::open(&wt_apg).is_ok(),
-            "with no live session the DB must be directly openable"
+            "the DB must be directly openable after the writes"
+        );
+        assert!(
+            !wt_apg.join(specs::TRANS).join("session.sock").exists(),
+            "a per-invocation write must leave no session socket"
         );
 
-        // With no live session, a fresh query process reads the last saved state
-        // directly from db.lbug.
+        // A fresh query process reads the committed state directly from db.lbug.
         let direct = testutil::spawn_apg(
             &[
                 "query",
@@ -5775,7 +6342,7 @@ mod e2e {
                 .last()
                 .map(str::trim),
             Some("1"),
-            "after session end the direct reader sees the saved mutation"
+            "a fresh read-only invocation sees the committed mutation"
         );
         {
             let db = apg::artifacts::ArtifactDb::open(&wt_apg).unwrap();
@@ -5806,19 +6373,20 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Regression guard for the `apg query` failure-vs-data bug: a failed query
-    /// came back from `runCypher` as an error *string*, the line-based
-    /// `csvToRows` parsed it as data, and the plan tools then crashed with
+    /// Guard for the `apg query` failure-vs-data boundary: a failed query must
+    /// not come back from `runCypher` as an error *string* the line-based
+    /// `csvToRows` would parse as data, which crashed the plan tools with
     /// `undefined is not an object (evaluating 'fqn.replace')`.
     ///
     /// This is a STRUCTURAL check over the embedded suite consts (`APG_LIB` /
     /// `SUITE_TOOLS`), not full-file equality: it pins that the guard sits on
-    /// the shared parse boundary (so a caller cannot forget it), that the
-    /// producer (`runCypher`) and the discriminant (`isQueryError`) share the
-    /// same prefix constants (so the failure signals cannot drift apart), and
-    /// that the three observed crash sites route their parse through the guarded
-    /// boundary and return the verbatim message. It fails on the pre-fix suite
-    /// (where `csvToRows` split `out` directly and the guard was dead code).
+    /// the shared parse boundary (so a caller cannot forget it), that each of
+    /// the producer (`runCypher`) and the discriminant (`isQueryError`)
+    /// references the exported refusal signals it actually produces or tests
+    /// (so the failure signals cannot drift apart), and that the three observed
+    /// crash sites route their parse through the guarded boundary and return
+    /// the verbatim message. A suite where `csvToRows` split `out` directly,
+    /// leaving the guard dead code, fails this check.
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn suite_tools_query_error_guard_is_structural() {
@@ -5889,9 +6457,13 @@ mod e2e {
 
         // 2. An error result cannot be mistaken for data: `runCypher` (the
         //    producer) and `isQueryError` (the discriminant) both build on the
-        //    exported constants, so the prefixes cannot drift out of sync; and
+        //    exported constants, so the signals cannot drift out of sync; and
         //    `runCypher` RETURNS the error string on the non-zero exit path —
-        //    it never throws and never yields data.
+        //    it never throws and never yields data. The reference set is
+        //    per-function: a worktree-less `runCypher` returns the shared
+        //    `MISSING_WORKTREE_ERROR` refusal (the no-database signal is the
+        //    binary's own refusal, surfaced through `QUERY_FAILED_PREFIX`),
+        //    while `isQueryError` tests all three exported signals.
         assert!(
             APG_LIB.contains("export const QUERY_FAILED_PREFIX")
                 && APG_LIB.contains("export const NO_DB_ERROR"),
@@ -5899,8 +6471,23 @@ mod e2e {
         );
         let run_body = function_body(APG_LIB, "export async function runCypher");
         let is_err_body = function_body(APG_LIB, "export function isQueryError");
-        for (who, body) in [("runCypher", run_body), ("isQueryError", is_err_body)] {
-            for const_name in ["QUERY_FAILED_PREFIX", "NO_DB_ERROR"] {
+        for (who, body, consts) in [
+            (
+                "runCypher",
+                run_body,
+                &["QUERY_FAILED_PREFIX", "MISSING_WORKTREE_ERROR"][..],
+            ),
+            (
+                "isQueryError",
+                is_err_body,
+                &[
+                    "QUERY_FAILED_PREFIX",
+                    "NO_DB_ERROR",
+                    "MISSING_WORKTREE_ERROR",
+                ][..],
+            ),
+        ] {
+            for const_name in consts {
                 assert!(
                     body.contains(const_name),
                     "{who} must reference the shared `{const_name}` discriminant: {body}"
@@ -5960,8 +6547,8 @@ mod e2e {
         }
     }
 
-    /// Phase-01 task-10 (int, scratch /tmp repo, CANDIDATE binary only —
-    /// `global.constraint.no-real-project-test`): a second real `apg scan` of
+    /// A scratch /tmp repo driven by the CANDIDATE binary only
+    /// (`global.constraint.no-real-project-test`): a second real `apg scan` of
     /// an unchanged repo takes the freshness fast-path — the verdict is
     /// printed, ZERO frontends run, and `db.lbug` is not rebuilt; a content
     /// edit falls back to a full re-scan. The printed `staleness_line` verdict
@@ -6085,8 +6672,8 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// scan-force phase-01 task-5 (acceptance, scratch /tmp repo, CANDIDATE
-    /// binary only): an unchanged tree still takes the FRESH fast path on a
+    /// An acceptance on a scratch /tmp repo driven by the CANDIDATE binary:
+    /// an unchanged tree still takes the FRESH fast path on a
     /// plain re-scan, while the SAME tree scanned with `--force` prints that
     /// same pre-force verdict, logs neither the warm-cache nor the
     /// frontend-skipped line, and rebuilds `db.lbug` from scratch.
@@ -6188,10 +6775,12 @@ mod e2e {
     // (`global.constraint.no-real-project-test`).
     // -------------------------------------------------------------------
 
-    /// Phase-02 task-9 (the pinned target-set hand-off contract, feedback-85):
+    /// The pinned target-set hand-off contract:
     /// the `--targets <file>` list is newline-delimited absolute paths (blank
     /// lines ignored), and the same list is written per language from the
     /// checkout-relative target set. The channel is argv — stdin stays null.
+    /// The only other hand-off flag is `--cache-dir`, naming the per-worktree
+    /// toolchain cache root `<checkout>/apg/.trans/cache` (no cache key).
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn frontend_handoff_targets_file_is_newline_delimited_absolute_paths() {
@@ -6201,8 +6790,7 @@ mod e2e {
 
         let handoff = FrontendHandoff {
             targets_enabled: true,
-            cache_dir: Some(PathBuf::from("/common/apg/facts")),
-            cache_key: Some("cache-key-token".to_string()),
+            cache_dir: Some(PathBuf::from("/checkout/apg/.trans/cache")),
         };
         let targets = vec!["/root/b.go".to_string(), "/root/a.go".to_string()];
         let path = handoff.write_targets(&tmp, "go", &targets);
@@ -6236,7 +6824,8 @@ mod e2e {
         assert_eq!(cpp, vec!["/root/c/thing.hxx"]);
 
         // The pinned flags are the ONLY channel: a command built with the
-        // hand-off carries `--targets`, `--cache-dir`, `--cache-key`.
+        // hand-off carries `--targets` and `--cache-dir` (the per-worktree
+        // toolchain cache root; no cache key).
         let mut cmd = Command::new("true");
         handoff.append(&mut cmd, &tmp, "go", &targets);
         let args: Vec<String> = cmd
@@ -6249,16 +6838,14 @@ mod e2e {
                 "--targets".to_string(),
                 path.display().to_string(),
                 "--cache-dir".to_string(),
-                "/common/apg/facts".to_string(),
-                "--cache-key".to_string(),
-                "cache-key-token".to_string(),
+                "/checkout/apg/.trans/cache".to_string(),
             ]
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// Phase-02 task-17 (int): a targeted re-scan of each change class yields a
+    /// A targeted re-scan of each change class yields a
     /// graph exactly equal to a fresh full scan of the same tree — same node
     /// set, same edge set, same unresolved targets. The full-scan oracle runs
     /// with the shared fact store cleared (no reuse, no splice). Scratch /tmp
@@ -6335,8 +6922,7 @@ mod e2e {
             // Oracle: a fresh FULL scan of the SAME tree with the fast-path,
             // the DB, AND the shared fact cache cleared — no reuse/splice.
             std::fs::remove_file(repo_dir.join("apg/.trans/db.lbug")).unwrap();
-            let store = repo_dir.join(".git/apg/facts");
-            let _ = std::fs::remove_dir_all(&store);
+            clear_shared_fact_store(&repo_dir);
             let full = winb_run(&repo_dir, &home, &["scan", "."]);
             assert!(
                 full.status.success(),
@@ -6385,12 +6971,12 @@ mod e2e {
         }
     }
 
-    /// Regression (reused-facts full-universe seam): a reused file whose
-    /// cached facts are newer than THIS checkout's local database must still be
-    /// in the code-FQN universe `ingest_tree` validates `implemented-by`
-    /// against. Reproduces the multi-worktree lag (a shared-store record
-    /// ahead of the local database) that made a merged code change look like
-    /// `spec drift` on main's rebuild.
+    /// Guard (reused-facts full-universe seam): a reused file whose cached
+    /// facts are newer than THIS checkout's local database must still be in the
+    /// code-FQN universe `ingest_tree` validates `implemented-by` against. A
+    /// shared-store record ahead of the local database (the multi-worktree lag)
+    /// must not make a merged code change look like `spec drift` on main's
+    /// rebuild.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/db.lbug/fact store); run via cargo test-e2e"]
     fn acceptance_incremental_universe_includes_reused_facts_newer_than_local_export() {
@@ -6463,10 +7049,10 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-02 task-19 (int): cross-worktree cache sharing — the reuse half AND
+    /// Cross-worktree cache sharing — the reuse half AND
     /// the exactness half. A cold full scan of a scratch repo records the
     /// reference graph; a SECOND clean near-identical worktree started from the
-    /// same repo must (a) reuse the shared `<git-common-dir>/apg/facts` cache
+    /// same repo must (a) reuse the shared `.git/apg/facts.db` store
     /// (no cold full frontend run) AND (b) produce a graph exactly equal to the
     /// full scan (same node set, edge set, unresolved targets). Candidate
     /// binary only, scratch /tmp repo.
@@ -6485,10 +7071,10 @@ mod e2e {
             "cold scan: {}",
             String::from_utf8_lossy(&cold.stderr)
         );
-        let store = repo_dir.join(".git/apg/facts");
-        assert!(store.is_dir(), "the shared store must exist after a scan");
+        let store = shared_store_root(&repo_dir).join("facts.db");
+        assert!(store.is_file(), "the shared store must exist after a scan");
         assert!(
-            store.join("index.json").is_file(),
+            std::fs::metadata(&store).map(|m| m.len()).unwrap_or(0) > 0,
             "the shared store must index the per-file fact units"
         );
 
@@ -6572,7 +7158,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// fix-module-identity task-17: a scratch /tmp repo's scans are
+    /// A scratch /tmp repo's scans are
     /// checkout-independent — `apg scan <repo>` and `apg scan <repo>/subdir`
     /// mint the SAME repo-relative File identity for a shared file, main and
     /// its worktree agree at one commit, and raw `apg query` returns the
@@ -6676,11 +7262,11 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// fix-module-identity phase-03 task-7 (e2e): scan hygiene. A scratch
+    /// Scan hygiene. A scratch
     /// /tmp git repo carries a Go test package (whose compile writes a
-    /// generated `_testmain` into the shared Go build cache under
-    /// `.git/apg/facts`), a `target/**` build tree (a `.ts` the unified
-    /// frontend would otherwise scan, exactly like the observed
+    /// generated `_testmain` into the per-worktree Go build cache under
+    /// `<checkout>/apg/.trans/cache/go`), a `target/**` build tree (a `.ts`
+    /// the unified frontend would otherwise scan, exactly like the observed
     /// `target/debug/frontends/tsfrontend/scanner.mjs`), and a gitignored
     /// build tree. After `apg scan`, ZERO File/Struct/Function record may
     /// carry a path under `.git/**` or `target/**` (or the gitignored
@@ -6731,9 +7317,9 @@ mod e2e {
         );
         let home = base.join("home");
 
-        // A file under `.git/**` cannot be committed; mirror the per-scan
-        // Go build-cache layout so a stray emission is caught.
-        let cache_file = repo_dir.join(".git/apg/facts/go/key/53/deadbeef-d");
+        // A file under `.git/**` cannot be committed; place a stray file
+        // under the shared store root so a stray emission is caught.
+        let cache_file = repo_dir.join(".git/apg/stray/deadbeef-d");
         std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
         std::fs::write(&cache_file, "not source\n").unwrap();
         // The gitignored build tree: untracked, so git's ignore rules
@@ -6832,8 +7418,8 @@ mod e2e {
             );
         };
 
-        // (1) The main checkout: the Go build cache lands under
-        // `<repo>/.git/apg/facts`, inside the scanned tree.
+        // (1) The main checkout: the Go build cache lands under the
+        // checkout's own `apg/.trans/cache`, inside the scanned tree.
         let scan = winb_run(&repo_dir, &home, &["scan", "."]);
         assert!(
             scan.status.success(),
@@ -6846,6 +7432,31 @@ mod e2e {
             "the fixture must scan go + ts: {stderr}"
         );
         assert_hygienic(&repo_dir, "main");
+
+        // The per-worktree toolchain caches: the Go GOCACHE and the
+        // TypeScript build-info land under the checkout's own
+        // `apg/.trans/cache/<language>/`, never the shared fact store under
+        // the git common dir. Assert the cache MARKERS (the shared store
+        // legitimately holds `facts.db` and its `facts.lock` gate under
+        // `.git/apg`; the Go GOCACHE is indistinguishable from any other
+        // cache artifact, so only its positive location is asserted).
+        let cache = repo_dir.join("apg/.trans/cache");
+        assert!(
+            cache.join("go").is_dir(),
+            "the Go GOCACHE must live at {} after a scan",
+            cache.join("go").display()
+        );
+        assert!(
+            cache.join("ts/tsconfig.tsbuildinfo").is_file(),
+            "the TypeScript build-info must live at {} after a scan with a TS source",
+            cache.join("ts/tsconfig.tsbuildinfo").display()
+        );
+        let shared = shared_store_root(&repo_dir);
+        assert!(
+            !shared.join("ts/tsconfig.tsbuildinfo").exists(),
+            "the TypeScript build-info must not live under the shared fact store {}",
+            shared.display()
+        );
 
         // (2) A linked worktree of the same repo: the committed target
         // tree materializes; the gitignored one is recreated untracked.
@@ -6944,7 +7555,7 @@ mod e2e {
 
         // The published DB answers with the new unit, keeps the unaffected one,
         // and carries the refreshed Scan head.
-        let db = Database::new(splice::db_path(&apg_root), SystemConfig::default()).unwrap();
+        let db = Database::new(splice::db_path(&apg_root), fixture_db_config()).unwrap();
         let conn = Connection::new(&db).unwrap();
         let funcs = emit_json_rows(
             conn.query("MATCH (f:Function) RETURN f.fqn AS fqn")
@@ -7025,7 +7636,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// feedback-101: the delta/manifest are shared across worktrees while the
+    /// The delta/manifest are shared across worktrees while the
     /// seed is the LOCAL `db.lbug`. When another worktree scans in between, the
     /// shared scan record advances past this worktree's DB; the dispatch must
     /// refuse the seed (falling back to the full load) rather than publish a DB
@@ -7081,7 +7692,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-03 task-3 (amended): every FULL-LOAD branch of an incremental scan
+    /// Every FULL-LOAD branch of an incremental scan
     /// re-assembles the FULL graph before the load — the target-only delta graph
     /// is never handed to `build_load_files`.
     ///
@@ -7095,14 +7706,16 @@ mod e2e {
     /// `splice_dispatch_falls_back_when_the_local_seed_is_stale`; neither is
     /// re-tested here.
     ///
-    /// (b)(i) A stale session socket is the delta-vs-full re-assembly
+    /// (b)(i) A spec-only durable delta — a node file written between scans by a
+    /// per-invocation `apg node`-style write — is the delta-vs-full re-assembly
     /// discriminator: a one-file edit leaves unchanged files whose facts live
     /// only in the reuse plan, so the target-only delta graph genuinely differs
-    /// from the re-assembled full graph. `force_full_load` short-circuits
-    /// `try_splice_build` (the seed is discarded before any splice is
-    /// attempted), the `[load] full-load fallback` line re-assembles the full
-    /// graph from the buffered target spool plus the unchanged-file reuse plan,
-    /// no `[load] splice:` line is printed, and the published `db.lbug` equals a
+    /// from the re-assembled full graph. The previous database's seed predates
+    /// the authored row, so `try_splice_build` refuses it (`does not represent
+    /// the assembled graph's authored/transient rows`), the `[load] full-load
+    /// fallback` line re-assembles the full graph from the buffered target spool
+    /// plus the unchanged-file reuse plan, the splice publishes nothing (`full
+    /// load skipped` never appears), and the published `db.lbug` equals a
     /// `--force` full rebuild of the same tree on every table.
     ///
     /// (b)(ii) Pending state is pre-empted by `incremental::prepare`, which
@@ -7125,7 +7738,7 @@ mod e2e {
         /// the `Scan` row's wall-clock `scanned_at`, normalised so two genuinely
         /// equivalent full assemblies compare equal.
         fn every_table_snapshot(path: &Path) -> BTreeMap<String, usize> {
-            let db = Database::new(path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(path, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             let (names, tables) =
                 splice::query_rows(&conn, "CALL show_tables() RETURN name, type").unwrap();
@@ -7248,7 +7861,7 @@ mod e2e {
         );
         let _ = std::fs::remove_dir_all(&apply_base);
 
-        // ---- (b)(i) stale session socket: delta vs full re-assembly ------
+        // ---- (b)(i) spec-only durable delta: delta vs full re-assembly ------
         let (stale_base, stale_repo) = winb_scratch("mid-dml-stale-socket", &winb_go_fixture());
         let stale_home = stale_base.join("home");
         let stale_run = |args: &[&str]| -> String {
@@ -7277,42 +7890,48 @@ mod e2e {
             "package a\n\n// A is a struct.\ntype A struct {\n\tX int\n}\n\n// Leaf is the leaf function.\nfunc Leaf() int { return 7 }\n",
         )
         .unwrap();
-        let stale_apg = stale_repo.join(specs::LAYOUT);
-        let socket = session::socket_path(&stale_apg);
-        std::fs::write(&socket, b"stale-session").unwrap();
-        assert!(
-            !session::live_session_at(&socket),
-            "the planted socket must be unreachable (a genuine unclean exit)"
-        );
+        // A spec-only durable delta written between scans: the previous
+        // database's seed predates this authored row, so the splice guard must
+        // refuse and re-assemble the full graph.
+        let stale_layers = stale_repo.join("apg/layers/global/constraint");
+        std::fs::create_dir_all(&stale_layers).unwrap();
+        std::fs::write(
+            stale_layers.join("mid-dml-probe.json"),
+            "{\n  \"layer\": \"global\",\n  \"type\": \"constraint\",\n  \"name\": \"mid-dml-probe\",\n  \"body\": \"The spec-only delta forces the full-load fallback.\"\n}\n",
+        )
+        .unwrap();
 
         let inc_err = stale_run(&["scan", "."]);
         assert!(
-            inc_err.contains("[scan] incremental: 1 target file(s),"),
-            "the one-file edit must take the delta path: {inc_err}"
+            inc_err.contains("[scan] incremental: 2 target file(s),"),
+            "the one-file edit plus the spec-only node file must take the delta path: {inc_err}"
         );
         assert!(
             !inc_err.contains("0 reusable file(s)"),
             "unchanged files' facts must be in the reuse plan (so the delta graph differs from the full graph): {inc_err}"
         );
         assert!(
-            inc_err.contains("session socket present but unreachable"),
-            "the stale socket must force the full load: {inc_err}"
+            inc_err.contains("does not represent the assembled graph's authored/transient rows"),
+            "the splice guard must refuse the unrepresented authored row: {inc_err}"
         );
         assert!(
             inc_err.contains("[load] full-load fallback: re-assembling the full graph"),
             "the full-load branch must re-assemble the full graph: {inc_err}"
         );
         assert!(
-            !inc_err.contains("[load] splice:"),
-            "the stale socket must short-circuit try_splice_build entirely: {inc_err}"
+            !inc_err.contains("full load skipped"),
+            "the guard refusal must not publish a spliced database: {inc_err}"
         );
-        let stale_db = stale_apg.join(specs::TRANS).join("db.lbug");
+        let stale_db = stale_repo
+            .join(specs::LAYOUT)
+            .join(specs::TRANS)
+            .join("db.lbug");
         let delta_fallback = every_table_snapshot(&stale_db);
         stale_run(&["scan", ".", "--force"]);
         let forced_full = every_table_snapshot(&stale_db);
         assert_eq!(
             delta_fallback, forced_full,
-            "the stale-socket full-load fallback must equal a --force full rebuild on every table"
+            "the full-load fallback must equal a --force full rebuild on every table"
         );
         let _ = std::fs::remove_dir_all(&stale_base);
 
@@ -7391,16 +8010,16 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&pending_base);
     }
 
-    /// Phase-04 task-11 (e2e by body: a REAL scratch-repo `apg scan` — a
-    /// process spawn plus `db.lbug` I/O): the emitted per-phase timing report
-    /// is first-class and truthful on the real paths. A cold full scan emits
+    /// A real scratch-repo `apg scan` (a process spawn plus `db.lbug` I/O):
+    /// the emitted per-phase timing report is first-class and truthful on the
+    /// real paths. A cold full scan emits
     /// BOTH lines (human `[timing]` + machine `[timing-json]`) carrying all
     /// four phases with NO skip marker; a no-op re-scan of the unchanged repo
     /// takes the freshness fast-path and its report marks the frontend phase
     /// `frontend-skipped`; a content edit forces a normal scan whose report
     /// clears the marker. The in-process model/round-trip assertions stay in
-    /// `apg.timing::tests::unit` (task-6); this test supplies the real-scan
-    /// coverage the AC requires. Candidate binary only, against a scratch
+    /// `apg.timing::tests::unit`; this test supplies the real-scan
+    /// coverage the acceptance requires. Candidate binary only, against a scratch
     /// `/tmp` git repo (`global.constraint.no-real-project-test`).
     #[test]
     #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
@@ -7503,11 +8122,11 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-04 task-23 (e2e): a Java TARGETED scan is edge-exact against a
+    /// A Java TARGETED scan is edge-exact against a
     /// forced from-scratch FULL scan of the same tree. The enumerated oracle
     /// is the per-rel-type counts (`Calls`/`Uses`/`UnresolvedCall`/
     /// `UnresolvedUse`) AND the `UnresolvedTarget` set by FQN-with-categories
-    /// — the exact divergence class note-87 measured on jgrapht (the recorded
+    /// — the exact divergence class measured on jgrapht (the recorded
     /// graph missing 1 914 / extra 2 145, all resolved -> unresolved), scaled
     /// down.
     /// It additionally rejects the javac error-symbol leak: no
@@ -7517,22 +8136,23 @@ mod e2e {
     /// FIXTURE ROOT (REQUIRED — reproduces the measured root cause): the
     /// sources sit under a MAVEN-LIKE NESTED SOURCE ROOT
     /// (`proj/src/main/java/pkg/...` under the scan root), so the scan root
-    /// is NOT a valid package root and the pre-fix `-sourcepath <scan root>`
+    /// is NOT a valid package root and a `-sourcepath <scan root>`
     /// is silently INEFFECTIVE — the jgrapht Maven multi-module shape. A
     /// fixture with `pkg/a/A.java` directly under the scan root does NOT
     /// reproduce the divergence and this test deliberately does not use it.
     ///
-    /// EXTENDED (feedback-134): the fixture also carries a TARGET-package
+    /// The fixture also carries a TARGET-package
     /// class (`pkg.b.Target`, referenced from the re-emitted `pkg.b.B`) and an
     /// un-attributable source (`pkg.a.Broken`), so the class dir is
     /// incomplete and the complete project-class index — not the incomplete
     /// class dir — is what must resolve the re-emitted file's references. It
     /// asserts the POSITIVE observable as well: the re-emitted file's calls
     /// and uses into the TARGET-package class appear as their real resolved
-    /// FQNs in BOTH scans. Pre-fix (no effective `-sourcepath` context) the
+    /// FQNs in BOTH scans. With no effective `-sourcepath` context the
     /// re-emitted package's attribution degrades and this test FAILS — the
     /// resolved edges vanish and a bare project-class simple name leaks — the
-    /// same pre-fix FAIL / post-fix PASS the frontend-level fixture
+    /// same FAIL-under-an-incomplete-context / PASS-with-the-corrected-one
+    /// shape the frontend-level fixture
     /// demonstrates (`CallGraphBuilderTest.writeIncompleteContextFixture` /
     /// `testIncompleteClassDirStillResolvesTargetPackage`).
     #[test]
@@ -7600,11 +8220,13 @@ mod e2e {
                  bytecode classpath"
         );
 
-        // Forced from-scratch FULL scan of the SAME tree: db.lbug + the
-        // shared fact store cleared — never the incremental run compared
+        // Forced from-scratch FULL scan of the SAME tree: db.lbug, the shared
+        // fact store (`.git/apg/facts.db`) AND the per-worktree
+        // toolchain cache cleared — never the incremental run compared
         // against itself.
         std::fs::remove_file(repo_dir.join("apg/.trans/db.lbug")).unwrap();
         let _ = std::fs::remove_dir_all(java_store(&repo_dir));
+        clear_shared_fact_store(&repo_dir);
         let full = java_run(&repo_dir, &home, &frontend_dir, &["scan", "."]);
         assert!(
             full.status.success(),
@@ -7675,31 +8297,31 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-04 task-25 (e2e): the first targeted scan after a cold full scan
+    /// The first targeted scan after a cold full scan
     /// does not rebuild the Java class cache. With the candidate binary on a
     /// scratch /tmp Java repo and an isolated java-only frontend dir:
     /// (a) the first incremental frontend log reports ZERO
     /// `compiling … unchanged-package file(s)` — the cold full scan seeded
-    /// the class cache (phase-04 tasks 33/34 carry the pinned
-    /// `--cache-dir`/`--cache-key` hand-off through the full-scan path), and
-    /// the pre-fix rebuild of every unchanged file fails this; (b) the
+    /// the class cache (the full-scan branch carries the pinned `--cache-dir`
+    /// hand-off, with no cache key), and a rebuild of every
+    /// unchanged file fails this; (b) the
     /// incremental graph still equals a full scan of the same changed tree
     /// under the enumerated per-rel-type + UnresolvedTarget oracle; (c) the
-    /// control — RE-POINTED (feedback-131) at a SEPARATE invocation that
-    /// genuinely has no cache hand-off, NEVER the (a) cold scan: once tasks
-    /// 33/34 land, that cold scan always carries the cache flags on the
-    /// full-scan branch, so requiring it to write no artifact is
-    /// unsatisfiable. Invocation: a full scan in a NON-GIT scratch layout,
+    /// control — a SEPARATE invocation that
+    /// genuinely has no cache hand-off, NEVER the (a) cold scan: the cold scan
+    /// always carries the cache flag on the full-scan branch, so requiring it
+    /// to write no artifact is unsatisfiable. Invocation: a full scan in a
+    /// NON-GIT scratch layout,
     /// where `FactStore::resolve` fails and `incremental::prepare` returns an
     /// empty `store_root` with `FullScanReason::NotAGitRepo`, so
-    /// `handoff.cache_dir`/`handoff.cache_key` stay `None`. It asserts
+    /// `handoff.cache_dir` stays `None` (there is no cache key). It asserts
     /// non-vacuously that (i) that run's frontend log carries NO
     /// `seeding java class cache for …` line, (ii) NO `surface.tsv`/`classes/`
     /// artifact exists ANYWHERE under that scratch tree — not merely under
     /// the (a) store, so a fabricated/defaulted cache path is caught — and
     /// (iii) the full scan itself SUCCEEDED (a real invocation, not a no-op).
     ///
-    /// (a) and (b) are asserted exactly as filed and are never weakened.
+    /// (a) and (b) are asserted exactly and are never weakened.
     #[test]
     #[ignore = "e2e tier: real I/O (repo files/scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn java_first_targeted_scan_after_a_seeded_full_scan_compiles_no_unchanged_package() {
@@ -7713,10 +8335,10 @@ mod e2e {
         );
         scratch_commit_all(&repo_dir, "apg init");
 
-        // Cold FULL scan. With phase-04 tasks 33/34 the full-scan branch now
-        // carries the pinned `--cache-dir`/`--cache-key` hand-off (and still
-        // NO `--targets`), so this scan seeds the Java class surface that the
-        // first targeted re-scan consumes.
+        // Cold FULL scan. The full-scan branch carries the pinned
+        // `--cache-dir` hand-off (no cache key, keyless `<cache-dir>/java`
+        // layout) and still NO `--targets`, so this scan seeds the Java class
+        // surface that the first targeted re-scan consumes.
         let cold = java_run(&repo_dir, &home, &frontend_dir, &["scan", "."]);
         assert!(
             cold.status.success(),
@@ -7726,7 +8348,7 @@ mod e2e {
         let store = java_store(&repo_dir);
         assert!(
             store.is_dir(),
-            "the cold scan must record the shared fact store"
+            "the cold scan must create the per-worktree toolchain cache root"
         );
         // Task-33 AC (b): the cold full scan — now carrying the pinned cache
         // hand-off — must actually seed the Java class surface the first
@@ -7735,6 +8357,15 @@ mod e2e {
             java_class_cache_seeded(&store),
             "the cold full scan must seed the java class cache under {}",
             store.display()
+        );
+        // The class cache is the per-worktree toolchain cache, never the
+        // shared fact store: no class-cache MARKER may live under the git
+        // common dir (its per-language fact-unit buckets legitimately do).
+        let shared = shared_store_root(&repo_dir);
+        assert!(
+            !shared.join("java/surface.tsv").exists() && !shared.join("java/classes").is_dir(),
+            "the java class cache must not live under the shared fact store {}",
+            shared.display()
         );
 
         // Localized body-only edit of the target package.
@@ -7770,9 +8401,11 @@ mod e2e {
         let inc_counts = java_rel_counts(&repo_dir);
         let inc_unresolved = java_unresolved(&repo_dir);
 
-        // (b) forced from-scratch FULL scan oracle of the same changed tree.
+        // (b) forced from-scratch FULL scan oracle of the same changed tree:
+        // db.lbug, the shared fact store AND the toolchain cache cleared.
         std::fs::remove_file(repo_dir.join("apg/.trans/db.lbug")).unwrap();
         let _ = std::fs::remove_dir_all(&store);
+        clear_shared_fact_store(&repo_dir);
         let full = java_run(&repo_dir, &home, &frontend_dir, &["scan", "."]);
         assert!(
             full.status.success(),
@@ -7829,7 +8462,7 @@ mod e2e {
         if !nongit_repo.join("apg/.trans/db.lbug").is_file() {
             c_failures.push("(c) the no-hand-off scan wrote no db.lbug".to_string());
         }
-        // (i) no seeding line (there was no --cache-dir/--cache-key flag).
+        // (i) no seeding line (there was no --cache-dir flag).
         if nongit_log.contains("seeding java class cache for") {
             c_failures
                 .push("(c) the no-hand-off full scan seeded the java class cache".to_string());
@@ -7875,7 +8508,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-04 task-3 (e2e): the candidate `apg` scan of a scratch /tmp
+    /// The candidate `apg` scan of a scratch /tmp
     /// DEFAULT-PACKAGE Java repo — no `package` declaration anywhere — must
     /// materialise a `java` Language root that Contains the non-empty
     /// `(default)` module, hang the package-less File under that module,
@@ -8033,7 +8666,7 @@ mod e2e {
     // `#[ignore]`-and-invoke (global.constraint.test-tier-boundaries).
     // -------------------------------------------------------------------
 
-    /// Phase-05 task-5 (e2e): fixture discovery acceptance — (a) a nested
+    /// Fixture discovery acceptance — (a) a nested
     /// non-workspace crate yields BOTH its Module node and its symbols;
     /// (b) a `[workspace]` yields each project exactly once; (c) a nested
     /// Cargo project under `.worktrees/` is NOT discovered; (d) a generated
@@ -8267,7 +8900,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Phase-05 task-6 (e2e): nested-FQN acceptance on a scratch /tmp fixture
+    /// Nested-FQN acceptance on a scratch /tmp fixture
     /// reproducing the src/rustlib condition — ROOT package `apg` + NESTED
     /// non-workspace crate `apg-rustfrontend` (own manifest + lock, two
     /// differing package names). Candidate binary only; no real checkout.
@@ -8381,16 +9014,17 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Phase-05 task-9 (e2e): Rust build-isolation acceptance, in-process
+    /// Rust build-isolation acceptance, in-process
     /// over the real repo — the same pattern as
     /// `cargo_manifest_and_lockfile_declare_release_version`. Reads the real
     /// `Cargo.toml`/`Cargo.lock`/`build.rs` and the real build artifacts
-    /// under `src/rustlib/target/` (real filesystem I/O), so it is
+    /// under the resolved target dir (real filesystem I/O), so it is
     /// `#[ignore]`-and-invoke. (A) root workspace membership unchanged;
     /// (B) a separate rustlib lockfile distinct from the root's;
-    /// (C) build.rs still compiles rustlib into its isolated target dir.
+    /// (C) build.rs still compiles rustlib into its resolved target dir — the
+    /// shared `$CARGO_TARGET_DIR/release/` when set, else its isolated one.
     #[test]
-    #[ignore = "e2e tier: real I/O (repo files/build artifacts under src/rustlib/target); run via cargo test-e2e"]
+    #[ignore = "e2e tier: real I/O (repo files/build artifacts under the resolved target dir); run via cargo test-e2e"]
     fn rust_build_isolation_preserved() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
@@ -8453,8 +9087,9 @@ mod e2e {
 
         // (C) BUILD.RS STILL COMPILES RUSTLIB IN ISOLATION: `cargo build
         // --manifest-path src/rustlib/Cargo.toml ... --release --bin
-        // rustfrontend`, targeting the isolated
-        // `src/rustlib/target/release/` (ALWAYS `--release`, independent of
+        // rustfrontend`, targeting the resolved target dir
+        // (`$CARGO_TARGET_DIR/release/` when set, else the isolated
+        // `src/rustlib/target/release/`; ALWAYS `--release`, independent of
         // the outer cargo profile).
         let build_rs = std::fs::read_to_string(root.join("build.rs")).unwrap();
         assert!(
@@ -8465,15 +9100,20 @@ mod e2e {
             build_rs.contains("--bin") && build_rs.contains("rustfrontend"),
             "(C) build.rs must build the rustfrontend bin"
         );
-        // build.rs compiles rustlib with `--release` into the isolated
-        // `src/rustlib/target/release/` regardless of the outer cargo
-        // profile, then stages it into the active profile's frontends dir.
-        let isolated = root.join("src/rustlib/target/release/rustfrontend");
+        // build.rs compiles rustlib with `--release` regardless of the outer
+        // cargo profile, then stages it into the active profile's frontends
+        // dir. The artifact lands in the shared `$CARGO_TARGET_DIR/release/`
+        // when that variable is set (build.rs's `frontend_artifact`), and in
+        // the isolated `src/rustlib/target/release/` otherwise.
+        let rustfrontend = match std::env::var("CARGO_TARGET_DIR") {
+            Ok(dir) if !dir.is_empty() => PathBuf::from(dir).join("release/rustfrontend"),
+            _ => root.join("src/rustlib/target/release/rustfrontend"),
+        };
         assert!(
-            isolated.is_file(),
-            "(C) the rustfrontend must be built into the ISOLATED target dir {} — \
+            rustfrontend.is_file(),
+            "(C) the rustfrontend must be built into {} — \
                  run `cargo build` (build.rs compiles it there)",
-            isolated.display()
+            rustfrontend.display()
         );
         let profile_dir = apg::testutil::apg_bin()
             .parent()
@@ -8487,7 +9127,7 @@ mod e2e {
         );
     }
 
-    /// Phase-06 task-12 (e2e): a JS-only scratch repo exercising ALL FOUR
+    /// A JS-only scratch repo exercising ALL FOUR
     /// accepted JS extensions (`.js`/`.jsx`/`.mjs`/`.cjs`) through the real
     /// candidate binary + the built unified frontend. Each extension is
     /// ACCEPTED and yields a File node, the module, its declared symbols, and
@@ -8560,7 +9200,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-06 task-13 (e2e): a mixed JS/TS scratch repo scanned ONCE under
+    /// A mixed JS/TS scratch repo scanned ONCE under
     /// the unified frontend (`ts` id). BOTH resolution directions resolve to
     /// the real declared project symbol (never Unresolved): a `.js` import of
     /// a `.ts` definition and a `.ts` import of a `.js` definition. Also
@@ -8688,7 +9328,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-06 task-14 (e2e): a scratch repo whose JavaScript uses dynamic
+    /// A scratch repo whose JavaScript uses dynamic
     /// `require(expr)` and computed member access. The never-fabricate rule
     /// holds: only `unresolved_call`/`unresolved_use` edges leave the
     /// fixture's functions, each unresolved target carries a category, and
@@ -8732,7 +9372,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-06 task-15 (e2e): the self-scan acceptance — the candidate's
+    /// The self-scan acceptance — the candidate's
     /// BUILT/STAGED unified frontend scans a scratch COPY of the whole ported
     /// `src/tslib` source set (`scanner.ts`, its `.mjs` sidecars and its
     /// `package.json`). The graph is not just an empty module node: the
@@ -8785,9 +9425,9 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-07 task-13 (e2e, scratch /tmp repo, CANDIDATE binary only —
+    /// The Markdown acceptance (scratch /tmp repo, CANDIDATE binary only —
     /// `global.constraint.no-real-project-test`): the Markdown frontend's
-    /// pinned AC through ONE REAL mixed Go+Markdown scan. Asserts one Module
+    /// pinned acceptance through ONE REAL mixed Go+Markdown scan. Asserts one Module
     /// per directory (FQN = `md.<repo-relative directory path>`), repo-relative
     /// path File nodes with the extension retained, nested section Structs
     /// with contains edges, injective duplicate-heading dedup, same-stem /
@@ -9153,11 +9793,11 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-08 task-17 (e2e, scratch /tmp repo, CANDIDATE binary only —
+    /// The Python acceptance (scratch /tmp repo, CANDIDATE binary only —
     /// `global.constraint.no-real-project-test`): the Python acceptance
     /// fixture suite through ONE real scan. Module IDENTITY is asserted
     /// ROOTING-AGNOSTICALLY (a leading `py.`/`python.` root is normalised
-    /// away, so the same assertions hold pre- and post-P9). `.py` and `.pyi`
+    /// away, so the same assertions hold with or without the root). `.py` and `.pyi`
     /// each yield a File node parented to their module; a `.pyx` and every
     /// `site-packages` file yield NO code node; `*_test.py` is `test` and a
     /// `third_party/` file is `external` (asserted on both the real scan's
@@ -9322,7 +9962,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-08 task-18 (e2e): py resolution + unresolved classification
+    /// Python resolution + unresolved classification
     /// through one real scan. A cross-file call is a `Calls` edge; a
     /// cross-file base class and a project-class constructor call are `Uses`
     /// to the base/class Struct; a stdlib reference is `stdlib` (never
@@ -9404,7 +10044,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-08 task-19 (e2e): the incremental contract (the environment
+    /// The Python incremental contract (the environment
     /// model is the sibling
     /// `acceptance_python_environment_model_and_external_resolution`). Each
     /// scenario runs on its OWN fresh scratch repo so the delta contains
@@ -9497,7 +10137,7 @@ mod e2e {
             // Oracle: a fresh FULL scan with the DB AND the shared fact cache
             // cleared — no reuse/splice.
             std::fs::remove_file(repo_dir.join("apg/.trans/db.lbug")).unwrap();
-            let _ = std::fs::remove_dir_all(repo_dir.join(".git/apg/facts"));
+            clear_shared_fact_store(&repo_dir);
             let full = winb_run(&repo_dir, &home, &["scan", "."]);
             assert!(
                 full.status.success(),
@@ -9522,8 +10162,8 @@ mod e2e {
         }
     }
 
-    /// Phase-08 task-19 (e2e, FIXTURE MODEL feedback-83): the Python
-    /// environment model is HAND-BUILT inside a scratch dir — a `.venv`
+    /// The Python environment model is HAND-BUILT inside a scratch dir — a
+    /// `.venv`
     /// site-packages stub tree plus `pyproject.toml`/`uv.lock`/`pyvenv.cfg`
     /// markers — and every frontend run has an EMPTY `PATH`, so ty resolves
     /// it WITHOUT shelling out to `python`/`uv` and no interpreter is
@@ -9627,7 +10267,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-08 task-20 (e2e): py language plumbing detection.
+    /// Python language plumbing detection.
     /// `auto_detect_languages` selects `py` only for real `.py`/`.pyi`
     /// sources: a `.pyx`-only tree and a tree whose only Python lives under
     /// `site-packages`/`.venv`/`venv` never trigger it; and
@@ -9720,7 +10360,7 @@ mod e2e {
             // Force a re-scan (the fast-path would otherwise reuse the DB),
             // then install the real pyfrontend and re-run.
             let _ = std::fs::remove_file(repo_dir.join("apg/.trans/db.lbug"));
-            let _ = std::fs::remove_dir_all(repo_dir.join(".git/apg/facts"));
+            clear_shared_fact_store(&repo_dir);
             let real = testutil::apg_bin()
                 .parent()
                 .expect("apg binary has a parent")
@@ -9741,7 +10381,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-02 task-18 (e2e): the agent language registration's
+    /// The agent language registration's
     /// directory-bound facets. `available_languages` reports `agent` only when
     /// an `agentfrontend` artifact is installed (driven through the real CLI
     /// with an isolated `APG_FRONTEND_DIR`), an empty isolated frontends dir
@@ -9818,7 +10458,7 @@ mod e2e {
             // each probe re-runs the language selection.
             let force_rescan = || {
                 let _ = std::fs::remove_file(repo_dir.join("apg/.trans/db.lbug"));
-                let _ = std::fs::remove_dir_all(repo_dir.join(".git/apg/facts"));
+                clear_shared_fact_store(&repo_dir);
             };
 
             let scan = run(&fe);
@@ -9891,7 +10531,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// csharp-projects phase-02 task-7 (e2e): `auto_detect_languages` detects
+    /// `auto_detect_languages` detects
     /// `csharp` in a tree whose only C# file is a `.csx`, a `.cshtml` or a
     /// `.razor` (detection walks the filesystem; `available` is passed in, so
     /// no staged csharpfrontend is needed).
@@ -9914,7 +10554,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// powershell-frontend phase-07 task-7 (e2e): `auto_detect_languages`
+    /// `auto_detect_languages`
     /// detects `ps` from `.ps1`/`.psm1`/`.psd1` in any letter case and at
     /// depth, never from a bare `.ps` or a pruned `target/`, and only when
     /// `ps` is available (`available` is passed in, so no staged psfrontend).
@@ -9956,7 +10596,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// schema-alignment phase-03 task-12 (e2e, scratch /tmp repo, CANDIDATE
+    /// An agent-definition scan (scratch /tmp repo, CANDIDATE
     /// binary only — `global.constraint.no-real-project-test`): a REAL scan of
     /// a checkout carrying agent definitions yields one tier-4 Agent node per
     /// definition file — `agent.<file-stem>`, located at the definition's
@@ -10117,7 +10757,145 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-08 task-17/20 (e2e): a mixed Go + Python repo scans BOTH
+    /// A zero-target incremental scan on a scratch /tmp repo (real `apg init` +
+    /// real `apg scan`, CANDIDATE binary only —
+    /// `global.constraint.no-real-project-test`) keeps the Agent roster and the
+    /// Task→Agent `AssignedTo` rows without double-emitting the roster. An
+    /// empty commit moves HEAD with the tree untouched, so the recorded scan is
+    /// an ancestor of HEAD with an empty delta: every frontend runs UNFILTERED
+    /// (an empty target list means "no filter"), and the agent frontend is the
+    /// roster's sole source. Without the `run_pipeline` guard a zero-target delta
+    /// re-emitted the previous roster on top of that unfiltered emission — every
+    /// Agent identity streamed twice, its one-source invariant broken — and
+    /// this pins the single-emitter outcome alongside the plan task's
+    /// `--assigned-to` row.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch /tmp repo scanned by the candidate binary); run via cargo test-e2e"]
+    fn zero_target_incremental_scan_keeps_the_agent_roster_without_duplicates() {
+        let (base, repo_dir) = winb_scratch(
+            "zero-target-roster",
+            &[
+                ("main.go", "package main\n\nfunc main() {}\n"),
+                (
+                    ".opencode/agents/implementer.md",
+                    "# Implementer\n\nCore implementation.\n",
+                ),
+            ],
+        );
+        let home = base.join("home");
+        let home_s = home.to_str().unwrap().to_string();
+        let run = |dir: &Path, args: &[&str]| -> std::process::Output {
+            let out = testutil::ApgCommand::new(args)
+                .cwd(dir)
+                .env("HOME", &home_s)
+                .output();
+            assert!(
+                out.status.success(),
+                "{args:?} in {}: {}{}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+        let stderr_of = |out: &std::process::Output| -> String {
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+
+        run(&repo_dir, &["init", "."]);
+        scratch_commit_all(&repo_dir, "apg init");
+        // The main scan records the fact store and seeds the Agent roster.
+        run(&repo_dir, &["scan", "."]);
+        run(&repo_dir, &["project", "start", "demo"]);
+        let wt = repo_dir.join("apg").join(".worktrees").join("demo");
+        assert!(wt.is_dir(), "the project worktree must exist");
+
+        // The task's `--assigned-to` resolves against the branch graph's Agent
+        // roster and lands in the transient plan store the scan projects.
+        run(
+            &wt,
+            &["plan", "add", "demo", "--title", "Demo", "--strategy", "s"],
+        );
+        run(
+            &wt,
+            &[
+                "plan",
+                "add",
+                "demo",
+                "phase",
+                "1",
+                "--title",
+                "P1",
+                "--deliverable",
+                "D",
+            ],
+        );
+        run(
+            &wt,
+            &[
+                "plan",
+                "add",
+                "demo",
+                "task",
+                "1",
+                "1",
+                "--title",
+                "T1",
+                "--assigned-to",
+                "agent.implementer",
+            ],
+        );
+
+        // Move HEAD without touching the tree: the recorded scan is an ancestor
+        // of HEAD with an empty delta, so the scan is a zero-target incremental
+        // one and every frontend runs unfiltered.
+        let repo = git2::Repository::open(&wt).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let sig = repo.signature().unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "empty commit: nothing in the tree changed",
+            &head.tree().unwrap(),
+            &[&head],
+        )
+        .unwrap();
+
+        let scan_stderr = stderr_of(&run(&wt, &["scan", "."]));
+        assert!(
+            scan_stderr.contains("[scan] incremental: 0 target file(s),"),
+            "the empty commit must drive the zero-target incremental path: {scan_stderr}"
+        );
+        assert!(
+            scan_stderr.contains("[scan] running agent frontend"),
+            "the zero-target scan must emit the roster through the agent frontend: {scan_stderr}"
+        );
+
+        // The roster is emitted exactly once — the agent frontend's own
+        // unfiltered emission, never a second pipeline re-emit.
+        assert_eq!(
+            db_query(&wt, "MATCH (a:Agent) RETURN a.fqn"),
+            vec![vec!["agent.implementer".to_string()]],
+            "the zero-target scan must keep exactly one Agent row, not double-emit it"
+        );
+        // The plan task's assignment survives the zero-target incremental scan.
+        assert_eq!(
+            db_query(
+                &wt,
+                "MATCH (t:Task)-[:AssignedTo]->(a:Agent) RETURN t.fqn, a.fqn",
+            ),
+            vec![vec![
+                "demo/plan.phase-01.task-1".to_string(),
+                "agent.implementer".to_string(),
+            ]],
+            "the Task→Agent AssignedTo row must survive the zero-target incremental scan"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A mixed Go + Python repo scans BOTH
     /// frontends into ONE graph — py auto-detects alongside go, both
     /// frontends run, the merged graph carries a py symbol and its resolved
     /// call edge with zero `shadowed_modules`, and the py frontend honours
@@ -10197,7 +10975,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-03 task-6: the scan-time toolchain preflight on the spawn path.
+    /// The scan-time toolchain preflight on the spawn path.
     /// A scratch `/tmp` git repo with an isolated frontends dir carrying a
     /// stub `gofrontend` (so `go` is selectable) and a stripped `PATH` (so
     /// the `go` tool is absent) must fail `apg scan` with the named,
@@ -10274,41 +11052,22 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// apg-0.17.0 phase-03 task-10 (e2e, scratch /tmp repo, CANDIDATE binary
+    /// A structural-scan acceptance (scratch /tmp repo, CANDIDATE binary
     /// only — `global.constraint.no-real-project-test`): a REAL scan with the
     /// bundled structural scanner emits a File node for every tracked file it
     /// claims, while the code frontend keeps its own file.
     ///
-    /// `build.rs` does not stage `structfrontend` until phase-04, so the
-    /// test is self-sufficient: it builds the isolated `src/structlib` crate
-    /// and stages its binary into a per-test frontends dir (with the
-    /// profile's `gofrontend`) that the spawned scan resolves via
-    /// `APG_FRONTEND_DIR` — the shared profile dir is never touched.
+    /// `build.rs` stages `structfrontend` beside the profile's `gofrontend`
+    /// into `target/<profile>/frontends`, so the test drives the profile's
+    /// staged artefacts — resolved through [`md_frontend_bin`], the same
+    /// staged-frontend path the candidate itself spawns — and copies them
+    /// into a per-test frontends dir the spawned scan resolves via
+    /// `APG_FRONTEND_DIR`, leaving the shared profile dir untouched. Build
+    /// them first: `cargo build`.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch /tmp repo + staged structfrontend + spawned apg); run via cargo test-e2e"]
     fn structural_scan_emits_file_node_per_tracked_file() {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let struct_bin = manifest_dir.join("src/structlib/target/debug/structfrontend");
-        if !struct_bin.is_file() {
-            let status = std::process::Command::new("cargo")
-                .args([
-                    "build",
-                    "--manifest-path",
-                    "src/structlib/Cargo.toml",
-                    "--bin",
-                    "structfrontend",
-                ])
-                .current_dir(manifest_dir)
-                .status()
-                .expect("run cargo build for src/structlib");
-            assert!(status.success(), "src/structlib must build");
-        }
-        assert!(
-            struct_bin.is_file(),
-            "structfrontend not built at {} — run: cargo build --manifest-path \
-                 src/structlib/Cargo.toml --bin structfrontend",
-            struct_bin.display()
-        );
+        let struct_bin = md_frontend_bin();
 
         let (base, repo_dir, home) = md_scratch(
             "structural-files",
@@ -10326,7 +11085,7 @@ mod e2e {
             ],
         );
 
-        // A per-test frontends dir: the built structfrontend + the profile's
+        // A per-test frontends dir: the staged structfrontend + the profile's
         // real gofrontend (the code frontend whose file the structural
         // scanner must NOT claim).
         let fe = base.join("frontends");
@@ -10437,37 +11196,18 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// apg-0.17.0 phase-03 task-11 (e2e, scratch /tmp repo, CANDIDATE binary
-    /// only): a REAL scan with a root Markdown file renders the repo-root
+    /// A structural Markdown-root acceptance (scratch /tmp repo, CANDIDATE
+    /// binary only): a REAL scan with a root Markdown file renders the repo-root
     /// module repo-relative as `md.` (never the checkout basename), keeps
     /// the non-root `md.*` module and the heading Structs unchanged, and
-    /// `md.` Contains the repo-root File. Self-sufficient staging (phase-04
-    /// owns the build.rs staging), so the shared profile dir is untouched.
+    /// `md.` Contains the repo-root File. Drives the profile's staged
+    /// `structfrontend` — resolved through [`md_frontend_bin`], the same
+    /// staged-frontend path the candidate itself spawns — copied into a
+    /// per-test frontends dir, leaving the shared profile dir untouched.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch /tmp repo + staged structfrontend + spawned apg); run via cargo test-e2e"]
     fn structural_markdown_repo_root_renders_md_root() {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let struct_bin = manifest_dir.join("src/structlib/target/debug/structfrontend");
-        if !struct_bin.is_file() {
-            let status = std::process::Command::new("cargo")
-                .args([
-                    "build",
-                    "--manifest-path",
-                    "src/structlib/Cargo.toml",
-                    "--bin",
-                    "structfrontend",
-                ])
-                .current_dir(manifest_dir)
-                .status()
-                .expect("run cargo build for src/structlib");
-            assert!(status.success(), "src/structlib must build");
-        }
-        assert!(
-            struct_bin.is_file(),
-            "structfrontend not built at {} — run: cargo build --manifest-path \
-                 src/structlib/Cargo.toml --bin structfrontend",
-            struct_bin.display()
-        );
+        let struct_bin = md_frontend_bin();
 
         let (base, repo_dir, home) = md_scratch(
             "structural-md-root",
@@ -10557,14 +11297,14 @@ mod e2e {
     // committed default lib+bin fixture would panic the repo's own scan).
     // -------------------------------------------------------------------
 
-    /// libbin-fix (e2e): a scratch DEFAULT lib + bin Cargo package —
+    /// A scratch DEFAULT lib + bin Cargo package —
     /// `[package] name = "foo"` with an auto-discovered `src/lib.rs` (lib)
     /// and `src/main.rs` (bin), both rendering the same display name — must
     /// ingest without the duplicate-FQN panic, and its two crate roots must
     /// render DISTINCT module FQNs, each enumerable under its own prefix
     /// (the lib marker under one root, the bin marker under the other).
     ///
-    /// The post-fix disambiguating suffix is deliberately NOT pinned: the
+    /// The disambiguating suffix is deliberately NOT pinned: the
     /// frontend owns that spelling. Only the PRESERVATION of already-scanned
     /// FQNs is a contract — pinned by
     /// [`rust_multitarget_crate_fqns_are_stable`].
@@ -10636,7 +11376,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&repo.root);
     }
 
-    /// libbin-fix (e2e) regression: a DISTINCT-name multi-target Cargo
+    /// A DISTINCT-name multi-target Cargo
     /// package — `[package] name = "foo"`, `[lib] name = "foo"`,
     /// `[[bin]] name = "foo-cli"` — must keep EXACTLY its current crate-root
     /// module FQNs. The collision-only disambiguation must not leak into a
@@ -10715,8 +11455,8 @@ mod e2e {
     // never on a process-spawn race.
     // -------------------------------------------------------------------
 
-    /// Phase-09 task-1 (e2e, scratch /tmp repo, real `apg init` + real
-    /// `apg scan`): a successful scan of a checkout leaves that checkout's
+    /// A real `apg init` + real `apg scan` on a scratch /tmp repo: a
+    /// successful scan of a checkout leaves that checkout's
     /// graph fresh. Four arms in one test:
     ///
     /// - **A (sequential).** Every iteration commits a real source change in
@@ -10726,20 +11466,16 @@ mod e2e {
     ///   non-fast-path, the immediate `apg plan verify` never reports the stale
     ///   refusal and verifies green, and a second immediate verify with no scan
     ///   between agrees.
-    /// - **B (session teardown — the post-fix integration guard, not a
-    ///   reproducer).** Ten times: a detached `apg session start`, one durable
-    ///   `apg node add` admitted through it, `apg session save`, `apg session
-    ///   end`, then IMMEDIATELY a real `apg scan` (exit 0 asserted) and
-    ///   IMMEDIATELY `apg plan verify`, plus a second verify with no scan
-    ///   between that agrees. With the bounded socket-gone wait in place, that
-    ///   teardown leaves the checkout fresh. GREEN BEFORE that fix is the
-    ///   EXPECTED outcome here — the raced window is microseconds wide and this
-    ///   arm's next readers are spawned long afterwards — so it is recorded as
-    ///   the expected pre-fix result, never a diagnosis finding and never a
-    ///   reason to weaken the arm. The deterministic evidence for the teardown
-    ///   mechanism is `git_e2e::dead_session_socket_makes_the_graph_unfresh`.
-    /// - **C1 (task 6 — the extended lock precedes the staleness check;
-    ///   deterministic inverse hold).** A committed-but-unscanned source change
+    /// - **B (per-invocation write → scan → verify — the integration guard, not
+    ///   a reproducer).** Ten times: one durable `apg node add` (its own
+    ///   per-invocation write — node file, exactly one commit, projection and
+    ///   scan-meta re-anchor), then IMMEDIATELY a real `apg scan` (exit 0
+    ///   asserted) and IMMEDIATELY `apg plan verify`, plus a second verify with
+    ///   no scan between that agrees. The write and the scan each take the
+    ///   blocking worktree lock, so the scan runs between writes and settles the
+    ///   checkout fresh.
+    /// - **C1 (the extended lock precedes the staleness check; deterministic
+    ///   inverse hold).** A committed-but-unscanned source change
     ///   leaves the branch graph genuinely stale; the TEST acquires the
     ///   extended `apg/.trans/specs.lock` via
     ///   `apg::artifacts::acquire_spec_lock` and holds it while spawning
@@ -10747,19 +11483,19 @@ mod e2e {
     ///   per-process-reentrant flock blocks it cross-process: by a bounded
     ///   deadline it has NOT exited, then the test drops the guard and the child
     ///   still exits non-zero carrying the stale refusal — the fail-closed
-    ///   predicate refuses after the wait, nothing weakened. Before task 6 the
-    ///   child refused immediately while the test held the lock, so this arm is
-    ///   red.
-    /// - **C2 (task 5 — the scan holds the lock across its whole rebuild;
-    ///   deterministic inverse hold).** The TEST acquires the same lock and
+    ///   predicate refuses after the wait, nothing weakened. A check that ran
+    ///   before acquiring the lock would refuse immediately while the test
+    ///   holds it, so this arm guards the ordering.
+    /// - **C2 (the scan holds the lock across its whole rebuild; deterministic
+    ///   inverse hold).** The TEST acquires the same lock and
     ///   holds it across a real non-fast-path `apg scan .` (pinned by the same
     ///   `fast-path` stderr assertion): by the same bounded deadline the scan has
     ///   NOT exited and `apg::git::is_stale` still reports the graph stale —
     ///   nothing was published under the hold, and `is_stale` is false on a
     ///   missing DB, so a rebuild that unlinked it fails this conjunct too.
     ///   Dropping the guard lets the scan exit 0 with its normal output and the
-    ///   graph then reads fresh. Before task 5 the scan completed and/or
-    ///   published while the test held the lock, so this arm is red.
+    ///   graph then reads fresh. A scan that completed and/or published while
+    ///   the test held the lock fails this arm.
     ///
     /// No spawn race: a verify spawned a few milliseconds after a scan can win
     /// the flock before the scan's preflight and legitimately refuse stale on
@@ -10767,7 +11503,7 @@ mod e2e {
     /// `is_stale`; scan: preflight → lock), so process-spawn ordering cannot
     /// prove the wait. The reproduce-or-diagnose contract is carried by the
     /// deterministic inverse-hold arms C1 and C2 alone; A and B stay the
-    /// sequential and session-teardown integration guards.
+    /// sequential and per-invocation-write integration guards.
     #[test]
     #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
     fn scan_then_immediate_plan_verify_treats_the_branch_graph_as_fresh() {
@@ -10901,30 +11637,23 @@ mod e2e {
             );
         }
 
-        // --- Window B (session teardown, the post-fix integration guard — NOT
-        // a reproducing arm): a clean teardown followed IMMEDIATELY by a real
-        // scan and a verify must leave the checkout's graph fresh. Green before
-        // the bounded socket-gone wait is the EXPECTED pre-fix outcome (the
-        // raced window is microseconds wide and this arm's next readers are
-        // spawned long after it); the deterministic evidence for the teardown
-        // mechanism is `git_e2e::dead_session_socket_makes_the_graph_unfresh`.
+        // --- Window B (per-invocation write → scan → verify, the integration
+        // guard — NOT a reproducing arm): a durable write completed in its own
+        // invocation, followed IMMEDIATELY by a real scan and a verify, must
+        // leave the checkout's graph fresh. ---
         for i in 0..10 {
-            let session = testutil::start_session_process(&wt, &home);
             let name = format!("teardown-{i}");
+            // The write is its own invocation: node file, exactly one commit,
+            // projection and scan-meta re-anchor, then release.
             run(&wt, &["node", "add", "global", "constraint", name.as_str()]);
-            run(&wt, &["session", "save"]);
-            run(&wt, &["session", "end"]);
 
-            // IMMEDIATELY, with no reaping wait between `end` and the scan: the
-            // session process is reaped only after both verifies have run, so
-            // this keeps the teardown → scan → verify sequence inside the
-            // window under guard. `run` asserts the scan's exit 0.
+            // IMMEDIATELY: a real scan between writes. `run` asserts exit 0.
             run(&wt, &["scan", "."]);
 
             let first = run(&wt, &["plan", "verify", "demo"]);
             assert!(
                 !format!("{}{}", stdout_of(&first), stderr_of(&first)).contains(STALE),
-                "window B iteration {i}: the immediate post-teardown verify must not \
+                "window B iteration {i}: the immediate post-write verify must not \
                  refuse stale: {}{}",
                 stdout_of(&first),
                 stderr_of(&first)
@@ -10934,7 +11663,7 @@ mod e2e {
             let second = run(&wt, &["plan", "verify", "demo"]);
             assert!(
                 !format!("{}{}", stdout_of(&second), stderr_of(&second)).contains(STALE),
-                "window B iteration {i}: the repeated post-teardown verify must agree the \
+                "window B iteration {i}: the repeated post-write verify must agree the \
                  graph is fresh: {}{}",
                 stdout_of(&second),
                 stderr_of(&second)
@@ -10943,13 +11672,6 @@ mod e2e {
                 second.status.success(),
                 first.status.success(),
                 "window B iteration {i}: the two immediate verifies must agree"
-            );
-
-            let ended = session.child.wait_with_output().unwrap();
-            assert!(
-                ended.status.success(),
-                "window B iteration {i}: the session must end cleanly: {}",
-                String::from_utf8_lossy(&ended.stderr)
             );
         }
 
@@ -11076,8 +11798,8 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-09 task-3 (e2e, scratch /tmp repo, real `apg init` + real
-    /// `apg scan`): after a real scan, an immediate NON-SESSION bookkeeping
+    /// A real `apg init` + real `apg scan` on a scratch /tmp repo: after a
+    /// real scan, an immediate NON-SESSION bookkeeping
     /// mutation proceeds instead of refusing stale, a second non-session
     /// mutation agrees, and `apg review list` then shows the attached feedback.
     ///
@@ -11237,7 +11959,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-01 task-1 (e2e): the full-scan realization matrix for a ROOT
+    /// The full-scan realization matrix for a ROOT
     /// crate. A planned `Module`, `File`, `Struct` and `Function` each declared
     /// at its root-crate FQN must be REALIZED by the next full load — the
     /// placeholder replaced by the scanned declaration: `status` cleared, the
@@ -11258,7 +11980,7 @@ mod e2e {
     #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/rust frontend/db.lbug); run via cargo test-e2e"]
     fn planned_node_of_every_kind_realizes_on_a_full_scan() {
         /// Asserts one kind's outcome and appends its observed row to the
-        /// evidence matrix, so a red run names every kind's pre-fix state.
+        /// evidence matrix, so a red run names every kind's realized state.
         fn check(
             recs: &[serde_json::Value],
             kind: &str,
@@ -11455,7 +12177,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-02 task-3 / phase-06 task-1 (e2e): a planned `Module`, `File`,
+    /// A planned `Module`, `File`,
     /// `Struct` and `Function` authored at a SEPARATE, non-root cargo
     /// package's identities realize exactly like a root-crate planned
     /// `Function` — status cleared, location filled (except the location-less
@@ -11661,7 +12383,6 @@ mod e2e {
         run(&repo_dir, &["project", "start", "demo"]);
         let wt = repo_dir.join("apg").join(".worktrees").join("demo");
         assert!(wt.is_dir(), "the project worktree must exist");
-        let facts = repo_dir.join(".git/apg/facts");
 
         // Declare the delta through the real authoring surface: the separate
         // crate's Module + File + Struct + Function, and the root crate's
@@ -11701,7 +12422,7 @@ mod e2e {
         // realization must replace. Dropping the database and the shared fact
         // store forces the full path (the plan store survives).
         let _ = std::fs::remove_file(wt.join("apg/.trans/db.lbug"));
-        let _ = std::fs::remove_dir_all(&facts);
+        clear_shared_fact_store(&repo_dir);
         let pre = run(&wt, &["scan", ".", "--language", "rust"]);
         assert!(
             !stderr_of(&pre).contains("full load skipped"),
@@ -11803,7 +12524,7 @@ mod e2e {
         // arrive (the plan store survives) and the scanned declarations must
         // still win.
         let _ = std::fs::remove_file(wt.join("apg/.trans/db.lbug"));
-        let _ = std::fs::remove_dir_all(&facts);
+        clear_shared_fact_store(&repo_dir);
         let full_err = stderr_of(&run(&wt, &["scan", ".", "--language", "rust"]));
         assert!(
             !full_err.contains("full load skipped"),
@@ -11884,7 +12605,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-07 task-3 (e2e): the CLI regression shape for the cached-fact
+    /// The CLI regression shape for the cached-fact
     /// assembly. A planned `Function` authored at its rooted FQN realizes on
     /// the scan that lands its code; a later UNRELATED commit (a different
     /// source file) leaves `src/lib.rs` byte-identical, so the follow-on scan
@@ -12053,9 +12774,9 @@ mod e2e {
         run(&repo_dir, &["project", "start", "demo"]);
         let wt = repo_dir.join("apg").join(".worktrees").join("demo");
         assert!(wt.is_dir(), "the project worktree must exist");
-        let facts = repo_dir.join(".git/apg/facts");
+        let facts = shared_store_root(&repo_dir).join("facts.db");
         assert!(
-            facts.is_dir(),
+            facts.is_file(),
             "the shared fact store must exist at {}",
             facts.display()
         );
@@ -12192,7 +12913,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Phase-04 task-11: the discard-and-rebuild oracle for BOTH recovery
+    /// The discard-and-rebuild oracle for BOTH recovery
     /// surfaces, over BOTH unclean-exit causes a live-session-free database can
     /// carry — PENDING STATE (an admitted-but-unsaved durable row and a
     /// pending-removal ledger identity) and an UNRECOGNISED TABLE SHAPE (a node
@@ -12203,10 +12924,11 @@ mod e2e {
     ///   is skipped, `discard_derived_index` removes `db.lbug` with its
     ///   `.wal`/`.shm` sidecars, and the full load rebuilds it from the durable
     ///   `apg/layers/**` node files.
-    /// * `apg query`: with no live session `Coordinator::reclaim_stale_socket`
-    ///   classifies the database and, for either cause, runs the same
-    ///   rebuilding full scan before the read-only open — the recovery the
-    ///   dead-socket e2e already pins, reached here without a socket.
+    /// * `apg query`: a read is a per-invocation **read-only** open — it takes
+    ///   no lock and never writes, so it does NOT rebuild the derived index (the
+    ///   retired daemon's `reclaim_stale_socket` is gone). The query arms prove
+    ///   the read leaves either cause in place, the recovery scan then rebuilds,
+    ///   and a fresh read serves exactly the committed durable rows.
     ///
     /// Each case starts from a FRESH baseline (the hermetic scan over a
     /// committed, whole-model-valid `apg/layers/**` tree), injects exactly one
@@ -12419,7 +13141,7 @@ mod e2e {
         assert_rebuilt();
         assert_extra_table_gone();
 
-        // ---- (3) PENDING STATE + query -----------------------------------
+        // ---- (3) PENDING STATE + query: a read is read-only; the scan recovers -
         reset();
         inject_pending();
         let q = testutil::spawn_apg(
@@ -12428,13 +13150,45 @@ mod e2e {
         );
         assert!(
             q.status.success(),
-            "the pending-state recovery query must succeed: {}",
+            "the pending-state read-only query must succeed: {}",
             String::from_utf8_lossy(&q.stderr)
         );
-        let qerr = String::from_utf8_lossy(&q.stderr);
         assert!(
-            qerr.contains("carries pending state"),
-            "the query must reclaim and rebuild the pending-state DB: {qerr}"
+            !String::from_utf8_lossy(&q.stderr).contains("carries pending state"),
+            "a read-only invocation must not rebuild the derived index: {}",
+            String::from_utf8_lossy(&q.stderr)
+        );
+        // The read wrote nothing: the injected pending state survives it.
+        assert!(
+            apg::artifacts::db_has_pending_state(&wt_apg),
+            "a read-only invocation must leave the pending state in place"
+        );
+        assert!(
+            !apg::git::is_fresh(&wt_apg),
+            "a read must not make the stale graph fresh"
+        );
+        // The recovery surface is the scan.
+        let scan = testutil::spawn_apg(&["scan", "."], &wt);
+        assert!(
+            scan.status.success(),
+            "the pending-state recovery scan must succeed: {}",
+            String::from_utf8_lossy(&scan.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&scan.stderr).contains("[load] database carries pending state"),
+            "the scan must classify the pending state as an unclean exit: {}",
+            String::from_utf8_lossy(&scan.stderr)
+        );
+        assert_rebuilt();
+        // After the recovery scan a fresh read serves exactly the durable rows.
+        let q = testutil::spawn_apg(
+            &["query", "MATCH (n:Requirement) RETURN n.fqn ORDER BY n.fqn"],
+            &wt,
+        );
+        assert!(
+            q.status.success(),
+            "the recovered-state query must succeed: {}",
+            String::from_utf8_lossy(&q.stderr)
         );
         let stdout = String::from_utf8_lossy(&q.stdout);
         assert!(
@@ -12450,9 +13204,8 @@ mod e2e {
             ],
             "the recovered query must serve exactly the durable apg/layers requirements"
         );
-        assert_rebuilt();
 
-        // ---- (4) SHAPE CHANGE + query ------------------------------------
+        // ---- (4) SHAPE CHANGE + query: a read is read-only; the scan recovers -
         reset();
         inject_shape();
         let q = testutil::spawn_apg(
@@ -12461,13 +13214,20 @@ mod e2e {
         );
         assert!(
             q.status.success(),
-            "the shape-changed recovery query must succeed (no binder error): {}",
+            "the shape-changed read-only query must succeed (no binder error): {}",
             String::from_utf8_lossy(&q.stderr)
         );
-        let qerr = String::from_utf8_lossy(&q.stderr);
         assert!(
-            qerr.contains("unrecognised table shape"),
-            "the query must reclaim and rebuild the unrecognised-shape DB: {qerr}"
+            !String::from_utf8_lossy(&q.stderr).contains("unrecognised table shape"),
+            "a read-only invocation must not rebuild the derived index: {}",
+            String::from_utf8_lossy(&q.stderr)
+        );
+        // The read left the unrecognised shape in place; the scan recovers it.
+        let scan = testutil::spawn_apg(&["scan", "."], &wt);
+        assert!(
+            scan.status.success(),
+            "the shape-changed recovery scan must succeed: {}",
+            String::from_utf8_lossy(&scan.stderr)
         );
         assert_eq!(
             csv_rows(String::from_utf8_lossy(&q.stdout).into_owned()),
@@ -12476,7 +13236,7 @@ mod e2e {
                 LAYERS_REQUIREMENTS[0].to_string(),
                 LAYERS_REQUIREMENTS[1].to_string(),
             ],
-            "the recovered query must serve the rebuilt apg/layers rows"
+            "the read over the unrecognised-shape DB must serve the durable apg/layers rows"
         );
         assert_rebuilt();
         assert_extra_table_gone();
@@ -12484,9 +13244,9 @@ mod e2e {
         testutil::remove(&repo);
     }
 
-    /// Phase-07 task-1 — the netbeans-scale acceptance. The whole delta-splice
-    /// win is only worth its complexity if, on a repository of the scale the
-    /// win was designed for, ONE edited file rescans in bounded time while
+    /// The netbeans-scale acceptance. The whole delta-splice design is only
+    /// worth its complexity if, on a repository of the scale it was designed
+    /// for, ONE edited file rescans in bounded time while
     /// still publishing a database indistinguishable from a full rebuild and
     /// still refusing to splice a spec-only delta.
     ///
@@ -12536,7 +13296,7 @@ mod e2e {
         /// column unset, both meaning "no properties" (the same normalisation
         /// the `splice_e2e` every-table oracle applies).
         fn every_table_snapshot(path: &Path) -> BTreeMap<String, usize> {
-            let db = Database::new(path, SystemConfig::default().read_only(true)).unwrap();
+            let db = Database::new(path, fixture_db_config().read_only(true)).unwrap();
             let conn = Connection::new(&db).unwrap();
             let (names, tables) =
                 splice::query_rows(&conn, "CALL show_tables() RETURN name, type").unwrap();
@@ -12827,6 +13587,966 @@ mod e2e {
                 .iter()
                 .any(|r| db_text(r, 0) == "global.constraint.acceptance-spec-only"),
             "the full load must project the new authored Constraint row (a splice writes no authored row): {constraint_rows:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The cached (previous-scan) database carries the
+    /// caller's edge to a function the current tree RENAMED AWAY. The rescan
+    /// must CLOSE the graph over the live FQNs: the vanished-target edge is
+    /// dropped, no `UnresolvedTarget` is fabricated for the vanished FQN, a
+    /// genuine unresolved-target edge survives, and every surviving edge
+    /// endpoint is a real node or a live unresolved target.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/db.lbug/fact store); run via cargo test-e2e"]
+    fn renamed_away_target_edge_is_dropped_and_the_scan_graph_stays_closed() {
+        let (base, repo_dir) = winb_scratch("closed-graph-rename", &winb_go_fixture());
+        let home = base.join("home");
+        // The caller starts with a genuine external reference beside its call to
+        // the leaf, so the live unresolved-target edge spans the whole test.
+        std::fs::write(
+            repo_dir.join("b/b.go"),
+            "package b\n\nimport (\n\t\"fmt\"\n\n\t\"scratch/a\"\n)\n\ntype B struct {\n\tA a.A\n}\n\nfunc Foo() int {\n\tfmt.Println(\"foo\")\n\treturn a.Leaf()\n}\n",
+        )
+        .unwrap();
+        scratch_commit_all(&repo_dir, "call fmt");
+        let _ = winb_run(&repo_dir, &home, &["init", "."]);
+        scratch_commit_all(&repo_dir, "apg init");
+        let cold = winb_run(&repo_dir, &home, &["scan", "."]);
+        assert!(
+            cold.status.success(),
+            "cold scan: {}",
+            String::from_utf8_lossy(&cold.stderr)
+        );
+
+        let old = "go.scratch/a.Leaf";
+        let new = "go.scratch/a.Leaf2";
+        // The cached database holds the caller's edge to the old FQN.
+        let cached_edge = db_query(
+            &repo_dir,
+            &format!(
+                "MATCH (a:Function)-[:Calls]->(b:Function) WHERE a.fqn = 'go.scratch/b.Foo' \
+                 AND b.fqn = '{old}' RETURN a.fqn"
+            ),
+        );
+        assert_eq!(
+            cached_edge.len(),
+            1,
+            "the previous scan's database carries the edge to the old FQN"
+        );
+        // ...and a genuine external reference, the live unresolved target.
+        let unresolved_before = db_query(
+            &repo_dir,
+            "MATCH (a:Function)-[:UnresolvedCall]->(u:UnresolvedTarget) \
+             WHERE a.fqn = 'go.scratch/b.Foo' RETURN u.fqn",
+        );
+        assert!(
+            unresolved_before
+                .iter()
+                .any(|r| db_text(r, 0).contains("Println")),
+            "the fixture carries a genuine unresolved target: {unresolved_before:?}"
+        );
+
+        // Rename `Leaf` to `Leaf2` and keep the tree compilable, so the old
+        // FQN vanishes while the caller re-resolves to the new one.
+        std::fs::write(
+            repo_dir.join("a/a.go"),
+            "package a\n\ntype A struct {\n\tX int\n}\n\nfunc Leaf2() int { return 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("b/b.go"),
+            "package b\n\nimport (\n\t\"fmt\"\n\n\t\"scratch/a\"\n)\n\ntype B struct {\n\tA a.A\n}\n\nfunc Foo() int {\n\tfmt.Println(\"foo\")\n\treturn a.Leaf2()\n}\n",
+        )
+        .unwrap();
+        scratch_commit_all(&repo_dir, "rename Leaf to Leaf2");
+        let inc = winb_run(&repo_dir, &home, &["scan", "."]);
+        let inc_err = String::from_utf8_lossy(&inc.stderr).into_owned();
+        assert!(inc.status.success(), "incremental scan: {inc_err}");
+        assert!(
+            inc_err.contains("[scan] incremental:"),
+            "the rename must take the delta dispatch: {inc_err}"
+        );
+
+        // The vanished FQN names no node and is an endpoint of no edge.
+        for label in [
+            "Language",
+            "Module",
+            "File",
+            "Struct",
+            "Function",
+            "UnresolvedTarget",
+        ] {
+            let rows = db_query(
+                &repo_dir,
+                &format!("MATCH (n:{label}) WHERE n.fqn = '{old}' RETURN n.fqn"),
+            );
+            assert!(
+                rows.is_empty(),
+                "the vanished FQN must name no {label} node: {rows:?}"
+            );
+        }
+        for table in [
+            "Contains",
+            "Calls",
+            "Uses",
+            "UnresolvedCall",
+            "UnresolvedUse",
+        ] {
+            let rows = db_query(
+                &repo_dir,
+                &format!(
+                    "MATCH (a)-[:{table}]->(b) WHERE a.fqn = '{old}' OR b.fqn = '{old}' \
+                     RETURN a.fqn, b.fqn"
+                ),
+            );
+            assert!(
+                rows.is_empty(),
+                "no {table} edge may name the vanished FQN: {rows:?}"
+            );
+        }
+        // No fabricated unresolved target recycles the vanished real FQN.
+        let fabricated = db_query(
+            &repo_dir,
+            "MATCH (n:UnresolvedTarget) WHERE n.fqn CONTAINS 'Leaf' RETURN n.fqn",
+        );
+        assert!(
+            fabricated.is_empty(),
+            "a vanished real FQN is never recycled into an unresolved target: {fabricated:?}"
+        );
+
+        // The renamed function landed and the caller re-resolved to it.
+        let renamed_edge = db_query(
+            &repo_dir,
+            &format!(
+                "MATCH (a:Function)-[:Calls]->(b:Function) WHERE a.fqn = 'go.scratch/b.Foo' \
+                 AND b.fqn = '{new}' RETURN a.fqn"
+            ),
+        );
+        assert_eq!(
+            renamed_edge.len(),
+            1,
+            "the caller's edge re-resolved to the renamed function"
+        );
+
+        // The genuine unresolved-target edge survived.
+        let unresolved_after = db_query(
+            &repo_dir,
+            "MATCH (a:Function)-[:UnresolvedCall]->(u:UnresolvedTarget) \
+             WHERE a.fqn = 'go.scratch/b.Foo' RETURN u.fqn",
+        );
+        assert!(
+            unresolved_after
+                .iter()
+                .any(|r| db_text(r, 0).contains("Println")),
+            "the live unresolved-target edge must survive: {unresolved_after:?}"
+        );
+
+        // The closed-graph invariant: every surviving edge endpoint is a real
+        // node or a live unresolved target.
+        let mut live: BTreeSet<String> = BTreeSet::new();
+        for label in [
+            "Language",
+            "Module",
+            "File",
+            "Struct",
+            "Function",
+            "Agent",
+            "UnresolvedTarget",
+        ] {
+            for row in db_query(&repo_dir, &format!("MATCH (n:{label}) RETURN n.fqn")) {
+                live.insert(db_text(&row, 0));
+            }
+        }
+        for table in [
+            "Contains",
+            "Calls",
+            "Uses",
+            "UnresolvedCall",
+            "UnresolvedUse",
+        ] {
+            for row in db_query(
+                &repo_dir,
+                &format!("MATCH (a)-[:{table}]->(b) RETURN a.fqn, b.fqn"),
+            ) {
+                for i in [0, 1] {
+                    let endpoint = db_text(&row, i);
+                    assert!(
+                        live.contains(&endpoint),
+                        "a {table} edge has a dangling endpoint {endpoint:?}"
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The whole-tree scan prune of `global.constraint.feedback-follows-its-target`:
+    /// a Feedback dies with its target, but only a scan that saw the WHOLE tree
+    /// can call a target departed. A scratch git repo's Go source declares a
+    /// Struct in `a.go` and one in `b.go`; four review items cover a code FQN
+    /// and a File FQN on each side. `a.go` is deleted and the rescan deletes
+    /// exactly the departed pair (item + `Reviews` edge), keeps both survivors,
+    /// and reports the removed count.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
+    fn whole_tree_scan_prunes_feedback_for_a_deleted_target() {
+        let (base, repo_dir) = winb_scratch(
+            "prune-feedback",
+            &[
+                ("a.go", "package main\n\ntype Alpha struct{}\n"),
+                (
+                    "b.go",
+                    "package main\n\nfunc main() {}\n\ntype Beta struct{}\n",
+                ),
+            ],
+        );
+        let home = base.join("home");
+        let init = winb_run(&repo_dir, &home, &["init", "."]);
+        assert!(
+            init.status.success(),
+            "init: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        scratch_commit_all(&repo_dir, "apg init");
+        let cold = winb_run(&repo_dir, &home, &["scan", "."]);
+        assert!(
+            cold.status.success(),
+            "cold scan: {}",
+            String::from_utf8_lossy(&cold.stderr)
+        );
+        // A project context, so `apg review add` (a project-bound mutation)
+        // runs in a worktree on its branch. `project start` seeds the branch's
+        // `.trans` scan AND its fact-store rows, so the rescan below is a real
+        // whole-tree delta against the recorded baseline.
+        let start = winb_run(&repo_dir, &home, &["project", "start", "prune"]);
+        assert!(
+            start.status.success(),
+            "project start: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let wt = repo_dir.join("apg").join(".worktrees").join("prune");
+
+        // Discover the real rendered identities from the scanned graph rather
+        // than hardcoding the FQN rendering.
+        let query_one = |q: &str| -> String {
+            let out = testutil::spawn_apg(&["query", q], &wt);
+            assert!(
+                out.status.success(),
+                "{q}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .nth(1)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let a_code = query_one("MATCH (s:Struct) WHERE s.path = 'a.go' RETURN s.fqn");
+        let b_code = query_one("MATCH (s:Struct) WHERE s.path = 'b.go' RETURN s.fqn");
+        let a_file = query_one("MATCH (f:File) WHERE f.fqn = 'a.go' RETURN f.fqn");
+        let b_file = query_one("MATCH (f:File) WHERE f.fqn = 'b.go' RETURN f.fqn");
+        assert_eq!(a_code, "go.scratch.Alpha", "a.go's Struct FQN");
+        assert_eq!(b_code, "go.scratch.Beta", "b.go's Struct FQN");
+        assert_eq!(a_file, "a.go", "a.go's File FQN");
+        assert_eq!(b_file, "b.go", "b.go's File FQN");
+
+        // Seed the four items: a code-FQN and a File-FQN target on each side.
+        // The Feedback FQNs are the ones `review add` actually attached.
+        let mut attached = Vec::new();
+        for target in [&a_code, &a_file, &b_code, &b_file] {
+            let out = testutil::spawn_apg(
+                &[
+                    "review",
+                    "add",
+                    target,
+                    "--body",
+                    "prune probe",
+                    "--project",
+                    "prune",
+                ],
+                &wt,
+            );
+            assert!(
+                out.status.success(),
+                "review add {target}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            attached.push(
+                stdout
+                    .trim()
+                    .strip_prefix("Attached ")
+                    .and_then(|rest| rest.split(' ').next())
+                    .expect("review add names the attached feedback")
+                    .to_string(),
+            );
+        }
+        assert_eq!(attached.len(), 4, "four review items seeded");
+        let (a_code_fb, a_file_fb) = (&attached[0], &attached[1]);
+        let (b_code_fb, b_file_fb) = (&attached[2], &attached[3]);
+
+        // Delete `a.go` and commit: a source deletion the whole-tree rescan
+        // sees as a departure, leaving `b.go` a valid `main` package.
+        std::fs::remove_file(wt.join("a.go")).unwrap();
+        apg::git::commit_files(
+            &wt.join("apg"),
+            &[],
+            &[wt.join("a.go").as_path()],
+            "delete a.go",
+        )
+        .unwrap();
+
+        // A whole-tree scan with no restricting flag prunes the departed
+        // targets and reports the count on its own log (`Log::ln` mirrors to
+        // stderr and `apg/.trans/apg-frontend.log`).
+        let rescan = winb_run(&wt, &home, &["scan", "."]);
+        let stderr = String::from_utf8_lossy(&rescan.stderr).into_owned();
+        assert!(rescan.status.success(), "whole-tree rescan: {stderr}");
+        assert!(
+            stderr.contains("[scan] pruned 2 feedback record(s) whose target departed the scan"),
+            "the whole-tree scan must report the two removed records: {stderr}"
+        );
+
+        // The derived branch graph, read through `apg query`.
+        let query_rows = |q: &str| -> Vec<String> {
+            let out = testutil::spawn_apg(&["query", q], &wt);
+            assert!(
+                out.status.success(),
+                "{q}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .skip(1)
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+        // The departure really happened: both departed identities are gone
+        // from the code graph.
+        assert_eq!(
+            query_rows("MATCH (s:Struct {fqn: 'go.scratch.Alpha'}) RETURN s.fqn"),
+            Vec::<String>::new(),
+            "a.go's Struct must depart the graph"
+        );
+        assert_eq!(
+            query_rows("MATCH (f:File {fqn: 'a.go'}) RETURN f.fqn"),
+            Vec::<String>::new(),
+            "a.go's File node must depart the graph"
+        );
+        // Both departed items and their Reviews edges are gone.
+        for fqn in [a_code_fb, a_file_fb] {
+            assert_eq!(
+                query_rows(&format!("MATCH (f:Feedback {{fqn: '{fqn}'}}) RETURN f.fqn")),
+                Vec::<String>::new(),
+                "the departed target's feedback {fqn} must be deleted"
+            );
+            assert_eq!(
+                query_rows(&format!(
+                    "MATCH (f:Feedback {{fqn: '{fqn}'}})-[:Reviews]->(n) RETURN n.fqn"
+                )),
+                Vec::<String>::new(),
+                "the departed target's Reviews edge ({fqn}) must be deleted"
+            );
+        }
+        // Both survivors keep their item and its edge to the live target.
+        assert_eq!(
+            query_rows(&format!(
+                "MATCH (f:Feedback {{fqn: '{b_code_fb}'}})-[:Reviews]->(n) RETURN n.fqn"
+            )),
+            vec![b_code.clone()],
+            "the still-present code target's review must survive"
+        );
+        assert_eq!(
+            query_rows(&format!(
+                "MATCH (f:Feedback {{fqn: '{b_file_fb}'}})-[:Reviews]->(n) RETURN n.fqn"
+            )),
+            vec![b_file.clone()],
+            "the still-present file target's review must survive"
+        );
+        // Exactly the two survivors remain in the branch graph.
+        let mut remaining = query_rows("MATCH (f:Feedback) RETURN f.fqn");
+        remaining.sort();
+        let mut expected = vec![b_code_fb.clone(), b_file_fb.clone()];
+        expected.sort();
+        assert_eq!(remaining, expected, "only the two surviving items remain");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `global.constraint.feedback-follows-its-target` on the FORCED full-scan
+    /// path: `apg scan --force` bypasses the delta and the warm cache, so the
+    /// departure set can only come from the recorded baseline the forced full
+    /// scan derives (the recorded manifest and signature map minus the current
+    /// manifest — never the delta). A scratch git repo's `a.go` declares
+    /// `Alpha` and `b.go` declares `Beta`; one open Feedback reviews each code
+    /// FQN, and the baseline is recorded by a scan before `a.go` is deleted.
+    /// The forced whole-tree scan deletes exactly the departed item and its
+    /// `Reviews` edge, keeps the survivor's, and reports the removed count.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
+    fn whole_tree_forced_scan_prunes_feedback_for_a_deleted_target() {
+        let (base, repo_dir) = winb_scratch(
+            "forced-prune-feedback",
+            &[
+                ("a.go", "package main\n\ntype Alpha struct{}\n"),
+                (
+                    "b.go",
+                    "package main\n\nfunc main() {}\n\ntype Beta struct{}\n",
+                ),
+            ],
+        );
+        let home = base.join("home");
+        let init = winb_run(&repo_dir, &home, &["init", "."]);
+        assert!(
+            init.status.success(),
+            "init: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        scratch_commit_all(&repo_dir, "apg init");
+        // The baseline scan the forced rebuild derives its departure set from.
+        let cold = winb_run(&repo_dir, &home, &["scan", "."]);
+        assert!(
+            cold.status.success(),
+            "cold scan: {}",
+            String::from_utf8_lossy(&cold.stderr)
+        );
+        // A project context: `apg review add` is project-bound, and `project
+        // start` seeds the worktree's fact-store rows, so the worktree carries
+        // the recorded manifest and signature map the forced scan diffs.
+        let start = winb_run(&repo_dir, &home, &["project", "start", "forced-prune"]);
+        assert!(
+            start.status.success(),
+            "project start: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let wt = repo_dir.join("apg").join(".worktrees").join("forced-prune");
+
+        // Every graph read goes through `apg query` against the branch graph.
+        let query = |q: &str| -> Vec<String> {
+            let out = testutil::spawn_apg(&["query", q], &wt);
+            assert!(
+                out.status.success(),
+                "{q}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .skip(1)
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+        // Discover the rendered identities from the scanned graph rather than
+        // hardcoding the FQN rendering.
+        let a_code = query("MATCH (s:Struct) WHERE s.path = 'a.go' RETURN s.fqn")
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let b_code = query("MATCH (s:Struct) WHERE s.path = 'b.go' RETURN s.fqn")
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(a_code, "go.scratch.Alpha", "a.go's Struct FQN");
+        assert_eq!(b_code, "go.scratch.Beta", "b.go's Struct FQN");
+
+        // One open item per target; the Feedback FQNs are the ones `review add`
+        // actually attached.
+        let mut attached = Vec::new();
+        for target in [&a_code, &b_code] {
+            let out = testutil::spawn_apg(
+                &[
+                    "review",
+                    "add",
+                    target,
+                    "--body",
+                    "forced prune probe",
+                    "--project",
+                    "forced-prune",
+                ],
+                &wt,
+            );
+            assert!(
+                out.status.success(),
+                "review add {target}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            attached.push(
+                stdout
+                    .trim()
+                    .strip_prefix("Attached ")
+                    .and_then(|rest| rest.split(' ').next())
+                    .expect("review add names the attached feedback")
+                    .to_string(),
+            );
+        }
+        let (a_fb, b_fb) = (&attached[0], &attached[1]);
+        let mut seeded = query("MATCH (f:Feedback) RETURN f.fqn");
+        seeded.sort();
+        let mut expected = vec![a_fb.clone(), b_fb.clone()];
+        expected.sort();
+        assert_eq!(seeded, expected, "one item reviews each target");
+
+        // Delete `a.go` and commit; `b.go` stays a valid `main` package.
+        std::fs::remove_file(wt.join("a.go")).unwrap();
+        apg::git::commit_files(
+            &wt.join("apg"),
+            &[],
+            &[wt.join("a.go").as_path()],
+            "delete a.go",
+        )
+        .unwrap();
+
+        // A whole-tree FORCED scan: the delta and the warm cache are bypassed,
+        // so the departure set is the forced full scan's recorded-baseline
+        // derivation alone.
+        let forced = winb_run(&wt, &home, &["scan", ".", "--force"]);
+        let stderr = String::from_utf8_lossy(&forced.stderr).into_owned();
+        assert!(forced.status.success(), "forced rescan: {stderr}");
+        assert!(
+            stderr.contains("[scan] forced rebuild (--force) — full scan"),
+            "the rescan must take the forced full path: {stderr}"
+        );
+        assert!(
+            stderr.contains("[scan] pruned 1 feedback record(s) whose target departed the scan"),
+            "the forced scan must report the one removed record: {stderr}"
+        );
+
+        // The departure really happened: both identities are gone from the
+        // code graph.
+        assert_eq!(
+            query("MATCH (s:Struct {fqn: 'go.scratch.Alpha'}) RETURN s.fqn"),
+            Vec::<String>::new(),
+            "a.go's Struct must depart the graph"
+        );
+        assert_eq!(
+            query("MATCH (f:File {fqn: 'a.go'}) RETURN f.fqn"),
+            Vec::<String>::new(),
+            "a.go's File node must depart the graph"
+        );
+        // The departed target's item and its Reviews edge are gone.
+        assert_eq!(
+            query(&format!(
+                "MATCH (f:Feedback {{fqn: '{a_fb}'}}) RETURN f.fqn"
+            )),
+            Vec::<String>::new(),
+            "the departed target's feedback must be deleted"
+        );
+        assert_eq!(
+            query(&format!(
+                "MATCH (f:Feedback {{fqn: '{a_fb}'}})-[:Reviews]->(n) RETURN n.fqn"
+            )),
+            Vec::<String>::new(),
+            "the departed target's Reviews edge must be deleted"
+        );
+        // The survivor keeps its item and its edge to the live target.
+        assert_eq!(
+            query(&format!(
+                "MATCH (f:Feedback {{fqn: '{b_fb}'}})-[:Reviews]->(n) RETURN n.fqn"
+            )),
+            vec![b_code.clone()],
+            "the still-present target's review must survive"
+        );
+        // Exactly the survivor remains in the branch graph.
+        assert_eq!(
+            query("MATCH (f:Feedback) RETURN f.fqn"),
+            vec![b_fb.clone()],
+            "only the surviving item remains"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `global.constraint.feedback-follows-its-target`, the restricted half: a
+    /// scan that did not see the whole tree cannot call any target departed, so
+    /// it prunes nothing. A scratch git repo's Go source declares `Alpha` in
+    /// `a/a.go`; one open Feedback reviews it. `a/a.go` is deleted and three
+    /// restricted scans run — `--module a` (a restricted full-scan fallback), a
+    /// blacklist token (the explicit restricted gate) and `--force --module a`
+    /// (a forced restricted scan, which must not widen the gate). Each leaves
+    /// the transient record set's item intact: `apg review list` still lists it
+    /// and the branch graph still carries its `Feedback` row. The `Reviews` edge
+    /// is projection-bound — it cannot exist once the scan's view no longer
+    /// carries the target node.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
+    fn restricted_scan_keeps_every_feedback_item() {
+        let (base, repo_dir) = winb_scratch(
+            "restricted-feedback",
+            &[
+                ("a/a.go", "package a\n\ntype Alpha struct{}\n"),
+                ("a/keep.go", "package a\n\ntype Keep struct{}\n"),
+                ("b/b.go", "package b\n\ntype Beta struct{}\n"),
+            ],
+        );
+        let home = base.join("home");
+        let init = winb_run(&repo_dir, &home, &["init", "."]);
+        assert!(
+            init.status.success(),
+            "init: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        scratch_commit_all(&repo_dir, "apg init");
+        let cold = winb_run(&repo_dir, &home, &["scan", "."]);
+        assert!(
+            cold.status.success(),
+            "cold scan: {}",
+            String::from_utf8_lossy(&cold.stderr)
+        );
+        // A project context: `apg review add` is a project-bound mutation and
+        // the restricted scans run against the branch graph `project start`
+        // seeds.
+        let start = winb_run(&repo_dir, &home, &["project", "start", "restricted"]);
+        assert!(
+            start.status.success(),
+            "project start: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let wt = repo_dir.join("apg").join(".worktrees").join("restricted");
+
+        // Discover the real rendered identity from the scanned graph rather
+        // than hardcoding the FQN rendering.
+        let query_rows = |q: &str| -> Vec<String> {
+            let out = testutil::spawn_apg(&["query", q], &wt);
+            assert!(
+                out.status.success(),
+                "{q}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .skip(1)
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+        let discovered = query_rows("MATCH (s:Struct) WHERE s.path = 'a/a.go' RETURN s.fqn");
+        assert_eq!(
+            discovered,
+            vec!["go.scratch/a.Alpha".to_string()],
+            "a/a.go's Struct FQN"
+        );
+        let target = discovered[0].clone();
+
+        // One open Feedback reviewing the code target.
+        let attached = testutil::spawn_apg(
+            &[
+                "review",
+                "add",
+                &target,
+                "--body",
+                "restricted probe",
+                "--project",
+                "restricted",
+            ],
+            &wt,
+        );
+        assert!(
+            attached.status.success(),
+            "review add {target}: {}",
+            String::from_utf8_lossy(&attached.stderr)
+        );
+        let feedback = String::from_utf8_lossy(&attached.stdout)
+            .trim()
+            .strip_prefix("Attached ")
+            .and_then(|rest| rest.split(' ').next())
+            .expect("review add names the attached feedback")
+            .to_string();
+
+        // Delete `a/a.go` and commit: the reviewed target's source departs;
+        // `a/keep.go` keeps the selected subtree a real package.
+        std::fs::remove_file(wt.join("a/a.go")).unwrap();
+        apg::git::commit_files(
+            &wt.join("apg"),
+            &[],
+            &[wt.join("a/a.go").as_path()],
+            "delete a/a.go",
+        )
+        .unwrap();
+
+        // Every restricted scan: the whole-tree prune never runs — it would
+        // delete the record, so `review list` would stop naming it. The
+        // transient record still lists the open item (its target now absent),
+        // and the branch graph still projects the Feedback row.
+        let assert_kept = |label: &str, stderr: &str, subtree_only: bool| {
+            assert!(
+                !stderr.contains("pruned"),
+                "{label}: a restricted scan must not report a prune: {stderr}"
+            );
+            let list = testutil::spawn_apg(&["review", "list"], &wt);
+            assert!(
+                list.status.success(),
+                "{label}: review list: {}",
+                String::from_utf8_lossy(&list.stderr)
+            );
+            let listing = String::from_utf8_lossy(&list.stdout).into_owned();
+            assert!(
+                listing
+                    .lines()
+                    .any(|l| l == format!("{feedback},open,,{target} (removed target)")),
+                "{label}: the transient record set must still list {feedback}: {listing}"
+            );
+            assert_eq!(
+                query_rows(&format!(
+                    "MATCH (f:Feedback {{fqn: '{feedback}'}}) RETURN f.fqn"
+                )),
+                vec![feedback.clone()],
+                "{label}: the branch graph must still project {feedback}"
+            );
+            // The selection really was applied: `--module a` sees only a's
+            // subtree, the blacklist scan the whole tree.
+            assert_eq!(
+                query_rows("MATCH (f:File {fqn: 'b/b.go'}) RETURN f.fqn").is_empty(),
+                subtree_only,
+                "{label}: b/b.go visibility must match the scan's selection"
+            );
+            let target_rows = query_rows(&format!(
+                "MATCH (s:Struct {{fqn: '{target}'}}) RETURN s.fqn"
+            ));
+            let edge_rows = query_rows(&format!(
+                "MATCH (f:Feedback {{fqn: '{feedback}'}})-[:Reviews]->(n) RETURN n.fqn"
+            ));
+            if target_rows.is_empty() {
+                assert!(
+                    edge_rows.is_empty(),
+                    "{label}: a departed target cannot carry a Reviews edge: {edge_rows:?}"
+                );
+            } else {
+                assert_eq!(
+                    edge_rows,
+                    vec![target.clone()],
+                    "{label}: a live target keeps its Reviews edge"
+                );
+            }
+        };
+
+        // (1) A restricted full-scan fallback: `--module a`.
+        let scan = winb_run(&wt, &home, &["scan", "--module", "a", "."]);
+        let stderr = String::from_utf8_lossy(&scan.stderr).into_owned();
+        assert!(scan.status.success(), "--module a scan: {stderr}");
+        assert_kept("--module a", &stderr, true);
+
+        // (2) The explicit restricted gate: a blacklist token absent from this
+        // Go-only fixture, so it deletes no reviewed code of its own.
+        let scan = winb_run(&wt, &home, &["scan", ".", "rust"]);
+        let stderr = String::from_utf8_lossy(&scan.stderr).into_owned();
+        assert!(scan.status.success(), "blacklist scan: {stderr}");
+        assert_kept("blacklist", &stderr, false);
+
+        // (3) A forced restricted scan: `--force` must not widen the gate.
+        let scan = winb_run(&wt, &home, &["scan", "--force", "--module", "a", "."]);
+        let stderr = String::from_utf8_lossy(&scan.stderr).into_owned();
+        assert!(scan.status.success(), "--force --module a scan: {stderr}");
+        assert_kept("--force --module a", &stderr, true);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `requirements.requirement.rename-prunes-feedback-on-the-old-fqn`:
+    /// a rename takes the old identities out and brings new ones in, and the
+    /// whole-tree prune deletes only the old ones' feedback
+    /// (`global.constraint.feedback-follows-its-target`). A scratch git repo's
+    /// Go package `a` declares `Alpha`; a second package `b` imports it. Two
+    /// open Feedback items review `a/a.go`'s Struct FQN and its File FQN. The
+    /// file moves to package `c` (`a/a.go` → `c/c.go`, with `b`'s import
+    /// updated) inside ONE commit, so the recorded delta sees a rename: the old
+    /// code and File identities depart and the new ones appear. The whole-tree
+    /// rescan deletes exactly the two departed items with their `Reviews`
+    /// edges, reports the removed count, and the new identities' review set
+    /// begins empty.
+    #[test]
+    #[ignore = "e2e tier: real I/O (scratch repo/spawned apg/db.lbug); run via cargo test-e2e"]
+    fn rename_prunes_feedback_on_the_old_fqn_only() {
+        let (base, repo_dir) = winb_scratch(
+            "rename-feedback",
+            &[
+                ("a/a.go", "package a\n\ntype Alpha struct{}\n"),
+                (
+                    "b/b.go",
+                    "package b\n\nimport \"scratch/a\"\n\nfunc Use() a.Alpha { return a.Alpha{} }\n",
+                ),
+            ],
+        );
+        let home = base.join("home");
+        let init = winb_run(&repo_dir, &home, &["init", "."]);
+        assert!(
+            init.status.success(),
+            "init: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        scratch_commit_all(&repo_dir, "apg init");
+        let cold = winb_run(&repo_dir, &home, &["scan", "."]);
+        assert!(
+            cold.status.success(),
+            "cold scan: {}",
+            String::from_utf8_lossy(&cold.stderr)
+        );
+        // A project context, so `apg review add` (a project-bound mutation)
+        // runs in a worktree on its branch and the rescan runs against the
+        // branch graph `project start` seeds.
+        let start = winb_run(&repo_dir, &home, &["project", "start", "rename"]);
+        assert!(
+            start.status.success(),
+            "project start: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let wt = repo_dir.join("apg").join(".worktrees").join("rename");
+
+        let query_rows = |q: &str| -> Vec<String> {
+            let out = testutil::spawn_apg(&["query", q], &wt);
+            assert!(
+                out.status.success(),
+                "{q}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .skip(1)
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+        // Discover the real rendered identities from the scanned graph rather
+        // than hardcoding the FQN rendering.
+        let old_code = query_rows("MATCH (s:Struct) WHERE s.path = 'a/a.go' RETURN s.fqn");
+        assert_eq!(
+            old_code,
+            vec!["go.scratch/a.Alpha".to_string()],
+            "a/a.go's Struct FQN"
+        );
+        let old_code = old_code[0].clone();
+        let old_file = query_rows("MATCH (f:File) WHERE f.fqn = 'a/a.go' RETURN f.fqn");
+        assert_eq!(old_file, vec!["a/a.go".to_string()], "a/a.go's File FQN");
+        let old_file = old_file[0].clone();
+
+        // Two open items: the code FQN and the old File FQN. The Feedback FQNs
+        // are the ones `review add` actually attached.
+        let mut attached = Vec::new();
+        for target in [&old_code, &old_file] {
+            let out = testutil::spawn_apg(
+                &[
+                    "review",
+                    "add",
+                    target,
+                    "--body",
+                    "rename probe",
+                    "--project",
+                    "rename",
+                ],
+                &wt,
+            );
+            assert!(
+                out.status.success(),
+                "review add {target}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            attached.push(
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .strip_prefix("Attached ")
+                    .and_then(|rest| rest.split(' ').next())
+                    .expect("review add names the attached feedback")
+                    .to_string(),
+            );
+        }
+        assert_eq!(attached.len(), 2, "two review items seeded");
+
+        // Move package `a` to package `c` in ONE commit: the file's addition
+        // and deletion are staged together with `b`'s updated import, so the
+        // recorded delta classifies the old identities as departed rather than
+        // as an unrelated add/delete pair.
+        std::fs::create_dir_all(wt.join("c")).unwrap();
+        std::fs::write(wt.join("c/c.go"), "package c\n\ntype Alpha struct{}\n").unwrap();
+        std::fs::write(
+            wt.join("b/b.go"),
+            "package b\n\nimport \"scratch/c\"\n\nfunc Use() c.Alpha { return c.Alpha{} }\n",
+        )
+        .unwrap();
+        std::fs::remove_file(wt.join("a/a.go")).unwrap();
+        apg::git::commit_files(
+            &wt.join("apg"),
+            &[wt.join("c/c.go").as_path(), wt.join("b/b.go").as_path()],
+            &[wt.join("a/a.go").as_path()],
+            "rename a/a.go to c/c.go",
+        )
+        .unwrap();
+
+        // The whole-tree scan with no restricting flag sees the rename: the old
+        // code and File FQNs depart and the new ones appear, so the prune
+        // removes exactly the two items reviewing the old identities.
+        let rescan = winb_run(&wt, &home, &["scan", "."]);
+        let stderr = String::from_utf8_lossy(&rescan.stderr).into_owned();
+        assert!(rescan.status.success(), "whole-tree rescan: {stderr}");
+        assert!(
+            stderr.contains("[scan] pruned 2 feedback record(s) whose target departed the scan"),
+            "the whole-tree scan must report the two removed records: {stderr}"
+        );
+
+        // The rename really happened: both old identities are gone from the
+        // code graph and both new ones exist.
+        assert_eq!(
+            query_rows(&format!(
+                "MATCH (s:Struct {{fqn: '{old_code}'}}) RETURN s.fqn"
+            )),
+            Vec::<String>::new(),
+            "a/a.go's Struct must depart the graph"
+        );
+        assert_eq!(
+            query_rows(&format!(
+                "MATCH (f:File {{fqn: '{old_file}'}}) RETURN f.fqn"
+            )),
+            Vec::<String>::new(),
+            "a/a.go's File node must depart the graph"
+        );
+        assert_eq!(
+            query_rows("MATCH (s:Struct) WHERE s.path = 'c/c.go' RETURN s.fqn"),
+            vec!["go.scratch/c.Alpha".to_string()],
+            "c/c.go's Struct FQN must appear"
+        );
+        assert_eq!(
+            query_rows("MATCH (f:File {fqn: 'c/c.go'}) RETURN f.fqn"),
+            vec!["c/c.go".to_string()],
+            "c/c.go's File node must appear"
+        );
+
+        // Both departed items and their Reviews edges are gone.
+        for fqn in &attached {
+            assert_eq!(
+                query_rows(&format!("MATCH (f:Feedback {{fqn: '{fqn}'}}) RETURN f.fqn")),
+                Vec::<String>::new(),
+                "the departed target's feedback {fqn} must be deleted"
+            );
+            assert_eq!(
+                query_rows(&format!(
+                    "MATCH (f:Feedback {{fqn: '{fqn}'}})-[:Reviews]->(n) RETURN n.fqn"
+                )),
+                Vec::<String>::new(),
+                "the departed target's Reviews edge ({fqn}) must be deleted"
+            );
+        }
+        // The new identity's review set begins empty: nothing reviews the new
+        // code FQN or its File, and no Feedback record survives at all.
+        assert_eq!(
+            query_rows(
+                "MATCH (f:Feedback)-[:Reviews]->(s:Struct {fqn: 'go.scratch/c.Alpha'}) RETURN f.fqn"
+            ),
+            Vec::<String>::new(),
+            "the new code FQN must carry no feedback"
+        );
+        assert_eq!(
+            query_rows("MATCH (f:Feedback)-[:Reviews]->(n:File {fqn: 'c/c.go'}) RETURN f.fqn"),
+            Vec::<String>::new(),
+            "the new File FQN must carry no feedback"
+        );
+        assert_eq!(
+            query_rows("MATCH (f:Feedback) RETURN f.fqn"),
+            Vec::<String>::new(),
+            "only the departed items existed, so none remain"
         );
 
         let _ = std::fs::remove_dir_all(&base);

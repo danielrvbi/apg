@@ -69,6 +69,11 @@
     },
     {
       "kind": "contains",
+      "target": "solution.component.fact-store",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
       "target": "solution.component.feedback-mirror-store",
       "properties": {}
     },
@@ -105,6 +110,11 @@
     {
       "kind": "contains",
       "target": "solution.component.library-surface",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "target": "solution.component.module-selection",
       "properties": {}
     },
     {
@@ -159,6 +169,11 @@
     },
     {
       "kind": "contains",
+      "target": "solution.component.project-merge-integrator",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
       "target": "solution.component.project-start-seeder",
       "properties": {}
     },
@@ -185,11 +200,6 @@
     {
       "kind": "contains",
       "target": "solution.component.review-command-surface",
-      "properties": {}
-    },
-    {
-      "kind": "contains",
-      "target": "solution.component.review-record-retention",
       "properties": {}
     },
     {
@@ -244,6 +254,11 @@
     },
     {
       "kind": "contains",
+      "target": "solution.component.staleness-verdict",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
       "target": "solution.component.test-layout",
       "properties": {}
     },
@@ -255,6 +270,11 @@
     {
       "kind": "is-role",
       "target": "solution.role.scanner-container",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "target": "solution.component.review-record-lifecycle",
       "properties": {}
     }
   ],

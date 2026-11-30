@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "session-ancestor-throw-coverage",
+  "body": "The throwing-lookup unit case fails on a middle hop, so a walk that gains behaviour after the failing hop would be unpinned; add a first-hop throw case when that behaviour appears. The merged-context binding repeats at every tool call site because the shared home is the plumbing module; extract one merged-context helper there when that module is next opened for a related change.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "ts.apg-opencode-suite.lib.apg.sessionAncestors",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

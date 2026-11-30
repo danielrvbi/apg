@@ -20,34 +20,36 @@ import path from "node:path"
 
 import {
   runCypher,
+  runCli,
+  runInProject,
   resolveProjectPath,
+  resolveProjectWorktree,
   findSymbolRebaseColumns,
   branchAddedRequirementNames,
   scopeProjectRequirements,
   fsScopeDecision,
-  findApgRoot,
   mainCheckoutRoot,
   REQUIREMENT_FQN_PREFIX,
   csvToRows,
-  startDetachedSession,
-  sessionLiveAt,
+  MISSING_WORKTREE_ERROR,
   NO_DB_ERROR,
-  type DetachedSession,
+  QUERY_FAILED_PREFIX,
   type ToolContext,
 } from "../lib/apg.ts"
 
-// opencode-2x-support phase-02.task-41: the ported V2 plugin. Importing the
-// tool module runs `Plugin.define({ id, setup })` at module scope, so the
-// registration-shape e2e below can assert the returned plugin object directly.
+// The ported V2 plugin. Importing the tool module runs
+// `Plugin.define({ id, setup })` at module scope, so the registration-shape e2e
+// below can assert the returned plugin object directly.
 import apgQuery from "../tools/apg_query.ts"
 import apgScan from "../tools/apg_scan.ts"
+import apgProject from "../tools/apg_project.ts"
 
 /// A faked opencode 2.x tool-executor context — the V2 shape
 /// `{ agent, sessionID, messageID, id }` (no V1 `directory`/`worktree`) — plus
 /// the plugin instance's load `location` (`ctx.location`, captured at `setup`),
-/// whose `directory` seeds `findApgRoot` / `mainCheckoutRoot`. The scenarios
-/// that pin an AUTHORITATIVE path pass it as the helpers' explicit `directory`
-/// arg, so the location only needs to be present for the type.
+/// whose `directory` seeds `mainCheckoutRoot` when no project is resolved. A
+/// project-bound scenario adds the resolved `worktree` (and `projectName`),
+/// which is then the sole spawn anchor.
 function v2Context(dir: string, overrides: Partial<ToolContext> = {}): ToolContext {
   return {
     agent: "test-agent",
@@ -102,8 +104,8 @@ function requirementNode(name: string): string {
   return `${JSON.stringify({ layer: "requirements", type: "requirement", name, body: `req ${name}`, feature: "test" })}\n`
 }
 
-/// A scratch git repo with an `apg/` layout: a dummy `apg/.trans/db.lbug` (so
-/// `findApgRoot` resolves) and one PRE-EXISTING requirement node file,
+/// A scratch git repo with an `apg/` layout: a dummy `apg/.trans/db.lbug` and
+/// one PRE-EXISTING requirement node file,
 /// committed on the DEFAULT branch; a LINKED worktree on a `feature` branch
 /// then adds one NEW requirement node file and commits it. The main checkout
 /// stays on the default branch — the real apg topology (project branches live
@@ -143,7 +145,7 @@ function scratchRequirementRepo(defaultBranch = "main"): { repo: string; worktre
 }
 
 test.skipIf(!enabled || !binary)(
-  "e2e: curated boundary rebases stored identities to absolute, raw apg query stays stored",
+  "e2e: a required project resolves through the registry and rebases stored identities against its worktree",
   async () => {
     const bin = binary as string
     const previousBinary = process.env.APG_BINARY
@@ -156,66 +158,133 @@ test.skipIf(!enabled || !binary)(
     fs.mkdirSync(path.join(home, ".config", "opencode", "node_modules", "@opencode", "plugin"), {
       recursive: true,
     })
-    const env = { ...process.env, HOME: home }
-    const run = (args: string[]) =>
-      Bun.spawnSync({ cmd: [bin, ...args], cwd: repo, env, stdout: "pipe", stderr: "pipe" })
-
+    const env = { ...process.env, HOME: home, APG_CALLER_SESSION: "s1" }
+    const project = "suite-boundary"
+    const worktreeRaw = path.join(repo, "apg", ".worktrees", project)
     try {
-      const init = run(["init", "."])
-      expect(init.exitCode).toBe(0)
+      const run = (args: string[], cwd: string = repo) =>
+        Bun.spawnSync({ cmd: [bin, ...args], cwd, env, stdout: "pipe", stderr: "pipe" })
+      const git = (args: string[]) =>
+        Bun.spawnSync({ cmd: ["git", ...args], cwd: repo, stdout: "pipe", stderr: "pipe" })
+
+      expect(run(["init", "."]).exitCode).toBe(0)
+      // Commit the scaffold so the recorded scan matches the checkout state.
+      git(["add", "-A"])
+      git(["commit", "-q", "-m", "apg init"])
       const scan = run(["scan", "."])
       if (scan.exitCode !== 0) {
         throw new Error(`scan failed: ${scan.stderr.toString()}`)
       }
+      const started = run(["project", "start", project])
+      if (started.exitCode !== 0) {
+        throw new Error(`project start failed: ${started.stderr.toString()}`)
+      }
+      // The registry stores the canonical worktree path.
+      const worktree = fs.realpathSync(worktreeRaw)
 
+      // The caller sits in the MAIN checkout; the required project name
+      // resolves through the registry to the project's own worktree.
       const context = v2Context(repo)
+      expect(await resolveProjectWorktree(context, project)).toBe(worktree)
+
+      // An unregistered name is refused by the binary, naming the registry path
+      // and the registered names — never a fabricated path or a cwd fallback.
+      let refusal = ""
+      try {
+        await resolveProjectWorktree(context, "no-such-project")
+      } catch (e) {
+        refusal = e instanceof Error ? e.message : String(e)
+      }
+      expect(refusal).toContain("not registered")
+      expect(refusal).toContain("projects.db")
+      expect(refusal).toContain("main")
+      expect(refusal).toContain(project)
+      // The refusal names the command it ran, that command's exit code and the
+      // cwd the lookup ran against — the caller's context directory chain,
+      // since no resolved worktree exists yet.
+      const directRefusal = Bun.spawnSync({
+        cmd: [bin, "project", "resolve", "no-such-project"],
+        cwd: repo,
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      expect(directRefusal.exitCode).not.toBe(0)
+      expect(refusal).toContain("apg project resolve no-such-project")
+      expect(refusal).toContain(`failed (exit ${directRefusal.exitCode})`)
+      expect(refusal).toContain(`cwd: ${repo}`)
+
+      // A project-bound context: the caller's load location stays the MAIN
+      // checkout; the resolved worktree is what every spawn runs in.
+      const bound: ToolContext = { ...v2Context(repo), projectName: project, worktree }
+
+      // The fs-scope frame is the MAIN checkout, decoded from the resolved
+      // worktree alone.
+      expect((await mainCheckoutRoot(bound))?.root).toBe(fs.realpathSync(repo))
+      expect((await mainCheckoutRoot(bound))?.project).toBe(project)
+
       const query = "MATCH (f:File) RETURN f.fqn ORDER BY f.fqn"
-
-      // RAW `apg query` is the graph view: the stored repo-relative form,
-      // unchanged (no absolute checkout path).
-      const raw = await runCypher(context, query, repo)
+      // RAW `apg query` is the graph view: the stored repo-relative form.
+      const raw = await runCypher(bound, query)
       expect(raw).toContain("pkg/a.go")
-      expect(raw).not.toContain(repo)
+      expect(raw).not.toContain(worktree)
 
-      // A curated tool opts in to rebasing the File-fqn column: the stored
-      // identity resolves to an existing absolute path under the caller's
-      // project directory. The structural scanner also graphs the `init`
-      // scaffold (`.gitignore`, `apg/config.json`) and `go.mod`, so select the
-      // Go file's row rather than assuming row order.
-      const rebased = await runCypher(context, query, repo, { rebaseColumns: [0] })
+      // A curated tool rebases the File-fqn column: the stored identity resolves
+      // to an absolute path under the RESOLVED WORKTREE, not the caller's cwd.
+      const rebased = await runCypher(bound, query, { rebaseColumns: [0] })
       const rows = csvToRows(rebased)
       const resolved = rows
         .slice(1)
         .map((r) => r[0])
         .find((v) => v.endsWith(path.join("pkg", "a.go")))
-      expect(resolved).toBe(path.join(repo, "pkg/a.go"))
-      const stored = resolveProjectPath(repo, resolved as string)
-      expect(stored).toBe("pkg/a.go")
+      expect(resolved).toBe(path.join(worktree, "pkg", "a.go"))
       expect(existsSync(resolved as string)).toBe(true)
-      // The same stored identity resolves under a DIFFERENT checkout root to a
-      // different absolute path (the two checkouts at one commit).
-      const other = path.join(path.dirname(repo), "other-checkout")
-      expect(resolveProjectPath(other, stored)).toBe(path.join(other, "pkg/a.go"))
+      expect(resolveProjectPath(worktree, resolved as string)).toBe("pkg/a.go")
+      // The caller's own checkout has no such absolute path: the rebase is
+      // anchored on the resolved worktree, never on `context.location`.
+      expect(resolved).not.toBe(path.join(repo, "pkg", "a.go"))
 
-      // An absolute input maps back to the stored value the query matched.
-      expect(resolveProjectPath(repo, path.join(repo, "pkg/a.go"))).toBe(stored)
+      // `runInProject` runs in the resolved worktree with the caller's project
+      // environment set, leaving the caller's own cwd untouched.
+      const cwdBefore = process.cwd()
+      expect(await runInProject(bound, ["project", "resolve", project])).toBe(worktree)
+      expect(process.cwd()).toBe(cwdBefore)
 
-      // `apg_find_symbol`'s kind-aware boundary (feedback-17): its one query
-      // returns a File row whose identity is the `n.fqn` cell (column 1) and
-      // File nodes carry no `path`, so the old blind `rebaseColumns: [2]` was
-      // a no-op and a consumer got the stored relative path. Rebasing with
-      // `findSymbolRebaseColumns` resolves that fqn cell to an absolute path.
+      // An INDUCED non-zero exit names the root/worktree the command actually
+      // ran against, alongside the command, its exit code and its stderr — so
+      // an operator reading a suite error knows which checkout produced it.
+      const cliFailure = await runCli(bound, ["definitely-not-a-subcommand"])
+      expect(typeof cliFailure).toBe("string")
+      expect(cliFailure).toContain("definitely-not-a-subcommand")
+      expect(cliFailure).toContain("failed (exit ")
+      expect(cliFailure).toContain(`root: ${worktree}`)
+      expect(cliFailure).toContain("unknown subcommand")
+
+      const projectFailure = await runInProject(bound, ["definitely-not-a-subcommand"])
+      expect(typeof projectFailure).toBe("string")
+      expect(projectFailure).toContain("definitely-not-a-subcommand")
+      expect(projectFailure).toContain("failed (exit ")
+      expect(projectFailure).toContain(`worktree: ${worktree}`)
+      expect(projectFailure).toContain("unknown subcommand")
+
+      // An invalid Cypher still returns the QUERY_FAILED_PREFIX payload, with
+      // the resolved worktree appended after it.
+      const queryFailure = await runCypher(bound, "MATCH (")
+      expect(queryFailure.startsWith(QUERY_FAILED_PREFIX)).toBe(true)
+      expect(queryFailure).toContain(worktree)
+
+      // `apg_find_symbol`'s kind-aware boundary: its one query returns a File
+      // row whose identity is the `n.fqn` cell (column 1) and File nodes carry
+      // no `path`, so `findSymbolRebaseColumns` resolves that fqn cell to an
+      // absolute path under the resolved worktree.
       const toolQuery =
         "MATCH (n) WHERE n.fqn CONTAINS 'a.go' AND labels(n) = 'File' " +
         "RETURN labels(n) as kind, n.fqn, n.path, n.start_line, n.end_line"
       const toolRows = csvToRows(
-        await runCypher(context, toolQuery, repo, { rebaseColumns: findSymbolRebaseColumns }),
+        await runCypher(bound, toolQuery, { rebaseColumns: findSymbolRebaseColumns }),
       )
       const fileRow = toolRows.slice(1).find((r) => r[0] === "File")
       expect(fileRow).toBeDefined()
-      const fileFqn = (fileRow as string[])[1]
-      expect(fileFqn).toBe(path.join(repo, "pkg/a.go"))
-      expect(existsSync(fileFqn)).toBe(true)
+      expect((fileRow as string[])[1]).toBe(path.join(worktree, "pkg", "a.go"))
     } finally {
       if (previousBinary === undefined) delete process.env.APG_BINARY
       else process.env.APG_BINARY = previousBinary
@@ -225,19 +294,129 @@ test.skipIf(!enabled || !binary)(
   },
 )
 
-// apg-plan-phases-scoping phase-03: the git branch-delta WRAPPER is real I/O
-// (`Bun.$` git subprocesses) so it is covered here, at the opt-in e2e tier; the
-// pure scoping core it feeds is unit-covered in `lib/apg.test.ts`. This wrapper
-// needs only git + fs (no candidate `apg` binary), so it gates on the e2e opt-in
-// alone.
+// `apg_project`'s `start` is a main-checkout operation whose registry row is
+// owned by the session `runCli` puts on its child env. The DISCRIMINATION PIN:
+// this process starts with NO `APG_CALLER_SESSION` (deleted below, restored in
+// finally), so no inherited `s1` can own the row — without runCli's own
+// injection the row stays ownerless and the project-bound call below is
+// refused. The POSITIVE half proves the opposite: the same session then makes a
+// bound call with no claim round-trip. The NEGATIVE half, after the positive,
+// rebuilds the live rows ownerless (`apg project reconstruct`) and the SAME
+// bound call is refused with the binary's claim-required message. Real I/O
+// (scratch /tmp repo, a real scan, a project worktree and registry), so opt-in
+// suite e2e against a candidate binary
+// (`global.constraint.no-real-project-test`).
+test.skipIf(!enabled || !binary)(
+  "e2e: apg_project start records runCli's injected caller session as the registry owner",
+  async () => {
+    const bin = binary as string
+    const previousBinary = process.env.APG_BINARY
+    const previousSession = process.env.APG_CALLER_SESSION
+    process.env.APG_BINARY = bin
+    // Discrimination pin: no ambient session may own the registry row — only
+    // the env `runCli` injects on the start child may.
+    delete process.env.APG_CALLER_SESSION
+
+    const repo = scratchRepo()
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-project-home-"))
+    // Keep `apg init` hermetic: pre-create the plugin dir so it never shells
+    // out to `bun install`.
+    fs.mkdirSync(path.join(home, ".config", "opencode", "node_modules", "@opencode", "plugin"), {
+      recursive: true,
+    })
+    const env = { ...process.env, HOME: home }
+    const project = "suite-root-plumbing"
+    try {
+      const run = (args: string[], cwd: string = repo) =>
+        Bun.spawnSync({ cmd: [bin, ...args], cwd, env, stdout: "pipe", stderr: "pipe" })
+      const git = (args: string[]) =>
+        Bun.spawnSync({ cmd: ["git", ...args], cwd: repo, stdout: "pipe", stderr: "pipe" })
+
+      expect(run(["init", "."]).exitCode).toBe(0)
+      // Commit the scaffold so the recorded scan matches the checkout state and
+      // `project start`'s clean-default gate passes.
+      git(["add", "-A"])
+      git(["commit", "-q", "-m", "apg init"])
+      const scan = run(["scan", "."])
+      if (scan.exitCode !== 0) throw new Error(`scan failed: ${scan.stderr.toString()}`)
+
+      // A faked plugin context: capture the tool added through `editor.add`.
+      type AddedTool = {
+        name?: string
+        execute?: (input: unknown, context: ToolContext) => Promise<{ content: string }>
+      }
+      const added: AddedTool[] = []
+      const editor = { add: (tool: AddedTool) => added.push(tool) }
+      await apgProject.setup({
+        location: { directory: repo },
+        permission: { assert: async () => {} },
+        tool: { transform: async (fn: (e: typeof editor) => void) => void fn(editor) },
+      } as never)
+      expect(added).toHaveLength(1)
+      expect(added[0].name).toBe("apg_project")
+
+      // The tool's `start` action runs from the main checkout and spawns through
+      // `runCli`, whose child env names the caller session — the ONLY owner
+      // source on this spawn (the ambient variable was deleted above).
+      const started = await added[0].execute!({ project, action: "start" }, v2Context(repo))
+      expect(started.content).toContain(`Project \`${project}\` started at`)
+      expect(started.content).not.toContain("refused")
+
+      const worktree = fs.realpathSync(path.join(repo, "apg", ".worktrees", project))
+      const bound: ToolContext = {
+        ...v2Context(repo, { sessionID: "s1" }),
+        projectName: project,
+        worktree,
+      }
+
+      // POSITIVE: the row is owned by `s1`, so the same session's project-bound
+      // query succeeds — no claim round-trip. Without runCli's injection the row
+      // would be ownerless and this would already be the claim-required
+      // refusal.
+      const owned = await runInProject(bound, ["query", "MATCH (n) RETURN count(*)"])
+      expect(owned).not.toContain("failed (exit")
+      expect(owned).not.toContain("registered with no owner")
+      expect(owned).not.toContain("apg project claim")
+      const ownedLines = owned.split("\n").filter((line) => line.length > 0)
+      expect(ownedLines.length).toBeGreaterThanOrEqual(2)
+      expect(Number(ownedLines[1])).toBeGreaterThan(0)
+
+      // NEGATIVE (after the positive): reconstruct rebuilds every live row with
+      // no owner, so the SAME session's bound call is refused with the binary's
+      // claim-required message — the no-claim claim is demonstrable.
+      const rebuilt = run(["project", "reconstruct"])
+      if (rebuilt.exitCode !== 0) {
+        throw new Error(`project reconstruct failed: ${rebuilt.stderr.toString()}`)
+      }
+      const refused = await runInProject(bound, ["query", "MATCH (n) RETURN count(*)"])
+      expect(refused).toContain(`project \`${project}\``)
+      expect(refused).toContain("registered with no owner")
+      expect(refused).toContain("until it is claimed")
+      expect(refused).toContain(`Fix: take ownership with \`apg project claim ${project}\``)
+    } finally {
+      if (previousBinary === undefined) delete process.env.APG_BINARY
+      else process.env.APG_BINARY = previousBinary
+      if (previousSession === undefined) delete process.env.APG_CALLER_SESSION
+      else process.env.APG_CALLER_SESSION = previousSession
+      fs.rmSync(path.dirname(repo), { recursive: true, force: true })
+      fs.rmSync(home, { recursive: true, force: true })
+    }
+  },
+  60000,
+)
+
+// The git branch-delta WRAPPER is real I/O (`Bun.$` git subprocesses) so it is
+// covered here, at the opt-in e2e tier; the pure scoping core it feeds is
+// unit-covered in `lib/apg.test.ts`. This wrapper needs only git + fs (no
+// candidate `apg` binary), so it gates on the e2e opt-in alone.
 
 test.skipIf(!enabled)(
   "e2e: git branch delta reports exactly the branch-added requirement names",
   async () => {
     const { repo, worktree } = scratchRequirementRepo()
     try {
-      const context = v2Context(worktree)
-      const added = await branchAddedRequirementNames(context, worktree)
+      const context = v2Context(worktree, { worktree })
+      const added = await branchAddedRequirementNames(context)
 
       // Exactly the requirement node file added on this branch — not the
       // pre-existing one already carried by the default branch.
@@ -246,7 +425,7 @@ test.skipIf(!enabled)(
 
       // The main checkout, on the default branch, sees an empty delta: no false
       // positives.
-      const none = await branchAddedRequirementNames(v2Context(repo), repo)
+      const none = await branchAddedRequirementNames(v2Context(repo, { worktree: repo }))
       expect([...none]).toEqual([])
     } finally {
       fs.rmSync(path.dirname(repo), { recursive: true, force: true })
@@ -259,8 +438,8 @@ test.skipIf(!enabled)(
   async () => {
     const { worktree } = scratchRequirementRepo()
     try {
-      const context = v2Context(worktree)
-      const branchAdded = await branchAddedRequirementNames(context, worktree)
+      const context = v2Context(worktree, { worktree })
+      const branchAdded = await branchAddedRequirementNames(context)
 
       const req = (name: string) => `${REQUIREMENT_FQN_PREFIX}${name}`
       // `req-preexisting` was delivered by an earlier project (its transient
@@ -281,18 +460,17 @@ test.skipIf(!enabled)(
   },
 )
 
-// apg-plan-phases-scoping phase-01.task-3 (feedback-4) / phase-03.task-3: a
-// NON-`main` default branch with NO `origin/HEAD` must resolve its NAME from the
-// MAIN checkout's symbolic HEAD — the binary's `main_checkout_head` fallback —
-// not a hardcoded `main`. The branch delta must therefore report the
+// A NON-`main` default branch with NO `origin/HEAD` must resolve its NAME from
+// the MAIN checkout's symbolic HEAD — the binary's `main_checkout_head`
+// fallback — not a hardcoded `main`. The branch delta must therefore report the
 // branch-added requirement, not silently return empty.
 test.skipIf(!enabled)(
   "e2e: a non-main default branch with no origin/HEAD resolves via the main checkout HEAD",
   async () => {
     const { repo, worktree } = scratchRequirementRepo("master")
     try {
-      const context = v2Context(worktree)
-      const added = await branchAddedRequirementNames(context, worktree)
+      const context = v2Context(worktree, { worktree })
+      const added = await branchAddedRequirementNames(context)
 
       // The default resolved to the main checkout's `master`, so the
       // branch-added requirement IS reported — not a silent empty set from a
@@ -321,18 +499,18 @@ test.skipIf(!enabled)(
   },
 )
 
-// opencode-2x-support phase-02.task-41: the V2 fs-scope gate. Phase 1 retired
-// the V1 frontmatter-glob parser (`agentFsGlobs` / `editAllowGlobs`), so the fs
-// tools (`apg_rm`/`apg_mv`/`apg_cp`) no longer re-derive an acting agent's edit
-// grants here. They assert their resolved target path(s) through opencode 2.x's
-// OWN permission engine — `ctx.permission.assert({ ..., action: "edit",
-// resources })` — via the shared `fsScopeDecision`, and `throw new
-// Error(reason)` when it refuses. The tool modules import `@opencode/plugin`
-// (the V2 plugin dependency this suite installs); these scenarios stay
-// plugin-free and drive the SAME sequence with a STUBBED `permission.assert`
-// (a fake modelling opencode's resolve=allow / reject=deny) plus the real fs op
-// gated on `decision.allowed`, against scratch /tmp git repos (no live opencode
-// 2.x; `global.constraint.no-real-project-test`).
+// The V2 fs-scope gate. The V1 frontmatter-glob parser (`agentFsGlobs` /
+// `editAllowGlobs`) is retired, so the fs tools (`apg_rm`/`apg_mv`/`apg_cp`) no
+// longer re-derive an acting agent's edit grants here. They assert their
+// resolved target path(s) through opencode 2.x's OWN permission engine —
+// `ctx.permission.assert({ ..., action: "edit", resources })` — via the shared
+// `fsScopeDecision`, and `throw new Error(reason)` when it refuses. The tool
+// modules import `@opencode/plugin` (the V2 plugin dependency this suite
+// installs); these scenarios stay plugin-free and drive the SAME sequence with
+// a STUBBED `permission.assert` (a fake modelling opencode's resolve=allow /
+// reject=deny) plus the real fs op gated on `decision.allowed`, against scratch
+// /tmp git repos (no live opencode 2.x;
+// `global.constraint.no-real-project-test`).
 
 /// A scratch git repo with a `src/` tree and an out-of-scope `outside.txt`,
 /// committed. Returns its root.
@@ -611,10 +789,10 @@ test.skipIf(!enabled)(
 // The WORKTREE frame: the acting agent's `edit` grants are written against the
 // MAIN checkout (a code-writer's grants are `apg/.worktrees/*/<glob>`), while
 // the directory being processed is the linked worktree. `fsScopeDecision`
-// therefore resolves the frame root from the worktree and asserts BARE
-// main-relative resources — the form those grants match — never the absolute
-// paths that would re-trigger the opening `*` deny. Every expectation below is
-// derived from the fixture's canonical `realpathSync` spellings: macOS
+// therefore resolves the frame root from `context.worktree` ALONE and asserts
+// BARE main-relative resources — the form those grants match — never the
+// absolute paths that would re-trigger the opening `*` deny. Every expectation
+// below is derived from the fixture's canonical `realpathSync` spellings: macOS
 // `os.tmpdir()` sits behind the `/var` → `/private/var` symlink, so the raw
 // `mkdtemp` string is NOT the frame root.
 async function worktreeScopePermission(): Promise<void> {
@@ -622,10 +800,15 @@ async function worktreeScopePermission(): Promise<void> {
     scratchWorktreeFsRepo()
   // The bare main-relative resource the decision asserts for a canonical path.
   const anchored = (p: string) => path.relative(repoReal, p).split(path.sep).join("/")
+  // The load location is deliberately NOT the worktree: the frame is anchored
+  // on `context.worktree` alone, so a location that would resolve elsewhere
+  // cannot change it.
+  const ctx: ToolContext = { ...v2Context(os.tmpdir()), worktree }
   try {
     // The frame root is the MAIN checkout, decoded from the documented
-    // `<repo>/apg/.worktrees/demo` layout — not the worktree being processed.
-    const root = await mainCheckoutRoot(v2Context(worktree))
+    // `<repo>/apg/.worktrees/demo` layout the resolved worktree occupies — not
+    // the worktree being processed.
+    const root = await mainCheckoutRoot(ctx)
     expect(root).not.toBeNull()
     expect(root?.root).toBe(repoReal)
     expect(root?.project).toBe("demo")
@@ -634,7 +817,7 @@ async function worktreeScopePermission(): Promise<void> {
     // the ABSOLUTE spelling, so an allow proves the asserted resource is the
     // bare main-relative form — and the pinned value names that form exactly.
     const rmStub = stubPermission([fileReal])
-    const rm = await fsScopeDecision(rmStub.permission, v2Context(worktree), [file], [file])
+    const rm = await fsScopeDecision(rmStub.permission, ctx, [file], [file])
     expect(rm.allowed).toBe(true)
     expect(rm.reason).toBe(null)
     expect(rmStub.calls).toHaveLength(1)
@@ -652,7 +835,7 @@ async function worktreeScopePermission(): Promise<void> {
     const dstStub = stubPermission([anchored(deniedDestinationReal)])
     const mv = await fsScopeDecision(
       dstStub.permission,
-      v2Context(worktree),
+      ctx,
       [src, deniedDestination],
       [src, deniedDestination],
     )
@@ -672,7 +855,7 @@ async function worktreeScopePermission(): Promise<void> {
     const outsideStub = stubPermission([outsideReal])
     const external = await fsScopeDecision(
       outsideStub.permission,
-      v2Context(worktree),
+      ctx,
       [outside],
       [outside],
     )
@@ -693,135 +876,159 @@ test.skipIf(!enabled)(
   worktreeScopePermission,
 )
 
-// opencode-2x-support phase-02.task-41 (task-2/task-6 acceptance, flagged from
-// phase-1): `findApgRoot` and `mainCheckoutRoot` source their walk-up START from
-// the plugin load location (`ctx.location.directory`, then
-// `ctx.location.project.directory`, then `ctx.location.project.canonical`, then
-// `process.cwd()`) when no explicit `directory` arg is given, and never read the
-// retired V1 `ctx.directory`/`ctx.worktree` fields. An explicit `directory` arg
-// stays AUTHORITATIVE and wins over the location. Real I/O (fs + a git
-// subprocess), so opt-in suite e2e.
-
-/// A scratch git repo carrying an `apg/.trans/db.lbug` so `findApgRoot` resolves
-/// it. The base is realpath'd (macOS `os.tmpdir()` sits behind a symlink) so
-/// `mainCheckoutRoot`'s canonical root equals the returned path.
-function scratchApgRootRepo(): string {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-apgroot-")))
-  const repo = path.join(base, "repo")
-  fs.mkdirSync(path.join(repo, "apg", ".trans"), { recursive: true })
-  fs.mkdirSync(path.join(repo, "src"), { recursive: true })
-  fs.writeFileSync(path.join(repo, "apg", ".trans", "db.lbug"), "")
-  const run = (cmd: string[]) => Bun.spawnSync({ cmd, cwd: repo, stdout: "pipe", stderr: "pipe" })
-  run(["git", "init", "-q", "-b", "main"])
-  run(["git", "config", "user.email", "apg@localhost"])
-  run(["git", "config", "user.name", "apg"])
-  run(["git", "add", "-A"])
-  run(["git", "commit", "-q", "-m", "init"])
-  return repo
-}
+// `mainCheckoutRoot`'s fs-scope frame is anchored on `context.worktree` ALONE
+// when one was resolved, falling back to the plugin load location
+// (`ctx.location.directory`) otherwise. Real I/O (fs + a git subprocess), so
+// opt-in suite e2e.
 
 test.skipIf(!enabled)(
-  "e2e: findApgRoot/mainCheckoutRoot start from ctx.location; an explicit directory stays authoritative",
+  "e2e: mainCheckoutRoot's frame is anchored on context.worktree alone",
   async () => {
-    const repo = scratchApgRootRepo()
-    const other = scratchApgRootRepo()
+    const repo = scratchRepo()
+    // macOS `os.tmpdir()` sits behind the `/var` → `/private/var` symlink, so
+    // the resolver returns the canonical spelling, never the raw `mkdtemp`
+    // string `scratchRepo` hands back.
+    const repoReal = fs.realpathSync(repo)
     try {
-      const nested = path.join(repo, "src")
-
-      // findApgRoot with NO directory arg: the walk-up starts at ctx.location.
-      expect(findApgRoot(v2Context(repo))).toBe(repo)
-      expect(findApgRoot(v2Context(nested))).toBe(repo)
-      // The project.location fallbacks are sourced too.
-      expect(
-        findApgRoot(v2Context(repo, { location: { project: { id: "p", directory: repo } } })),
-      ).toBe(repo)
-      expect(
-        findApgRoot(v2Context(repo, { location: { project: { id: "p", canonical: repo } } })),
-      ).toBe(repo)
-
-      // An explicit directory wins over the location (here `other` also has a
-      // root, so the explicit path is what decides).
-      expect(findApgRoot(v2Context(other), repo)).toBe(repo)
-
-      // mainCheckoutRoot with NO directory arg: the frame comes from
+      const nested = path.join(repo, "pkg")
+      // mainCheckoutRoot with no resolved worktree: the frame comes from
       // ctx.location.directory (canonicalised).
-      expect(await mainCheckoutRoot(v2Context(repo))).toEqual({ root: repo, project: null })
-      expect(await mainCheckoutRoot(v2Context(nested))).toEqual({ root: repo, project: null })
-      // An explicit directory stays authoritative over the location.
-      expect(await mainCheckoutRoot(v2Context(repo), other)).toEqual({ root: other, project: null })
+      expect(await mainCheckoutRoot(v2Context(repo))).toEqual({ root: repoReal, project: null })
+      expect(await mainCheckoutRoot(v2Context(nested))).toEqual({ root: repoReal, project: null })
+      // A resolved worktree is the sole anchor: the location cannot override it.
+      expect(await mainCheckoutRoot(v2Context(os.tmpdir(), { worktree: repoReal }))).toEqual({
+        root: repoReal,
+        project: null,
+      })
     } finally {
       fs.rmSync(path.dirname(repo), { recursive: true, force: true })
-      fs.rmSync(path.dirname(other), { recursive: true, force: true })
     }
   },
 )
 
-// opencode-2x-support phase-02.task-41: the ported suite tools are V2
-// `Plugin.define` plugins. Importing a tool module runs `Plugin.define({ id,
-// setup })` at module scope; its `setup(ctx)` registers the tool through
-// `ctx.tool.transform((editor) => editor.add({...}))`. Without a live opencode
-// host this is pinned structurally: the plugin object carries the id + a setup
-// function, a faked plugin context captures the added tool, and the tool's
-// `execute` returns the `{ content }` result shape.
+// A caller with NO resolved project worktree (`context.worktree`) is refused by
+// every project-bound helper with the shared MISSING_WORKTREE_ERROR signal —
+// the helpers never walk up from the load location or cwd to find a database.
+// The string-returning helpers (runCypher, runCli) return
+// the refusal verbatim; the helpers that hand back a structured value
+// (`branchAddedRequirementNames` returns a Set) throw it, and `runInProject`
+// throws its own pre-existing missing-resolved-project refusal, which is a
+// distinct message. Every path is a pure refusal (no spawn, no fs write), so
+// the opt-in suite-e2e gate alone enables it.
 test.skipIf(!enabled)(
+  "e2e: a worktree-less context is refused by every project-bound helper",
+  async () => {
+    const context = v2Context(os.tmpdir())
+    expect(context.worktree).toBeUndefined()
+
+    expect(await runCypher(context, "MATCH (n) RETURN n")).toBe(MISSING_WORKTREE_ERROR)
+    expect(await runCli(context, ["query", "MATCH (n) RETURN n"])).toBe(MISSING_WORKTREE_ERROR)
+
+    let branchRefusal = ""
+    try {
+      await branchAddedRequirementNames(context)
+    } catch (e) {
+      branchRefusal = e instanceof Error ? e.message : String(e)
+    }
+    expect(branchRefusal).toBe(MISSING_WORKTREE_ERROR)
+
+    let projectRefusal = ""
+    try {
+      await runInProject(context, ["project", "resolve", "main"])
+    } catch (e) {
+      projectRefusal = e instanceof Error ? e.message : String(e)
+    }
+    expect(projectRefusal).toContain("requires a resolved project")
+    expect(projectRefusal).not.toBe(MISSING_WORKTREE_ERROR)
+  },
+)
+
+// The ported suite tools are V2 `Plugin.define` plugins. Importing a tool
+// module runs `Plugin.define({ id, setup })` at module scope; its `setup(ctx)`
+// registers the tool through `ctx.tool.transform((editor) => editor.add({...}))`.
+// Without a live opencode host this is pinned structurally: the plugin object
+// carries the id + a setup function, a faked plugin context captures the added
+// tool, and the tool's `execute` returns the `{ content }` result shape.
+// `apg_query` requires a registered `project`; a project whose worktree has no
+// database is refused by the binary, NAMING the project and its worktree, never
+// the shared `NO_DB_ERROR` and never a fallback to another checkout's database.
+test.skipIf(!enabled || !binary)(
   "e2e: a ported tool registers through Plugin.define/ctx.tool.transform(editor.add) and executes to {content}",
   async () => {
+    const bin = binary as string
+    const previousBinary = process.env.APG_BINARY
+    process.env.APG_BINARY = bin
+
     // The default export IS the `Plugin.define` result (identity id + setup).
     expect(apgQuery.id).toBe("apg_query")
     expect(typeof apgQuery.setup).toBe("function")
 
-    // A faked plugin context: `ctx.tool.transform` runs the editor callback and
-    // captures the tool added through `editor.add`.
-    type AddedTool = {
-      name?: string
-      description?: string
-      execute?: (input: unknown, context: ToolContext) => Promise<{ content: string }>
-    }
-    const added: AddedTool[] = []
-    const editor = { add: (tool: AddedTool) => added.push(tool) }
-    const pluginCtx = {
-      location: { directory: os.tmpdir() },
-      permission: { assert: async () => {} },
-      tool: { transform: async (fn: (editor: typeof editor) => void) => void fn(editor) },
-    }
-    await apgQuery.setup(pluginCtx as never)
-
-    expect(added).toHaveLength(1)
-    const tool = added[0]
-    expect(tool.name).toBe("apg_query")
-    expect(typeof tool.description).toBe("string")
-    expect(typeof tool.execute).toBe("function")
-
-    // execute -> { content }: an explicit `directory` outside any apg project
-    // resolves the shared NO_DB_ERROR string rather than throwing.
-    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-nodb-"))
+    const repo = scratchRepo()
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-nodb-home-"))
+    fs.mkdirSync(path.join(home, ".config", "opencode", "node_modules", "@opencode", "plugin"), {
+      recursive: true,
+    })
     try {
+      // `apg init` registers the built-in `main` row in the registry; no scan
+      // follows, so the registered project's worktree has no database.
+      const env = { ...process.env, HOME: home }
+      const init = Bun.spawnSync({ cmd: [bin, "init", "."], cwd: repo, env, stdout: "pipe", stderr: "pipe" })
+      expect(init.exitCode).toBe(0)
+
+      // A faked plugin context: `ctx.tool.transform` runs the editor callback and
+      // captures the tool added through `editor.add`.
+      type AddedTool = {
+        name?: string
+        description?: string
+        execute?: (input: unknown, context: ToolContext) => Promise<{ content: string }>
+      }
+      const added: AddedTool[] = []
+      const editor = { add: (tool: AddedTool) => added.push(tool) }
+      const pluginCtx = {
+        location: { directory: repo },
+        permission: { assert: async () => {} },
+        tool: { transform: async (fn: (editorApi: typeof editor) => void) => void fn(editor) },
+      }
+      await apgQuery.setup(pluginCtx as never)
+
+      expect(added).toHaveLength(1)
+      const tool = added[0]
+      expect(tool.name).toBe("apg_query")
+      expect(typeof tool.description).toBe("string")
+      expect(typeof tool.execute).toBe("function")
+
+      // A required registered project: `main` resolves through the registry to
+      // the main checkout, whose missing database is the binary's project-named
+      // refusal — not the shared NO_DB_ERROR string.
       const result = await tool.execute!(
-        { query: "MATCH (n) RETURN n", directory: outside },
-        v2Context(outside),
+        { query: "MATCH (n) RETURN n", project: "main" },
+        v2Context(repo),
       )
-      expect(result).toEqual({ content: NO_DB_ERROR })
+      const content = result.content
+      expect(content.startsWith(QUERY_FAILED_PREFIX)).toBe(true)
+      expect(content).toContain("refused: project `main`")
+      expect(content).toContain(fs.realpathSync(repo))
+      expect(content).not.toBe(NO_DB_ERROR)
     } finally {
-      fs.rmSync(outside, { recursive: true, force: true })
+      if (previousBinary === undefined) delete process.env.APG_BINARY
+      else process.env.APG_BINARY = previousBinary
+      fs.rmSync(path.dirname(repo), { recursive: true, force: true })
+      fs.rmSync(home, { recursive: true, force: true })
     }
   },
 )
 
-// apg-sessions phase-04.task-12: the `apg_session` suite tool. Its body is the
-// plugin-free `startDetachedSession` helper (the tool wraps it and appends a
-// status message), so — like the fs-tool scenarios above — this drives the SAME
-// sequence the tool runs: spawn `apg session start` DETACHED, wait for its
-// socket to answer live, and return while the coordinator keeps running. A
-// durable `apg node` mutation then routes through the live session: it lands in
-// the worktree database at admission, so no node file appears before `apg
-// session save` writes the marked rows in one commit, and `apg session end`
-// releases the session. A second detached start while one is live, and a root
-// with no `db.lbug`, both fail cleanly rather than blocking or throwing.
-// Real I/O (scratch /tmp git repo, a scanned db.lbug, a detached process, a Unix
-// socket, git commits), so opt-in suite e2e against a candidate binary
-// (`global.constraint.no-real-project-test`).
+// PER-INVOCATION durable writes (Model C). There is no session daemon: a
+// durable `apg node`/`apg edge` mutation opens read-only, upgrades under the
+// worktree's blocking lock for one critical section, writes its node file,
+// makes exactly one commit and projects into db.lbug, then releases back to
+// read-only — all in the ONE invocation, with no `apg session start|save|end`
+// step anywhere. The removed `apg session` subcommand is not even dispatched,
+// so every session lifecycle call exits non-zero and writes nothing. Real I/O
+// (scratch /tmp git repo, a scanned db.lbug, git commits), so opt-in suite e2e
+// against a candidate binary (`global.constraint.no-real-project-test`).
 test.skipIf(!enabled || !binary)(
-  "e2e: apg_session starts a detached live session, routes a mutation, saves, and ends; no db fails cleanly",
+  "e2e: a durable apg node write lands its file, one commit and the projection in the invoking process, with no session lifecycle",
   async () => {
     const bin = binary as string
     const previousBinary = process.env.APG_BINARY
@@ -829,61 +1036,53 @@ test.skipIf(!enabled || !binary)(
     process.env.APG_BINARY = bin
 
     const repo = scratchRepo()
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-session-home-"))
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-invocation-home-"))
     // Keep `apg init` hermetic: pre-create the plugin dir so it never shells
-    // out to `bun install`, and redirect HOME so the detached session never
-    // reads a real `~/.config/opencode` (`global.constraint.no-real-project-test`).
+    // out to `bun install`, and redirect HOME so nothing reads a real
+    // `~/.config/opencode` (`global.constraint.no-real-project-test`).
     fs.mkdirSync(path.join(home, ".config", "opencode", "node_modules", "@opencode", "plugin"), {
       recursive: true,
     })
     process.env.HOME = home
 
-    const runIn = (dir: string, args: string[]) =>
-      Bun.spawnSync({ cmd: [bin, ...args], cwd: dir, stdout: "pipe", stderr: "pipe" })
-    const run = (args: string[]) => runIn(repo, args)
+    const env = { ...process.env, HOME: home }
+    const runIn = (dir: string, args: string[], extraEnv: Record<string, string> = {}) =>
+      Bun.spawnSync({
+        cmd: [bin, ...args],
+        cwd: dir,
+        env: { ...env, ...extraEnv },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+    const run = (args: string[], extraEnv: Record<string, string> = {}) => runIn(repo, args, extraEnv)
+    const git = (dir: string, args: string[]) =>
+      Bun.spawnSync({ cmd: ["git", ...args], cwd: dir, env, stdout: "pipe", stderr: "pipe" })
+    const commitCount = (dir: string) =>
+      Number(git(dir, ["rev-list", "--count", "HEAD"]).stdout.toString().trim())
 
-    let live: DetachedSession | null = null
-    let worktree: string | null = null
     try {
       expect(run(["init", "."]).exitCode).toBe(0)
-      // Commit the scaffold (the documented scratch flow) so the session's own
-      // save commit lands on a clean tracked tree.
-      const git = (args: string[]) =>
-        Bun.spawnSync({ cmd: ["git", ...args], cwd: repo, stdout: "pipe", stderr: "pipe" })
-      git(["add", "-A"])
-      git(["commit", "-q", "-m", "apg init"])
+      // Commit the scaffold (the documented scratch flow) so the durable
+      // write's own commit lands on a clean tracked tree.
+      git(repo, ["add", "-A"])
+      git(repo, ["commit", "-q", "-m", "apg init"])
 
       const scan = run(["scan", "."])
       if (scan.exitCode !== 0) throw new Error(`scan failed: ${scan.stderr.toString()}`)
 
       // Durable mutations are legal only inside a project worktree on the
-      // project branch (R3), so start a project from the scanned main checkout
-      // and drive the session from its worktree — the documented flow.
-      const project = "suite-session"
-      const startedProject = run(["project", "start", project])
+      // project branch, so start a project from the scanned main checkout and
+      // write from its worktree — the documented flow.
+      const project = "suite-invocation"
+      const startedProject = run(["project", "start", project], { APG_CALLER_SESSION: "s1" })
       if (startedProject.exitCode !== 0) {
         throw new Error(`project start failed: ${startedProject.stderr.toString()}`)
       }
-      worktree = path.join(repo, "apg", ".worktrees", project)
+      const worktree = path.join(repo, "apg", ".worktrees", project)
+      const before = commitCount(worktree)
 
-      const context = v2Context(worktree)
-
-      // The tool's plugin-free core: detached `apg session start`, returning
-      // once the socket answers live while the coordinator keeps running.
-      const started = await startDetachedSession(context, worktree, { timeoutMs: 30000 })
-      expect(typeof started).not.toBe("string")
-      live = started as DetachedSession
-      expect(live.root).toBe(worktree)
-      expect(existsSync(live.socket)).toBe(true)
-      expect(await sessionLiveAt(live.socket)).toBe(true)
-
-      // A routed durable mutation is admitted while the session is live: its
-      // row lands in the worktree database at admission, and no node file
-      // appears on disk until save. The save boundary's scope is per-node
-      // structure over the dirty rows plus edge pairing over the held set — the
-      // whole-model minimums are deferred to lint and merge — so a bare
-      // `global` constraint, which carries no such obligation, is accepted
-      // there (a lone `requirement` must be driven-by a Service, §3.4).
+      // (a) The durable write completes in THIS invocation — no session is
+      // started, and there is no save step to run afterwards.
       const nodeFile = path.join(
         worktree,
         "apg",
@@ -899,67 +1098,47 @@ test.skipIf(!enabled || !binary)(
         "constraint",
         "session-node",
         "--body",
-        "routed",
+        "durable per-invocation write",
       ])
       expect(added.exitCode).toBe(0)
       expect(added.stdout.toString().trim()).toBe("Added node global.constraint.session-node")
-      expect(existsSync(nodeFile)).toBe(false)
 
-      // A SECOND detached start while one is live fails cleanly: `apg session
-      // start` exits early (one session per worktree DB), so no socket ever
-      // appears and the helper reports an error string instead of blocking.
-      const second = await startDetachedSession(context, worktree, { timeoutMs: 30000 })
-      expect(typeof second).toBe("string")
-      expect(second as string).toContain("apg session start failed")
-
-      // `apg session save` writes the marked rows in one commit …
-      const save = runIn(worktree, ["session", "save"])
-      expect(save.exitCode).toBe(0)
-      expect(save.stdout.toString().trim()).toBe("Session saved")
+      // (b) Write-through: the node file exists the moment the invocation
+      // returns, and the invocation made exactly one commit carrying it.
       expect(existsSync(nodeFile)).toBe(true)
+      expect(commitCount(worktree)).toBe(before + 1)
+      const committed = git(worktree, [
+        "show",
+        "--name-only",
+        "--pretty=format:",
+        "HEAD",
+      ]).stdout.toString()
+      expect(committed).toContain("apg/layers/global/constraint/session-node.json")
 
-      // … and `apg session end` releases the live session.
-      const ended = runIn(worktree, ["session", "end"])
-      expect(ended.exitCode).toBe(0)
-      expect(ended.stdout.toString().trim()).toBe("Session ended")
-      // The session is released: its socket is reclaimed. (Poll briefly: the
-      // coordinator removes the socket just after replying, and `sessionLiveAt`
-      // is for a socket file that EXISTS with no listener — connecting to a
-      // removed path does not settle, so assert on the file itself.)
-      const gone = Date.now() + 10000
-      while (existsSync(live.socket) && Date.now() < gone) {
-        await new Promise((r) => setTimeout(r, 50))
-      }
-      expect(existsSync(live.socket)).toBe(false)
-      live = null
+      // (c) The projection already landed: a plain read in a fresh invocation
+      // sees the FQN, with no `apg session save` in between.
+      const query = runIn(worktree, [
+        "query",
+        "MATCH (n:Constraint {fqn:'global.constraint.session-node'}) RETURN n.fqn",
+      ])
+      expect(query.exitCode).toBe(0)
+      expect(query.stdout.toString()).toContain("global.constraint.session-node")
 
-      // Failure path: a root with no `db.lbug` (a bare dir, then an `apg/.trans`
-      // with no db) fails cleanly with the shared NO_DB_ERROR — the socket can
-      // never appear, and nothing is spawned or thrown.
-      const noDb = fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-session-nodb-"))
-      try {
-        const bare = path.join(noDb, "bare")
-        fs.mkdirSync(bare, { recursive: true })
-        expect(await startDetachedSession(v2Context(bare), bare)).toBe(NO_DB_ERROR)
-        const badRoot = path.join(noDb, "bad")
-        fs.mkdirSync(path.join(badRoot, "apg", ".trans"), { recursive: true })
-        expect(await startDetachedSession(v2Context(badRoot), badRoot)).toBe(NO_DB_ERROR)
-      } finally {
-        fs.rmSync(noDb, { recursive: true, force: true })
+      // (d) No session lifecycle exists: the subcommand is not dispatched, so
+      // each call exits non-zero naming the unknown subcommand, prints no
+      // save/start success line, and writes nothing — no commit, clean tree,
+      // the node file still in place.
+      for (const sub of ["save", "start"]) {
+        const session = runIn(worktree, ["session", sub])
+        expect(session.exitCode).not.toBe(0)
+        expect(session.stderr.toString()).toContain("apg: unknown subcommand: session")
+        expect(session.stdout.toString()).not.toContain("Session saved")
+        expect(session.stdout.toString()).not.toContain("Session started")
+        expect(commitCount(worktree)).toBe(before + 1)
+        expect(git(worktree, ["status", "--porcelain"]).stdout.toString().trim()).toBe("")
+        expect(existsSync(nodeFile)).toBe(true)
       }
     } finally {
-      // Best-effort teardown: end a still-live session (or kill it if the end
-      // never reaches it) so no detached coordinator outlives the test.
-      if (worktree) {
-        try {
-          runIn(worktree, ["session", "end"])
-        } catch {}
-      }
-      if (live) {
-        try {
-          process.kill(live.pid)
-        } catch {}
-      }
       if (previousBinary === undefined) delete process.env.APG_BINARY
       else process.env.APG_BINARY = previousBinary
       if (previousHome === undefined) delete process.env.HOME
@@ -971,84 +1150,47 @@ test.skipIf(!enabled || !binary)(
   60000,
 )
 
-// apg-sessions phase-04.task-18: regression guard for the hang-proof liveness
-// probe (task-17). `sessionLiveAt` must resolve `false` — never hang — for a
-// socket path that does not exist, for a path that once existed and was removed,
-// and for a path where a non-socket file sits with no listener behind it (the
-// removed/stale socket shapes a crashed coordinator leaves behind). The probe's
-// hard, socket-event-independent deadline is what bounds the wait; a settled
-// promise proves the hang regression stays fixed. `startDetachedSession` must
-// likewise return its string error (not hang) for a root with no live session.
-// Real I/O (Unix-socket connects, fs), so opt-in suite e2e.
-test.skipIf(!enabled)(
-  "e2e: sessionLiveAt resolves false without hanging for absent/removed socket paths",
-  async () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-session-probe-"))
-    try {
-      // (1) A path that was never bound.
-      const missing = path.join(base, "never-bound.sock")
-      const t0 = Date.now()
-      expect(await sessionLiveAt(missing, 500)).toBe(false)
-      expect(Date.now() - t0).toBeLessThan(5000)
+/** A scratch project served by an argv-recording stub binary: `project resolve`
+ *  prints the resolved worktree (so the tool's project binding succeeds) and
+ *  every other invocation records its argv, so `apg_scan`'s spawned scan can be
+ *  inspected without a real scan — never against the apg repo
+ *  (`global.constraint.no-real-project-test`). */
+function scanStubTool(base: string): {
+  repo: string
+  worktree: string
+  stub: string
+  argv: () => string[]
+} {
+  const repo = path.join(base, "repo")
+  const worktree = path.join(repo, "apg", ".worktrees", "suite-scan")
+  fs.mkdirSync(path.join(repo, "apg", ".trans"), { recursive: true })
+  fs.mkdirSync(worktree, { recursive: true })
+  const recorded = path.join(base, "argv.txt")
+  const stub = path.join(base, "stub-apg")
+  fs.writeFileSync(
+    stub,
+    `#!/bin/sh\n` +
+      `if [ "$1" = "project" ] && [ "$2" = "resolve" ]; then\n` +
+      `  printf '%s\\n' '${worktree}'\n` +
+      `  exit 0\n` +
+      `fi\n` +
+      `printf '%s\\n' "$@" > '${recorded}'\n` +
+      `exit 0\n`,
+    { mode: 0o755 },
+  )
+  const argv = () => fs.readFileSync(recorded, "utf8").split("\n").filter(Boolean)
+  return { repo, worktree, stub, argv }
+}
 
-      // (2) A path that once existed and was removed (the crash shape: the
-      // coordinator's socket file is gone but a client still probes the path).
-      const removed = path.join(base, "removed.sock")
-      fs.writeFileSync(removed, "")
-      fs.rmSync(removed, { force: true })
-      expect(existsSync(removed)).toBe(false)
-      const t1 = Date.now()
-      expect(await sessionLiveAt(removed, 500)).toBe(false)
-      expect(Date.now() - t1).toBeLessThan(5000)
-
-      // (3) A stale socket FILE with no listener behind it (present-but-
-      // unreachable): a regular file at the socket path.
-      const stale = path.join(base, "stale.sock")
-      fs.writeFileSync(stale, "")
-      expect(existsSync(stale)).toBe(true)
-      const t2 = Date.now()
-      expect(await sessionLiveAt(stale, 500)).toBe(false)
-      expect(Date.now() - t2).toBeLessThan(5000)
-
-      // (4) `startDetachedSession` reports a string error (not a hang) for a
-      // root with no live session — a bare dir with no apg root resolves the
-      // shared NO_DB_ERROR promptly rather than blocking.
-      const bare = path.join(base, "bare")
-      fs.mkdirSync(bare, { recursive: true })
-      const t3 = Date.now()
-      const started = await startDetachedSession(v2Context(bare), bare, { timeoutMs: 500 })
-      expect(typeof started).toBe("string")
-      expect(started as string).toBe(NO_DB_ERROR)
-      expect(Date.now() - t3).toBeLessThan(5000)
-    } finally {
-      fs.rmSync(base, { recursive: true, force: true })
-    }
-  },
-  15000,
-)
-
-// scan-force phase-02.task-3: the `apg_scan` tool's spawned argv carries
-// `--force` when the caller asks for a from-scratch rebuild, and not otherwise.
-// `APG_BINARY` points at an argv-recording STUB, so the stub replaces the binary
-// entirely: no real scan runs, let alone against the apg repo
-// (`global.constraint.no-real-project-test`).
+// The `apg_scan` tool's spawned argv carries `--force` when the caller asks for
+// a from-scratch rebuild, and not otherwise. The required project resolves
+// through the stub, and the scan runs in the RESOLVED WORKTREE — never an
+// implicit workspace root.
 test.skipIf(!enabled)(
   "e2e: apg_scan passes --force to the spawned scan only when force is set",
   async () => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-scan-force-"))
-    // The scratch project carries an `apg/.trans` dir so the tool's
-    // findProjectRoot resolves repo as the root from the plugin load location.
-    const repo = path.join(base, "repo")
-    fs.mkdirSync(path.join(repo, "apg", ".trans"), { recursive: true })
-
-    const recorded = path.join(base, "argv.txt")
-    const stub = path.join(base, "stub-apg")
-    // Record the argv the tool hands over, then exit 0 (an empty summary
-    // renders as the tool's "Scan completed successfully.").
-    fs.writeFileSync(stub, `#!/bin/sh\nprintf '%s\\n' "$@" > '${recorded}'\nexit 0\n`, {
-      mode: 0o755,
-    })
-    const argv = () => fs.readFileSync(recorded, "utf8").split("\n").filter(Boolean)
+    const { repo, worktree, stub, argv } = scanStubTool(base)
 
     type AddedTool = {
       execute?: (input: unknown, context: ToolContext) => Promise<{ content: string }>
@@ -1068,16 +1210,16 @@ test.skipIf(!enabled)(
       const tool = added[0]
 
       // force: true -> the spawned scan carries --force.
-      expect(await tool.execute!({ force: true }, v2Context(repo))).toEqual({
+      expect(await tool.execute!({ project: "suite-scan", force: true }, v2Context(repo))).toEqual({
         content: "Scan completed successfully.",
       })
-      expect(argv()).toEqual(["scan", repo, "--force"])
+      expect(argv()).toEqual(["scan", worktree, "--force"])
 
       // force omitted -> the default scan argv, with no --force.
-      expect(await tool.execute!({}, v2Context(repo))).toEqual({
+      expect(await tool.execute!({ project: "suite-scan" }, v2Context(repo))).toEqual({
         content: "Scan completed successfully.",
       })
-      expect(argv()).toEqual(["scan", repo])
+      expect(argv()).toEqual(["scan", worktree])
     } finally {
       if (previousBinary === undefined) delete process.env.APG_BINARY
       else process.env.APG_BINARY = previousBinary
@@ -1087,21 +1229,13 @@ test.skipIf(!enabled)(
   15000,
 )
 
-// cobol-frontend P2 task-26: the `apg_scan` tool forwards its `dialect` input as
-// `--std <dialect>` (and nothing when omitted), mirroring the stub-argv pattern above.
+// The `apg_scan` tool forwards its `dialect` input as `--std <dialect>` (and
+// nothing when omitted), mirroring the stub-argv pattern above.
 test.skipIf(!enabled)(
   "e2e: apg_scan passes dialect to the spawned scan as --std only when set",
   async () => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-scan-std-"))
-    const repo = path.join(base, "repo")
-    fs.mkdirSync(path.join(repo, "apg", ".trans"), { recursive: true })
-
-    const recorded = path.join(base, "argv.txt")
-    const stub = path.join(base, "stub-apg")
-    fs.writeFileSync(stub, `#!/bin/sh\nprintf '%s\\n' "$@" > '${recorded}'\nexit 0\n`, {
-      mode: 0o755,
-    })
-    const argv = () => fs.readFileSync(recorded, "utf8").split("\n").filter(Boolean)
+    const { repo, worktree, stub, argv } = scanStubTool(base)
 
     type AddedTool = {
       execute?: (input: unknown, context: ToolContext) => Promise<{ content: string }>
@@ -1120,15 +1254,20 @@ test.skipIf(!enabled)(
       expect(added).toHaveLength(1)
       const tool = added[0]
 
-      expect(await tool.execute!({ language: "cobol", dialect: "cobol2002" }, v2Context(repo))).toEqual({
+      expect(
+        await tool.execute!(
+          { project: "suite-scan", language: "cobol", dialect: "cobol2002" },
+          v2Context(repo),
+        ),
+      ).toEqual({
         content: "Scan completed successfully.",
       })
-      expect(argv()).toEqual(["scan", repo, "--language", "cobol", "--std", "cobol2002"])
+      expect(argv()).toEqual(["scan", worktree, "--language", "cobol", "--std", "cobol2002"])
 
-      expect(await tool.execute!({}, v2Context(repo))).toEqual({
+      expect(await tool.execute!({ project: "suite-scan" }, v2Context(repo))).toEqual({
         content: "Scan completed successfully.",
       })
-      expect(argv()).toEqual(["scan", repo])
+      expect(argv()).toEqual(["scan", worktree])
     } finally {
       if (previousBinary === undefined) delete process.env.APG_BINARY
       else process.env.APG_BINARY = previousBinary
@@ -1136,4 +1275,133 @@ test.skipIf(!enabled)(
     }
   },
   15000,
+)
+
+// DELEGATED AUTHORISATION. A project's registry row is owned by the session
+// that started it — the navigator. A tool call from a session the navigator
+// SPAWNED must be authorised on that project: the tool derives the caller's
+// session-id chain with `sessionAncestors` and exports it on the child env as
+// `APG_CALLER_ANCESTORS`, and the binary's `require_owner` admits the call when
+// the owner appears in that chain. A session OUTSIDE the chain is refused with
+// the binary's ownership refusal. Both scenarios run through `apg_query`'s
+// spawn — the real `callerEnv` → child path, never a hand-written env on the
+// binary — and only against a scratch /tmp repo
+// (`global.constraint.no-real-project-test`). The pair discriminates on the
+// chain alone: `child` is not the owner but reaches it, `stranger` has no
+// parentID, so only the admitted half can succeed.
+test.skipIf(!enabled || !binary)(
+  "e2e: a session delegated by the project's owning navigator is admitted, while a session outside its parentID chain is refused",
+  async () => {
+    const bin = binary as string
+    const previousBinary = process.env.APG_BINARY
+    const previousHome = process.env.HOME
+    const previousSession = process.env.APG_CALLER_SESSION
+    const previousAncestors = process.env.APG_CALLER_ANCESTORS
+    const previousProject = process.env.APG_PROJECT
+    process.env.APG_BINARY = bin
+    // The ONLY caller context is what each spawn sets: nothing ambient may
+    // admit either call (the owner is named explicitly on the start spawn).
+    delete process.env.APG_CALLER_SESSION
+    delete process.env.APG_CALLER_ANCESTORS
+    delete process.env.APG_PROJECT
+
+    const repo = scratchRepo()
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "apg-suite-delegation-home-"))
+    // Keep `apg init` hermetic: pre-create the plugin dir so it never shells
+    // out to `bun install`, and redirect HOME so no spawn reads a real
+    // `~/.config/opencode` (`global.constraint.no-real-project-test`).
+    fs.mkdirSync(path.join(home, ".config", "opencode", "node_modules", "@opencode", "plugin"), {
+      recursive: true,
+    })
+    process.env.HOME = home
+    const env = { ...process.env, HOME: home }
+    const project = "suite-delegation"
+    const owner = "navigator"
+    try {
+      const run = (args: string[], extraEnv: Record<string, string> = {}) =>
+        Bun.spawnSync({
+          cmd: [bin, ...args],
+          cwd: repo,
+          env: { ...env, ...extraEnv },
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+      const git = (args: string[]) =>
+        Bun.spawnSync({ cmd: ["git", ...args], cwd: repo, env, stdout: "pipe", stderr: "pipe" })
+
+      expect(run(["init", "."]).exitCode).toBe(0)
+      // Commit the scaffold so the recorded scan matches the checkout state and
+      // `project start`'s clean-default gate passes.
+      git(["add", "-A"])
+      git(["commit", "-q", "-m", "apg init"])
+      const scan = run(["scan", "."])
+      if (scan.exitCode !== 0) throw new Error(`scan failed: ${scan.stderr.toString()}`)
+      // The row is owned by the session that starts the project: the navigator.
+      const started = run(["project", "start", project], { APG_CALLER_SESSION: owner })
+      if (started.exitCode !== 0) {
+        throw new Error(`project start failed: ${started.stderr.toString()}`)
+      }
+
+      // The faked opencode 2.x session graph behind `sessionAncestors`:
+      // `child` -> `mid` -> `navigator`, with `navigator` at the root (a lookup
+      // with no parentID ends the walk). `stranger` is absent, so its chain is
+      // itself alone.
+      const parents: Record<string, string> = { child: "mid", mid: owner }
+      type AddedTool = {
+        execute?: (input: unknown, context: ToolContext) => Promise<{ content: string }>
+      }
+      const added: AddedTool[] = []
+      const editor = { add: (tool: AddedTool) => added.push(tool) }
+      await apgQuery.setup({
+        location: { directory: repo },
+        permission: { assert: async () => {} },
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => {
+            const parentID = parents[sessionID]
+            return parentID ? { parentID } : {}
+          },
+        },
+        tool: { transform: async (fn: (e: typeof editor) => void) => void fn(editor) },
+      } as never)
+      expect(added).toHaveLength(1)
+      const tool = added[0]
+      const query = "MATCH (n) RETURN count(*)"
+
+      // ADMITTED: `child` is NOT the owner, but its parentID chain reaches
+      // `navigator`. The tool's spawn carries that chain as
+      // `APG_CALLER_ANCESTORS` (`callerEnv`), and the binary admits the
+      // project-bound query on it alone.
+      const admitted = await tool.execute!({ project, query }, v2Context(repo, { sessionID: "child" }))
+      expect(admitted.content.startsWith(QUERY_FAILED_PREFIX)).toBe(false)
+      const rows = admitted.content.split("\n").filter((line) => line.length > 0)
+      expect(rows.length).toBeGreaterThanOrEqual(2)
+      expect(Number(rows[1])).toBeGreaterThan(0)
+
+      // REFUSED: the SAME call from `stranger`, whose chain is itself alone,
+      // is the binary's ownership refusal — so the chain (not the bare session
+      // id) is what admits the delegated call.
+      const refused = await tool.execute!(
+        { project, query },
+        v2Context(repo, { sessionID: "stranger" }),
+      )
+      expect(refused.content.startsWith(QUERY_FAILED_PREFIX)).toBe(true)
+      expect(refused.content).toContain(`owned by session \`${owner}\``)
+      expect(refused.content).toContain("parentID chain may use it")
+      expect(refused.content).toContain(`apg project claim ${project}`)
+    } finally {
+      if (previousBinary === undefined) delete process.env.APG_BINARY
+      else process.env.APG_BINARY = previousBinary
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousSession === undefined) delete process.env.APG_CALLER_SESSION
+      else process.env.APG_CALLER_SESSION = previousSession
+      if (previousAncestors === undefined) delete process.env.APG_CALLER_ANCESTORS
+      else process.env.APG_CALLER_ANCESTORS = previousAncestors
+      if (previousProject === undefined) delete process.env.APG_PROJECT
+      else process.env.APG_PROJECT = previousProject
+      fs.rmSync(path.dirname(repo), { recursive: true, force: true })
+      fs.rmSync(home, { recursive: true, force: true })
+    }
+  },
+  60000,
 )

@@ -1,57 +1,57 @@
 use super::*;
-/// unit tier -- pure in-memory: no filesystem, database, git or process.
 mod unit {
     use super::*;
 
-    /// Phase-7 task-7 (gate): the `apg --help` text documents the strict
+    /// The `apg --help` text documents the strict
     /// `add|update|rm` surface for node/edge/plan, no longer names the retired
     /// `plan init`/`plan link` verbs, and leaves the `apg review` line
-    /// unchanged. It also pins the buffer-free session lifecycle entries and
-    /// the `--force` rebuild text against the database-only artifact.
+    /// unchanged. It also pins the per-invocation session model — a read-only
+    /// session by default, a durable write that upgrades under the blocking
+    /// worktree lock to write, commit and project, then releases — and the
+    /// `--force` rebuild text against the database-only artifact.
     #[test]
     fn help_text_documents_strict_surface_and_preserves_review() {
         let help = help_text();
         // node/edge/plan all document add|update|rm.
         assert!(help.contains("apg node <sub>"), "node block present");
         assert!(help.contains("apg edge <sub>"), "edge block present");
-        assert!(help.contains("apg session <sub>"), "session block present");
-        assert!(
-            help.contains("single-writer coordinator"),
-            "the session block documents the coordinator"
-        );
-        // phase-04 task-11: the session block pins all four lifecycle entries —
-        // start, save, abort, end — against the buffer-free database model:
-        // admitted writes mark node files dirty, deleted identities go to a
-        // pending-deletion ledger, and `save` is the one atomic write + commit.
+        // per-invocation sessions (Model C): the help no longer documents an
+        // `apg session start|save|end|abort` lifecycle; it describes a
+        // read-only session per invocation and a durable write that upgrades
+        // under the worktree's blocking lock to write, commit and project in
+        // one critical section, then releases back to read-only.
         let session_block = help
             .lines()
-            .skip_while(|l| !l.contains("apg session <sub>"))
+            .skip_while(|l| !l.contains("Each invocation opens a read-only session"))
             .take_while(|l| !l.contains("apg --version"))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            session_block.contains("start — own db.lbug exclusively"),
-            "the session block documents `start`: {session_block}"
+            session_block.contains("Each invocation opens a read-only session"),
+            "the help documents the read-only session per invocation: {session_block}"
         );
         assert!(
-            session_block.contains("save — write the database's marked node files"),
-            "the session block documents `save`: {session_block}"
+            session_block.contains("blocking lock"),
+            "the help documents the durable write's blocking-lock upgrade: {session_block}"
         );
         assert!(
-            session_block.contains("abort — discard the database's pending state"),
-            "the session block documents `abort`: {session_block}"
+            session_block.contains("writes its node files")
+                && session_block.contains("commits")
+                && session_block.contains("projects into db.lbug")
+                && session_block.contains("then releases"),
+            "the help documents write → commit → project → release: {session_block}"
         );
-        let end_line = session_block
-            .lines()
-            .skip_while(|l| !l.contains("end — release the DB/socket and exit"))
-            .take(3)
-            .collect::<Vec<_>>()
-            .join("\n");
+        // The retired daemon lifecycle wording is gone.
         assert!(
-            end_line.contains("end — release the DB/socket and exit")
-                && end_line.contains("pending state"),
-            "the session block documents `end` and its refusal reason: {end_line}"
+            !help.contains("apg session <sub>"),
+            "the retired apg session subcommand is gone: {help}"
         );
+        for retired in ["single-writer coordinator", "session.sock", "pending state"] {
+            assert!(
+                !help.contains(retired),
+                "the help carries no {retired:?} wording: {help}"
+            );
+        }
         assert!(help.contains("apg plan <sub>"), "plan block present");
         assert!(
             help.contains("add/update/rm/done/undone/note/complete/render/verify"),
@@ -133,13 +133,13 @@ mod unit {
         );
     }
 
-    /// Phase-03 task-5: the per-language spawn verdict. On the incremental
+    /// The per-language spawn verdict. On the incremental
     /// path, in the PARTIAL case (the scan has other changed languages) a
     /// language whose target set is empty is SKIPPED entirely (no process
     /// spawn), while a language with targets spawns. When the whole target set
-    /// is empty phase-02's unfiltered path runs every language, and on a full
+    /// is empty the unfiltered path runs every language, and on a full
     /// scan every language spawns. The verdict is derived from the SAME
-    /// phase-2 `targets_rel` set that drives the win-C DB splice, via
+    /// `targets_rel` set that drives the DB splice, via
     /// `targets_for_language`, never a fresh detection walk.
     #[test]
     fn spawn_verdict_skips_unchanged_languages_only_on_the_incremental_path() {
@@ -234,7 +234,7 @@ mod unit {
         );
     }
 
-    /// Phase-03 task-5: the pure scan-time toolchain mapping and the named,
+    /// The pure scan-time toolchain mapping and the named,
     /// actionable error text. The mapping is exactly the per-language
     /// scan-time tool set (`go`; a JDK's `java`; `cargo` + `rustc`; `node`
     /// for both `ts` and `js`) and nothing for the four self-contained
@@ -317,7 +317,7 @@ mod unit {
         );
     }
 
-    /// Phase-06 task-10: `builtin_code_type`'s JS rules are **extension-
+    /// `builtin_code_type`'s JS rules are **extension-
     /// keyed, not stream-id-keyed** — the bundle-filename rule fires under
     /// BOTH the `ts` id (a mixed/TS-detected repo scans its incidental
     /// JavaScript under `ts`) and the `js` id. A bare `.cjs` suffix is never
@@ -377,7 +377,7 @@ mod unit {
         }
     }
 
-    /// Phase-08 task-16: the `py` code-type arm. An ordinary module is
+    /// The `py` code-type arm. An ordinary module is
     /// `src`; a `*_test.py` (or `test_*.py`, or a `test/` segment) is
     /// `test`; a hand-written `.pyi` stub is `src` — NEVER `generated`
     /// (the `.d.ts` analog, a declaration is authored source) — UNLESS it
@@ -527,7 +527,6 @@ const PS_MANIFEST: &[&str] = &[
     "x.ps1xml",
 ];
 
-/// int tier -- two or more units wired together, still pure in-memory.
 mod int {
     use super::*;
 

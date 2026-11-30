@@ -1,0 +1,15 @@
+{
+  "layer": "domain",
+  "type": "value",
+  "name": "scaffolding-record-key",
+  "body": "The identity of a language's scaffolding record: the facts format version, the JSONL schema version and projection version, the config digest, the language, and its blob-identified file set, so any changed input addresses a different record.",
+  "properties": {},
+  "out": [],
+  "in": [
+    {
+      "kind": "contains",
+      "source": "domain.entity.shared-fact-store",
+      "properties": {}
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "concurrent-registry-read-acceptance",
+  "body": "A concurrency acceptance test on a scratch repository's registered project issues four simultaneous read-only suite calls over the `apg project resolve` read path, every call resolving and the whole run green.",
+  "properties": {
+    "feature": "project-registry"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "requires",
+      "source": "requirements.user.navigator-agent",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "source": "domain.service.project-registry",
+      "properties": {}
+    }
+  ]
+}

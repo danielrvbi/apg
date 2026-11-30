@@ -5,10 +5,12 @@
 //! merge guard share.
 //!
 //! Every durable node table (the `apg/layers/**` set) carries the `updated`
-//! dirty flag a session admission sets, and the `PendingRemoval` ledger holds a
-//! removed identity until a save. The ledger label is deliberately kept **out**
-//! of [`node_labels`], whose roster the detach delete walks: deleting every
-//! label's row for an FQN must never drop a pending identity.
+//! flag and the `PendingRemoval` ledger exists, both retained so a database
+//! left with pending state by the retired session-save model is still detected
+//! rather than trusted; a per-invocation write never sets either. The ledger
+//! label is deliberately kept **out** of [`node_labels`], whose roster the
+//! detach delete walks: deleting every label's row for an FQN must never drop a
+//! pending identity.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -25,7 +27,7 @@ use super::parquet::{Col, lines, loc, write_parquet};
 /// pair into `dir`. Columns match the LadybugDB table schema exactly.
 ///
 /// A durable node table's load rows are the clean durable base — `updated` is
-/// 0, and only a session admission marks a row dirty — while the
+/// 0, and a per-invocation write never marks a row dirty — while the
 /// `pending_removal` ledger file loads with zero rows (no identity is pending
 /// in a freshly loaded database).
 pub fn build_load_files(graph: &Graph, dir: &Path) -> anyhow::Result<()> {
@@ -38,6 +40,7 @@ pub fn build_load_files(graph: &Graph, dir: &Path) -> anyhow::Result<()> {
     let mut scan_git_clean = Vec::new();
     let mut scan_content_key = Vec::new();
     let mut scan_scanned_at = Vec::new();
+    let mut scan_modules = Vec::new();
     let mut struct_fqn = Vec::new();
     let mut struct_path = Vec::new();
     let mut struct_start = Vec::new();
@@ -93,7 +96,7 @@ pub fn build_load_files(graph: &Graph, dir: &Path) -> anyhow::Result<()> {
     let mut task_title = Vec::new();
     let mut task_status = Vec::new();
 
-    // Tier-1/2/3 node tables (GraphModel-SPEC.md; PHASE_01).
+    // Tier-1/2/3 node tables (GraphModel-SPEC.md).
     let mut stakeholder_fqn = Vec::new();
     let mut stakeholder_name = Vec::new();
     let mut stakeholder_body = Vec::new();
@@ -170,6 +173,10 @@ pub fn build_load_files(graph: &Graph, dir: &Path) -> anyhow::Result<()> {
                 scan_git_clean.push(node.git_clean.map(|c| c.to_string()).unwrap_or_default());
                 scan_content_key.push(node.content_key.clone().unwrap_or_default());
                 scan_scanned_at.push(node.scanned_at.clone().unwrap_or_default());
+                // The resolved `--module` selection the scan ran with, in the
+                // record's canonical form (deduped + sorted absolute roots,
+                // newline-joined; empty for a whole-tree scan).
+                scan_modules.push(node.modules.clone());
             }
             NodeKind::Struct => {
                 struct_fqn.push(fqn.clone());
@@ -337,8 +344,8 @@ pub fn build_load_files(graph: &Graph, dir: &Path) -> anyhow::Result<()> {
         }
     }
 
-    // A durable node table's load file carries the session's `updated` dirty
-    // flag: a load writes the clean base (0), only an admission sets a row.
+    // A durable node table's load file carries the `updated` flag: a load writes
+    // the clean base (0), and a per-invocation write never sets a row.
     let clean = |rows: usize| Col::I64(vec![0; rows]);
 
     write_parquet(
@@ -360,6 +367,7 @@ pub fn build_load_files(graph: &Graph, dir: &Path) -> anyhow::Result<()> {
             ("git_clean", Col::Str(scan_git_clean)),
             ("content_key", Col::Str(scan_content_key)),
             ("scanned_at", Col::Str(scan_scanned_at)),
+            ("modules", Col::Str(scan_modules)),
         ],
     )?;
     write_parquet(
@@ -623,7 +631,8 @@ pub fn build_load_files(graph: &Graph, dir: &Path) -> anyhow::Result<()> {
     )?;
     // The pending-removal ledger: no identity is pending in a freshly loaded
     // database, so its load file is emitted with zero rows (and the COPY skips
-    // it) — the table still has to exist so a session can insert into it.
+    // it) — the table still has to exist because the schema carries it and a
+    // legacy pending database is read through it.
     write_parquet(
         &dir.join("pending_removal.parquet"),
         &[("fqn", Col::Str(Vec::new()))],
@@ -982,9 +991,9 @@ pub fn build_load_files(graph: &Graph, dir: &Path) -> anyhow::Result<()> {
 fn contains_pairs() -> Vec<(NodeKind, NodeKind)> {
     use NodeKind::*;
     vec![
-        // The Language root ⊃ its modules (PHASE_09 language rooting).
+        // The Language root ⊃ its modules (language-rooted FQNs).
         (Language, Module),
-        // A Language root ⊃ a module-less File (csharp-projects).
+        // A Language root ⊃ a module-less File (a namespace-less C# file).
         (Language, File),
         (Module, Module),
         (Module, File),
@@ -1019,7 +1028,7 @@ fn contains_pair_name(a: NodeKind, b: NodeKind) -> Option<String> {
 /// A `Graph` edge-set accessor for one task-edge rel table.
 pub(crate) type TaskEdgeSet = fn(&Graph) -> &HashSet<(String, String)>;
 
-/// The transient task-edge rel tables (SCHEMA.md, phase 4) and the `Graph`
+/// The transient task-edge rel tables (SCHEMA.md) and the `Graph`
 /// edge set each projects, in spool-tag order. Shared by the load files, the
 /// schema DDL and the seed digest so the table set is single-sourced. A
 /// `target` row names the renames/moves (or creates)
@@ -1138,7 +1147,7 @@ pub(crate) fn spec_rel_pairs() -> Vec<(&'static str, NodeKind, NodeKind)> {
     // binds. `Language` is a code-graph node table, materialised at admission
     // for a target no scanned stream produced.
     v.push(("AppliesTo", Constraint, Language));
-    // Transient task edges (SCHEMA.md, phase 4): the assigned Agent, the
+    // Transient task edges (SCHEMA.md): the assigned Agent, the
     // implemented Component and the per-kind operation rows (whose `target`
     // pair is the renames/moves/create destination, any code kind).
     v.push(("AssignedTo", Task, Agent));
@@ -1256,7 +1265,7 @@ pub fn rel_table_pairs() -> &'static [(&'static str, &'static str, &'static str)
 ///
 /// `PendingRemoval` is **deliberately absent**: the detach delete walks this
 /// roster to remove every row of an FQN, and dropping a pending identity there
-/// would lose the removal a save still owes.
+/// would lose the removal a legacy pending database still records.
 pub fn node_labels() -> &'static [&'static str] {
     &[
         "Module",
@@ -1290,9 +1299,9 @@ pub fn node_labels() -> &'static [&'static str] {
 }
 
 /// Whether a DB node label is a *code* label (Module/Struct/Function/File/
-/// UnresolvedTarget). The placeholder namespace is gone (PHASE_02) and so is
-/// placeholder node (PHASE_02) — code vs spec-family discrimination now uses
-/// the node label: `review_add` and other FQN routers check `is_code_label`
+/// UnresolvedTarget). A node label is either a code label or a spec-family
+/// label — there is no placeholder namespace or placeholder node — and
+/// `review_add` and other FQN routers check `is_code_label`
 /// before deriving a project from the FQN.
 pub fn is_code_label(label: &str) -> bool {
     matches!(
@@ -1341,14 +1350,20 @@ pub fn label_of(k: NodeKind) -> &'static str {
 /// tables, the spec/plan node tables, and the rel tables (Contains extended
 /// with spec/plan pairs, plus the per-kind spec/plan rel tables).
 ///
-/// Every durable (`apg/layers/**`) node table carries the `updated` dirty flag
-/// a session admission sets, and the `PendingRemoval` ledger node table holds a
-/// removed identity until the save deletes its node file.
+/// Every durable (`apg/layers/**`) node table carries the `updated` flag and
+/// the `PendingRemoval` ledger node table exists, both retained so a database
+/// left pending by the retired save model is detected rather than trusted; a
+/// per-invocation write never sets either.
 pub fn create_schema(conn: &Connection) -> anyhow::Result<()> {
     conn.query("CREATE NODE TABLE Module(fqn STRING PRIMARY KEY, status STRING)")?;
     conn.query("CREATE NODE TABLE Language(fqn STRING PRIMARY KEY)")?;
+    // The `Scan` table's `modules` column is the scan's resolved `--module`
+    // selection (empty = whole-tree), written by `build_load_files` from the
+    // `scan_meta` record beside the git state — and part of the schema
+    // fingerprint, so a pre-selection database fails `validate_compatible`
+    // into a rebuild instead of being read with an unknown selection.
     conn.query(
-        "CREATE NODE TABLE Scan(fqn STRING PRIMARY KEY, git_sha STRING, git_clean STRING, content_key STRING, scanned_at STRING)",
+        "CREATE NODE TABLE Scan(fqn STRING PRIMARY KEY, git_sha STRING, git_clean STRING, content_key STRING, scanned_at STRING, modules STRING)",
     )?;
     conn.query(
         "CREATE NODE TABLE Struct(fqn STRING PRIMARY KEY, path STRING, start INT64, `end` INT64, start_line INT64, end_line INT64, code_type STRING, status STRING, properties STRING)",
@@ -1416,11 +1431,12 @@ pub fn create_schema(conn: &Connection) -> anyhow::Result<()> {
     conn.query(
         "CREATE NODE TABLE Constraint(fqn STRING PRIMARY KEY, name STRING, body STRING, properties STRING, updated INT64)",
     )?;
-    // The pending-removal ledger: one removed durable identity, held from the
-    // admission that detached its row until the save that deletes its node
-    // file. It is a node table (so `MERGE` insert-or-replaces an identity) but
-    // it is **not** a node label ([`node_labels`] omits it) — a detach delete
-    // must never drop a pending identity.
+    // The pending-removal ledger: retained so a database left pending by the
+    // retired save model is detected (and never seeded from) rather than
+    // trusted; a per-invocation write never inserts here. It is a node table
+    // (so `MERGE` insert-or-replaces an identity) but it is **not** a node
+    // label ([`node_labels`] omits it) — a detach delete must never drop a
+    // pending identity.
     conn.query("CREATE NODE TABLE PendingRemoval(fqn STRING PRIMARY KEY)")?;
     // The durable authored rel tables gain the serialized-properties column.
     // `Contains`/`Calls`/`Uses` are shared with scanned code rows; those carry
@@ -1473,7 +1489,7 @@ pub fn create_schema(conn: &Connection) -> anyhow::Result<()> {
     // The implementation constraint's language scope (SCHEMA.md): a row can
     // only ever join an `applies-to` edge to a `Language` node.
     conn.query("CREATE REL TABLE AppliesTo(FROM Constraint TO Language, properties STRING)")?;
-    // The transient task-edge rel tables (SCHEMA.md, phase 4). Every table has
+    // The transient task-edge rel tables (SCHEMA.md). Every table has
     // `Task` as its source; the pair list comes from the same enumeration the
     // load files and COPY use, grouped so a multi-pair table (`Target`) is one
     // statement. They carry no serialized-properties column.
@@ -1529,10 +1545,11 @@ pub fn copy_from(conn: &Connection, dir: &Path) -> anyhow::Result<()> {
             "language.parquet",
             format!(r#"COPY Language FROM "{}""#, p("language.parquet")),
         ),
-        // The Scan row (SCAN_HEAD) carries the phase-01 content-identity key
-        // (`content_key`) beside git_sha/git_clean/scanned_at; the parquet
-        // columns are emitted in this exact DDL order, so the key lands in the
-        // live DB's Scan node with no extra statement.
+        // The Scan row (SCAN_HEAD) carries the content-identity key
+        // (`content_key`) beside git_sha/git_clean/scanned_at and the scan's
+        // resolved module selection (`modules`); the parquet columns are
+        // emitted in this exact DDL order, so each lands in the live DB's Scan
+        // node with no extra statement.
         (
             "scan.parquet",
             format!(r#"COPY Scan FROM "{}""#, p("scan.parquet")),

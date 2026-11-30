@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "gc-collectable-root-scope-limits",
+  "body": "Unit reachability is ref-based `(rel, oid)` only, so a unit under a superseded format/config digest that still matches a live ref survives. Scaffolding liveness is input-digest-addressed: a row roots its body only while some live worktree's current file set for its language hashes to the row's `inputs_digest` (the digest a writer records for exactly that set), so a superseded file set's row is collected. A row whose `inputs_digest` still matches a live worktree survives whatever its format/config key, so a superseded config-digest's scaffolding row is not retired while that file set is unchanged. The leak is bounded (one scaffolding body per language x config) and costs store growth, never a wrong fact; upgrade when store growth across config changes must be reaped, by scoping units and scaffolding to the live worktree's current cache key.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.cache.gc.collectable",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

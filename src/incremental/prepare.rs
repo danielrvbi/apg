@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::cache::{CacheKey, FactStore, Manifest, ScanConfigKey};
+use crate::cache::{CacheKey, FactStore, Manifest, ScanConfigKey, worktree_id};
 use crate::delta::{self, Delta, FullScanReason, ScanRecord};
 use crate::graph::{Graph, NodeKind};
 use crate::impact::depindex::rel;
@@ -9,7 +9,7 @@ use crate::impact::{DepIndex, OverloadIndex, SignatureMap, signatures_of_graph};
 
 use super::language::language_of;
 
-/// One reusable file: a fact unit to splice into the win-B assembly.
+/// One reusable file: a fact unit to splice into the assembly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReuseFile {
     /// Absolute path in the current worktree.
@@ -33,50 +33,36 @@ pub struct State {
     pub overloads: OverloadIndex,
 }
 
-impl State {
-    fn dir(root: &Path) -> PathBuf {
-        root.join("index")
-    }
+/// Postcard-decodes a stored row, falling back to the type's default when the
+/// row is absent or undecodable (a cache miss).
+fn decode_or_default<T: serde::de::DeserializeOwned + Default>(bytes: Option<Vec<u8>>) -> T {
+    bytes
+        .and_then(|b| postcard::from_bytes(&b).ok())
+        .unwrap_or_default()
+}
 
-    /// Loads the state from disk (empty when absent/unreadable).
-    pub fn load(root: &Path) -> State {
-        let dir = Self::dir(root);
-        let deps = std::fs::read_to_string(dir.join("deps.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<(String, String)>>(&t).ok())
-            .unwrap_or_default();
-        let signatures = std::fs::read_to_string(dir.join("signatures.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<SignatureMap>(&t).ok())
-            .unwrap_or_default();
-        let overloads = std::fs::read_to_string(dir.join("overloads.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<OverloadIndex>(&t).ok())
-            .unwrap_or_default();
+impl State {
+    /// Loads this worktree's state from the redb deps/signatures/overloads
+    /// rows (empty when absent/unreadable).
+    pub fn load(root: &Path, scan_root: &Path) -> State {
+        let store = FactStore::at(root.to_path_buf()).load();
+        let id = worktree_id(scan_root);
         State {
-            dep_edges_rel: deps,
-            signatures,
-            overloads,
+            dep_edges_rel: decode_or_default(store.deps(id)),
+            signatures: decode_or_default(store.signatures(id)),
+            overloads: decode_or_default(store.overloads(id)),
         }
     }
 
-    /// Persists the state under the store root.
-    pub fn save(&self, root: &Path) -> anyhow::Result<()> {
-        let dir = Self::dir(root);
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join("deps.json"),
-            serde_json::to_string_pretty(&self.dep_edges_rel)?,
-        )?;
-        std::fs::write(
-            dir.join("signatures.json"),
-            serde_json::to_string_pretty(&self.signatures)?,
-        )?;
-        std::fs::write(
-            dir.join("overloads.json"),
-            serde_json::to_string_pretty(&self.overloads)?,
-        )?;
-        Ok(())
+    /// Persists this worktree's state into the redb deps/signatures/overloads
+    /// rows in one committed transaction.
+    pub fn save(&self, root: &Path, scan_root: &Path) -> anyhow::Result<()> {
+        let store = FactStore::at(root.to_path_buf()).load();
+        let id = worktree_id(scan_root);
+        store.put_deps(id, &postcard::to_allocvec(&self.dep_edges_rel)?)?;
+        store.put_signatures(id, &postcard::to_allocvec(&self.signatures)?)?;
+        store.put_overloads(id, &postcard::to_allocvec(&self.overloads)?)?;
+        store.save_index()
     }
 
     /// Derives the state from a freshly assembled full graph, keyed
@@ -289,8 +275,14 @@ pub struct Prepared {
     /// The changed files (checkout-relative).
     pub changed_rel: BTreeSet<String>,
     /// FQNs that disappeared with the delta's removed/renamed-away files — the
-    /// subtraction half of the full-universe seam (feedback-92).
+    /// subtraction half of the full-universe seam.
     pub removed_fqns: BTreeSet<String>,
+    /// The whole-tree prune's complete departure set: every code FQN and
+    /// `File` FQN a whole-tree scan no longer carries (a deleted or renamed-away
+    /// source file). Populated on the delta path and on every full-scan return
+    /// that resolved a store; consumed only by the prune, never the shared
+    /// [`Self::removed_fqns`].
+    pub departed_fqns: BTreeSet<String>,
     /// The checkout-relative files that are byte-identical to the prior scan
     /// and outside the target set — the fact-reuse candidates.
     pub reuse_candidates: Vec<ReuseFile>,
@@ -299,10 +291,11 @@ pub struct Prepared {
     pub manifest: Manifest,
     /// The content-identity key of the recorded scan the delta was derived from
     /// (`ScanRecord::content_key`), captured BEFORE the completed scan
-    /// overwrites `scan.json`. The win-C splice is eligible only when the LOCAL
+    /// overwrites this worktree's store scan row. The splice is eligible
+    /// only when the LOCAL
     /// seed DB's own recorded key equals this — otherwise another worktree's
     /// scan advanced the shared state past this worktree's DB and seeding would
-    /// publish a DB that is not a full rebuild (feedback-101, see
+    /// publish a DB that is not a full rebuild (see
     /// [`crate::splice::seed_checked`]).
     pub recorded_content_key: Option<String>,
     /// The previous worktree database's snapshot — the recorded `scanned` /
@@ -339,8 +332,8 @@ pub struct ReusePlan {
     pub reader_root: String,
     /// The languages whose frontend is skipped entirely this scan (empty target
     /// set on a partial scan). Their module scaffolding is replayed from the
-    /// store into the assembled graph (feedback-102) — the SAME per-language
-    /// verdict the win-C spawn skip uses, never re-derived.
+    /// store into the assembled graph — the SAME per-language
+    /// verdict the spawn skip uses, never re-derived.
     pub skipped_langs: BTreeSet<String>,
 }
 
@@ -359,7 +352,7 @@ impl ReusePlan {
 }
 
 /// The complete incremental input `run_pipeline` needs to (a) splice cached
-/// facts into the win-B assembly and (b) record the just-completed scan back
+/// facts into the assembly and (b) record the just-completed scan back
 /// into the shared store. `None` on a caller that does not maintain the store
 /// (the hermetic test harness).
 #[derive(Debug, Clone)]
@@ -373,7 +366,7 @@ pub struct PipelineInput {
     pub manifest: Manifest,
     /// The commit sha the scan ran at (empty when not a git repo).
     pub sha: String,
-    /// The fact-reuse plan for the win-B assembly (`None` on a full scan).
+    /// The fact-reuse plan for the assembly (`None` on a full scan).
     pub reuse: Option<ReusePlan>,
     /// The assembly discriminator: `true` only when the warm-cached path
     /// completed for this scan, so `run_pipeline` keeps `ingest_with_reuse` +
@@ -383,35 +376,73 @@ pub struct PipelineInput {
     /// by the caller and carried here so `ingest_delta`, `finalize_delta_graph`,
     /// the universe-aware cleanup and the digest never re-open `db.lbug`.
     pub previous: Option<crate::artifacts::PreviousScan>,
-    /// The FINAL phase-2 re-emission target set (checkout-relative): changed
+    /// The FINAL re-emission target set (checkout-relative): changed
     /// files ∪ the signature-cascade reverse-dependency closure ∪ overload
-    /// peers. This is the win-C splice's delete scope (phase-03 task-4) and the
+    /// peers. This is the splice's delete scope and the
     /// very set that drove the frontend `--targets` hand-off — it is threaded
     /// through, never re-derived. Empty on a full-scan fallback.
     pub targets_rel: BTreeSet<String>,
     /// The code FQNs that disappeared with the delta (the subtraction half of
-    /// the full-universe seam, feedback-92). The splice detaches them even when
+    /// the full-universe seam). The splice detaches them even when
     /// their file path lies outside `targets_rel`. Empty on a full-scan
     /// fallback.
     pub removed_fqns: BTreeSet<String>,
     /// The content-identity key of the recorded scan the delta was derived from
     /// (`ScanRecord::content_key`), captured before the completed scan
     /// overwrites the shared store. `None` on a full-scan fallback and on a
-    /// pre-hardening record; the win-C splice refuses a seed that does not
-    /// match this key (feedback-101).
+    /// pre-hardening record; the splice refuses a seed that does not
+    /// match this key.
     pub recorded_content_key: Option<String>,
 }
 
+/// True when the scan root IS the repository identity base
+/// ([`crate::git::repo_rel`]), so a scan-root-relative manifest path is also its
+/// repo-relative `File` FQN.
+fn scan_root_is_identity_base(scan_root: &Path) -> bool {
+    std::fs::canonicalize(scan_root).is_ok_and(|root| root == crate::git::repo_rel(scan_root))
+}
+
+/// The departure set a whole-tree prune consumes, derived from a recorded
+/// baseline: every FQN the recorded signature map attributes to a recorded path
+/// the current manifest no longer carries, plus that path as a `File` FQN when
+/// [`scan_root_is_identity_base`].
+fn departed_against(
+    recorded: Option<&Manifest>,
+    state: &State,
+    current: &Manifest,
+    scan_root: &Path,
+) -> BTreeSet<String> {
+    let Some(recorded) = recorded else {
+        return BTreeSet::new();
+    };
+    let file_fqn = scan_root_is_identity_base(scan_root);
+    let mut departed = BTreeSet::new();
+    for rel in recorded.entries.keys() {
+        if current.entries.contains_key(rel) {
+            continue;
+        }
+        if file_fqn {
+            departed.insert(rel.clone());
+        }
+        if let Some(sigs) = state.signatures.get(rel) {
+            departed.extend(sigs.iter().map(|s| s.fqn.clone()));
+        }
+    }
+    departed
+}
+
 /// Prepares the incremental scan: computes the delta + fallbacks, the changed
-/// set, the re-emission target set, the removed-FQN set, and the reusable-file
-/// list.
+/// set, the re-emission target set, the removed-FQN set, the prune's departure
+/// set, and the reusable-file list.
 ///
 /// `force` is the caller's from-scratch request (`apg scan --force`): it
-/// returns the full-scan [`Prepared`] with [`FullScanReason::Forced`] BEFORE
-/// the recorded scan, the delta and the stored manifest/state are read, so the
-/// shared fact store is never consulted for the reuse decision. The store root
-/// is still resolved (the completed rebuild records a fresh baseline there)
-/// and the current manifest is still built.
+/// returns the full-scan [`Prepared`] with [`FullScanReason::Forced`] and no
+/// reuse candidate, so the shared fact store is never consulted for the reuse
+/// decision (the recorded scan record and the delta are not read). The store
+/// root is still resolved (the completed rebuild records a fresh baseline
+/// there) and the current manifest is still built; the recorded manifest and
+/// signature map are read only to populate [`Prepared::departed_fqns`], the
+/// whole-tree prune's departure set — never a reuse decision.
 ///
 /// The signature early cutoff uses the persisted signature map: a changed file
 /// whose byte edit did not alter its exported signature does **not** pull its
@@ -431,6 +462,7 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
                 targets_rel: BTreeSet::new(),
                 changed_rel: BTreeSet::new(),
                 removed_fqns: BTreeSet::new(),
+                departed_fqns: BTreeSet::new(),
                 reuse_candidates: Vec::new(),
                 manifest: Manifest::build(scan_root),
                 recorded_content_key: None,
@@ -439,6 +471,10 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
         }
     };
     if force {
+        let manifest = Manifest::build(scan_root);
+        let recorded = Manifest::load(&store_root, scan_root);
+        let state = State::load(&store_root, scan_root);
+        let departed_fqns = departed_against(recorded.as_ref(), &state, &manifest, scan_root);
         return Prepared {
             store_root,
             cache_key,
@@ -446,22 +482,28 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
             targets_rel: BTreeSet::new(),
             changed_rel: BTreeSet::new(),
             removed_fqns: BTreeSet::new(),
+            departed_fqns,
             reuse_candidates: Vec::new(),
-            manifest: Manifest::build(scan_root),
+            manifest,
             recorded_content_key: None,
             previous: None,
         };
     }
     // The content identity the delta is derived from, captured BEFORE the
-    // completed scan rewrites the shared `scan.json` (feedback-101): the win-C
+    // completed scan rewrites this worktree's store scan row: the
     // splice seeds the LOCAL db.lbug and must refuse it when its own recorded
     // key differs — another worktree scanned in between.
-    let recorded_content_key = ScanRecord::load(&store_root).and_then(|r| r.content_key);
+    let recorded_content_key = ScanRecord::load(&store_root, scan_root).and_then(|r| r.content_key);
     let plan = delta::plan(apg_root, Some(&store_root), config);
     let manifest = Manifest::build(scan_root);
     if let Some(reason) = plan.full_scan {
         // A full scan still records its manifest/facts on completion (the cold
-        // baseline the next scan diffs against); only reuse is disabled.
+        // baseline the next scan diffs against); only reuse is disabled. The
+        // recorded manifest/signature map are read only for the prune's
+        // departure set.
+        let recorded = Manifest::load(&store_root, scan_root);
+        let state = State::load(&store_root, scan_root);
+        let departed_fqns = departed_against(recorded.as_ref(), &state, &manifest, scan_root);
         return Prepared {
             store_root,
             cache_key,
@@ -469,6 +511,7 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
             targets_rel: BTreeSet::new(),
             changed_rel: BTreeSet::new(),
             removed_fqns: BTreeSet::new(),
+            departed_fqns,
             reuse_candidates: Vec::new(),
             manifest,
             recorded_content_key: None,
@@ -476,7 +519,7 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
         };
     }
 
-    let recorded = Manifest::load(&store_root);
+    let recorded = Manifest::load(&store_root, scan_root);
     let manifest_delta = recorded
         .as_ref()
         .map(|m| m.diff(&manifest))
@@ -501,17 +544,66 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
         .cloned()
         .collect();
 
-    let state = State::load(&store_root);
+    let state = State::load(&store_root, scan_root);
 
     // Stage-1 target set: the changed files ∪ their overload peers. The
     // reverse-dependency closure is computed AFTER phase 1 by
     // [`extra_cascade_targets`], driven by the phase-1 stream's exported
-    // signature delta — the signature early cutoff (phase-02 task-6). This
+    // signature delta — the signature early cutoff. This
     // function does NOT cascade on bytes alone.
     let mut targets_rel = changed_rel.clone();
     for f in &changed_rel {
         targets_rel.extend(state.overloads.peer_files(f));
     }
+
+    // Reuse candidates: files present in the CURRENT manifest that are byte-
+    // identical to the recorded OID and outside the target set. A candidate the
+    // store holds no fact unit for cannot be spliced (an unchanged file's unit
+    // may be reclaimed by the store's cache-miss path), so it is promoted into
+    // the target set and its frontend re-emits it — the per-file completeness
+    // `warm::warm_prepared` enforces. The promotion lands BEFORE the whole-
+    // language widening and the full-scan decision so both see it.
+    let mut reuse_candidates = Vec::new();
+    if let Some(recorded) = &recorded {
+        let store = FactStore::at(store_root.clone()).load();
+        for (rel, oid) in &manifest.entries {
+            // The tool-owned top-level `apg/` layout mirrors
+            // `warm::tool_owned_layout` (private): the structural scanner prunes
+            // it and the ingestor blacklists it, so it never carries a fact unit
+            // and must enter neither set.
+            if rel == "apg" || rel.starts_with("apg/") {
+                continue;
+            }
+            if targets_rel.contains(rel) || deleted.contains(rel) {
+                continue;
+            }
+            let Some(prev_oid) = recorded.oid(rel) else {
+                continue; // new-but-not-changed cannot happen; be conservative
+            };
+            if prev_oid != oid {
+                continue;
+            }
+            let lang = language_of(rel);
+            if !store.has_unit(lang, rel, oid, &cache_key) {
+                // A unit-less file is only re-emittable by a frontend this scan
+                // runs (`config.languages`): when its language has no running
+                // frontend it is a permanent phantom target exactly like the
+                // tool-owned layout, so leave it in neither set.
+                if !config.languages.iter().any(|l| l == lang) {
+                    continue;
+                }
+                targets_rel.insert(rel.clone());
+                continue;
+            }
+            reuse_candidates.push(ReuseFile {
+                abs: absolute(scan_root, rel),
+                rel: rel.clone(),
+                oid: oid.clone(),
+                lang: lang.to_string(),
+            });
+        }
+    }
+
     // The sql stream is whole-project: any .sql/.sqlproj change re-targets
     // every tracked .sql file (a removed one stays here as delete scope).
     let sql_targets =
@@ -521,14 +613,75 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
     // ps file in the manifest, so none is reused from cached facts.
     crate::ps::widen_targets(&mut targets_rel, &manifest);
 
-    // FULL-UNIVERSE SEAM (feedback-92): the incremental path derives the full
+    // A language whose scaffolding record cannot reconstruct exactly its
+    // observed input set cannot be replayed when its frontend is skipped: a
+    // missing record leaves pass 2b inserting a `Language` root and modules
+    // nothing attests, and a present record that omits a declaration its own
+    // reused units carry replays an incomplete language. Promote every one of
+    // its observed files into the target set so its frontend runs and re-emits
+    // (and re-records) that language — the prepare-side analog of
+    // `warm::warm_prepared`'s record-missing/record-incomplete fallback. Only a
+    // partial scan (a non-empty target set) can skip a language — an empty
+    // target set runs every frontend unfiltered — so an empty set is left
+    // untouched, and the `inputs_digest` file-set spelling (language bucket,
+    // tool-owned layout pruned) matches pass 2b's read.
+    if !targets_rel.is_empty() {
+        let store = FactStore::at(store_root.clone()).load();
+        let configured: BTreeSet<&str> = config
+            .languages
+            .iter()
+            .map(|l| crate::frontends::language_bucket(l))
+            .collect();
+        let with_targets: BTreeSet<&str> = targets_rel.iter().map(|rel| language_of(rel)).collect();
+        let observed: BTreeSet<&str> = manifest
+            .entries
+            .keys()
+            .filter(|rel| *rel != "apg" && !rel.starts_with("apg/"))
+            .map(|rel| language_of(rel))
+            .collect();
+        for lang in observed {
+            if !configured.contains(lang) || with_targets.contains(lang) {
+                continue;
+            }
+            let digest = crate::cache::ModuleScaffolding::inputs_digest(lang, &manifest.entries);
+            let reproducible = store
+                .scaffolding(lang, &cache_key, &digest)
+                .is_some_and(|record| {
+                    let files: Vec<(String, String, String)> = reuse_candidates
+                        .iter()
+                        .filter(|f| f.lang == lang)
+                        .map(|f| (f.rel.clone(), f.lang.clone(), f.oid.clone()))
+                        .collect();
+                    crate::warm::record_reproduces_language_modules(
+                        lang,
+                        &record.modules,
+                        &files,
+                        &store,
+                        &cache_key,
+                    )
+                });
+            if !reproducible {
+                targets_rel.extend(
+                    manifest
+                        .entries
+                        .keys()
+                        .filter(|rel| {
+                            *rel != "apg" && !rel.starts_with("apg/") && language_of(rel) == lang
+                        })
+                        .cloned(),
+                );
+            }
+        }
+    }
+
+    // FULL-UNIVERSE SEAM: the incremental path derives the full
     // code-FQN universe from the PREVIOUS database. With a non-empty target set
     // the frontends emission-filter, so the target-only spool would shrink the
     // universe (and `validate_code_refs` would falsely bail `spec drift`) — the
     // task body pins "no usable previous database ⇒ full scan". An absent
     // `db.lbug`, an unreadable one, or one carrying pending state (a dirty row
     // or a pending-removal identity, `db_has_pending_state`'s fail-closed
-    // answer) therefore full-scans: no unsaved or stale row may seed a splice.
+    // answer) therefore full-scans: no legacy-pending or stale row may seed a splice.
     // An EMPTY target set emits every fact (no filter), so the full spool is
     // already the universe and reuse stays available.
     let previous_db = apg_root.join(crate::specs::TRANS).join("db.lbug");
@@ -542,12 +695,19 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
             targets_rel: BTreeSet::new(),
             changed_rel: BTreeSet::new(),
             removed_fqns: BTreeSet::new(),
+            departed_fqns: departed_against(recorded.as_ref(), &state, &manifest, scan_root),
             reuse_candidates: Vec::new(),
             manifest,
             recorded_content_key: None,
             previous: None,
         };
     }
+
+    // The widening above only EXTENDS `targets_rel`, so a widened sql/ps file
+    // that the store reports complete would stay a reuse candidate as well as a
+    // target. Restore the invariant the driver relies on: a target is re-emitted,
+    // never spliced.
+    reuse_candidates.retain(|f| !targets_rel.contains(&f.rel));
 
     // Removed FQNs: every FQN the recorded signature map attributes to a
     // removed/renamed-away file (the full-universe subtraction half).
@@ -567,28 +727,13 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
         }
     }
 
-    // Reuse candidates: files present in the CURRENT manifest that are byte-
-    // identical to the recorded OID and outside the target set.
-    let mut reuse_candidates = Vec::new();
-    if let Some(recorded) = &recorded {
-        for (rel, oid) in &manifest.entries {
-            if targets_rel.contains(rel) || deleted.contains(rel) {
-                continue;
-            }
-            let Some(prev_oid) = recorded.oid(rel) else {
-                continue; // new-but-not-changed cannot happen; be conservative
-            };
-            if prev_oid != oid {
-                continue;
-            }
-            let abs = absolute(scan_root, rel);
-            reuse_candidates.push(ReuseFile {
-                abs,
-                rel: rel.clone(),
-                oid: oid.clone(),
-                lang: language_of(rel).to_string(),
-            });
-        }
+    // The prune's departure set: the removed FQNs plus, when the scan root IS
+    // the repository identity base, each departed path as its `File` FQN (the
+    // scan-root-relative path is then the repo-relative identity).
+    let mut departed_fqns = removed_fqns.clone();
+    if scan_root_is_identity_base(scan_root) {
+        departed_fqns.extend(deleted.iter().cloned());
+        departed_fqns.extend(git_delta.renamed.iter().map(|(old, _)| old.clone()));
     }
 
     Prepared {
@@ -598,6 +743,7 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
         targets_rel,
         changed_rel,
         removed_fqns,
+        departed_fqns,
         reuse_candidates,
         manifest,
         recorded_content_key,
@@ -605,7 +751,7 @@ pub fn prepare(scan_root: &Path, apg_root: &Path, config: &ScanConfigKey, force:
     }
 }
 
-/// The signature early cutoff (phase-02 task-6), applied after the phase-1
+/// The signature early cutoff, applied after the phase-1
 /// re-emission: given the phase-1 assembled graph and the stage-1 target set,
 /// return the **additional** files the reverse-dependency closure must pull in.
 ///
@@ -619,8 +765,7 @@ pub fn extra_cascade_targets(
     phase1_graph: &Graph,
     stage1: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    let _ = scan_root;
-    let state = State::load(store_root);
+    let state = State::load(store_root, scan_root);
     // The phase-1 graph's signatures, keyed checkout-relative.
     let new_sigs = signatures_of_graph(phase1_graph, scan_root);
     // Signature-changed stage-1 files: compare only the stage-1 entries (files
@@ -653,7 +798,7 @@ pub fn extra_cascade_targets(
         .collect()
 }
 
-/// The full-universe seam (feedback-92): the complete code-FQN universe
+/// The full-universe seam: the complete code-FQN universe
 /// `layers::ingest_tree` validates authored `implemented-by` targets against, on
 /// the incremental path. Derived from the previous database's captured scanned
 /// universe MINUS the delta's removed FQNs UNION the delta's emitted real code
@@ -680,7 +825,10 @@ pub fn full_universe(prepared: &Prepared, emitted_fqns: &BTreeSet<String>) -> BT
 /// (both present and equal), and (c) every reused file with a recorded fact
 /// unit (`has_unit(lang, rel, oid)`) has its checkout-relative path — its File
 /// FQN — in `previous.scanned`. These are checked in that order, and the check
-/// stops at the first uncovered file. Otherwise it returns `true`.
+/// stops at the first uncovered file. Check (c) tests the in-memory
+/// `previous.scanned` seed first and only probes the store (`has_unit`) for a
+/// file the local seed does not hold, so a seed that already covers every
+/// reused file costs no store lookup. Otherwise it returns `true`.
 ///
 /// `false` means the local database holds the File of every reused file that
 /// has a recorded unit. Because it was built from the same tree content, it also
@@ -716,7 +864,7 @@ pub fn reuse_universe_needed(
     }
     reused_files
         .iter()
-        .any(|(rel, lang, oid)| has_unit(lang, rel, oid) && !previous.scanned.contains(rel))
+        .any(|(rel, lang, oid)| !previous.scanned.contains(rel) && has_unit(lang, rel, oid))
 }
 
 /// The absolute path of a checkout-relative path.

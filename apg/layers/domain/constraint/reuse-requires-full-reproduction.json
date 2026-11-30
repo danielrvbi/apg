@@ -1,0 +1,9 @@
+{
+  "layer": "domain",
+  "type": "constraint",
+  "name": "reuse-requires-full-reproduction",
+  "body": "A stream is reused only when every node it produced — its Language root, its Module rows and its declarations — is reproducible from stored units and recorded scaffolding, so no scan publishes or records a structurally incomplete graph.",
+  "properties": {},
+  "out": [],
+  "in": []
+}

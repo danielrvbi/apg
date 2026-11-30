@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "code-table-oracle-fixture-anchored-only",
+  "body": "The oracle's file-less `Module` (`go.scratch`) is anchored to the file-bearing package Modules, so the five-table equality is non-vacuous but does not reproduce the pre-fix failure for a module component with no attached `File` anywhere — the C# namespace chain `ModuleScaffolding::extract` now records; that case is pinned by `rust.splice_e2e.e2e.forced_scan_heals_a_poisoned_scaffolding_record`'s seam arm. Upgrade by adding a C#/namespace fixture here when a future change-set touches that path.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.splice_e2e.e2e.reuse_paths_match_a_force_rebuild_on_every_code_table",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

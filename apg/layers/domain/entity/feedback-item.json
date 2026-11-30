@@ -2,7 +2,7 @@
   "layer": "domain",
   "type": "entity",
   "name": "feedback-item",
-  "body": "A single review remark attached to a project: its identity, its body, and its status, living in the project's transient review set independent of whether its reviewed target exists.",
+  "body": "A single review remark attached to a project: its identity, its body, and its status, living in the project's transient review set while its reviewed target stays in the model.",
   "properties": {
     "kind": "entity"
   },

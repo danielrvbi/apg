@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "cmd-node-sweep-limits",
+  "body": "cmd_node's post-write sweep deletes each deleted Feedback record together with every Reviews edge that targets the removed FQN, and the node-rm e2e pins assert it (the zero/one/two-count deletions and the project-scoping case in tests/node_cmd_e2e.rs). Limit: the sweep matches a Reviews edge by its target alone and relies on the Feedback model's single Reviews edge per item, so a Feedback carrying more than one Reviews edge would keep the edges to its other targets; upgrade when the model admits a multi-target Feedback.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.node_cmd.cmd_node",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

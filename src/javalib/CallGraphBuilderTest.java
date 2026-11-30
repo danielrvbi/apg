@@ -1,4 +1,5 @@
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -8,14 +9,18 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Gate tests for the phase-02 task-11 targeted (package-granularity) scan.
+ * Gate tests for the targeted (package-granularity) scan.
  *
  * The load-bearing invariant: a targeted scan's facts for the target packages
- * must equal what a full scan emits for them (the requirement
- * `requirements.requirement.exact-ongoing-equivalence` and
- * `global.constraint.frontend-full-context`). Plus: an all-targets request and
+ * must equal what a full scan emits for them — a targeted scan walks the same
+ * tree as its full counterpart (the whole tree when no `--module` is given), so
+ * each target package is attributed in that scan's context.
+ * Plus: an all-targets request and
  * an absent/empty target file are byte-identical to a full scan, and a warm
- * class-cache scan reuses unchanged packages instead of recompiling them.
+ * class-cache scan reuses unchanged packages instead of recompiling them. The
+ * class cache lives at the keyless `<cache-dir>/java` layout and is reused only
+ * while `surface.tsv` and every class file it references are intact; a missing
+ * or corrupt marker wipes `classes/` and reseeds.
  *
  * Run (from src/javalib after CallGraphBuilder.java is compiled):
  *   java CallGraphBuilderTest
@@ -24,7 +29,7 @@ public class CallGraphBuilderTest {
     static int failures = 0;
 
     public static void main(String[] args) throws Exception {
-        // Phase-04: the pure module-identity helpers — no temp dir, no javac,
+        // The pure module-identity helpers — no temp dir, no javac,
         // no filesystem: run before any real-I/O case.
         testModuleIdentityHelpers();
         Path base = Files.createTempDirectory("apg-java-test");
@@ -35,6 +40,7 @@ public class CallGraphBuilderTest {
             testTargetedEqualsFullForTargetPackage(proj, base);
             testWarmCacheReusesUnchangedPackages(proj, base);
             testFullScanSeedsClassCache(proj, base);
+            testClassCacheSurfaceMarkerWipesAndReseeds(proj, base);
             testSurfaceFromSourceRecoversDroppedDeclarations(proj);
             testEmptyTargetsMeansNoFilter(proj, base);
             testNoMatchingTargetsEmitsScaffoldingOnly(proj, base);
@@ -46,6 +52,8 @@ public class CallGraphBuilderTest {
             testModuleDescriptorsDoNotDegradeAttribution(proj3, base);
             testDefaultPackageModuleIdentity(base);
             testDefaultPackageTargetedScaffolding(base);
+            testModuleFlagSubtreeSelection(base);
+            testModuleFlagSymlinkSelection(base);
         } finally {
             deleteRec(base);
         }
@@ -114,16 +122,16 @@ public class CallGraphBuilderTest {
     }
 
     /**
-     * Phase-04 task-15 fixture: the Maven-like nested-source-root defect class.
+     * Fixture for the Maven-like nested-source-root defect class.
      *
      * Sources sit under a MAVEN-LIKE NESTED root (`src/main/java/pkg/...`), so
      * the scan root is NOT a valid package root. That is the jgrapht shape
      * (`<root>/jgrapht-core/src/main/java/org/jgrapht/...`) and it is what makes
-     * the old `-sourcepath <scan root>` silently INEFFECTIVE — javac looks for
+     * a `-sourcepath <scan root>` silently INEFFECTIVE — javac looks for
      * `<scan root>/pkg/a/A.java`, which does not exist, so a reference into a
      * non-target package degrades to a javac error symbol. Sources placed
-     * directly under the scan root (the previous fixture) never reproduced the
-     * divergence because the scan root WAS a valid package root there.
+     * directly under the scan root would not reproduce the divergence: the
+     * scan root is a valid package root there.
      *
      * `pkg.a.Broken` is a source javac cannot compile — it references a package
      * that does not exist — so javac refuses to emit ANY bytecode for the batch
@@ -188,7 +196,7 @@ public class CallGraphBuilderTest {
     }
 
     /**
-     * Phase-04 task-15 residual: the module-descriptor defect class.
+     * The module-descriptor defect class.
      *
      * jgrapht is a Maven multi-module tree with a `module-info.java` per module
      * (`<root>/<module>/src/main/java/module-info.java`). Handing several module
@@ -206,10 +214,10 @@ public class CallGraphBuilderTest {
      *
      * Smallest-scale reproduction: two modules, each with a `module-info.java`
      * that requires only `java.base`, and a target class using
-     * `javax.swing.JFrame`. RED pre-fix (the full scan emits the bare `JFrame`
-     * / `pack` / `setVisible` unknowns and diverges from the targeted leg);
-     * GREEN post-fix (both legs resolve the JDK receivers and the targeted
-     * facts equal the full scan's for the target package).
+     * `javax.swing.JFrame`. The full scan must resolve the JDK receivers
+     * rather than emitting the bare `JFrame` / `pack` / `setVisible`
+     * unknowns, and the targeted facts must equal the full scan's for the
+     * target package.
      */
     static void writeModuleDescriptorFixture(Path root) throws Exception {
         Path a = root.resolve("mod-a/src/main/java");
@@ -266,7 +274,7 @@ public class CallGraphBuilderTest {
         Files.writeString(targets, sb.toString(), StandardCharsets.UTF_8);
         Path cache = base.resolve("cache-all");
         String targeted = run(proj, "--targets", targets.toString(),
-            "--cache-dir", cache.toString(), "--cache-key", "k1").out;
+            "--cache-dir", cache.toString()).out;
         check("all-targets scan is byte-identical to the full scan",
             full.equals(targeted), diff(full, targeted));
     }
@@ -278,7 +286,7 @@ public class CallGraphBuilderTest {
         Files.writeString(targets, bFile(proj) + "\n", StandardCharsets.UTF_8);
         Path cache = base.resolve("cache-b");
         Result incR = run(proj, "--targets", targets.toString(),
-            "--cache-dir", cache.toString(), "--cache-key", "k1");
+            "--cache-dir", cache.toString());
         String incRaw = incR.out;
 
         Set<String> fullForTarget = filterToTarget(normalize(fullRaw), bFile(proj));
@@ -286,13 +294,13 @@ public class CallGraphBuilderTest {
         check("targeted facts for pkg.b equal the full scan's pkg.b facts",
             fullForTarget.equals(inc), setDiff(fullForTarget, inc) + "\nSTDERR:\n" + incR.err);
 
-        // feedback-103: global Module->Module scaffolding is NOT per-file
-        // emission. The targeted scan walks every source file (to build the
-        // class cache and package map), so the unchanged packages' module
-        // records and hierarchy edges must be present even though only pkg.b's
-        // per-file facts are re-emitted. Java was the lone frontend omitting
-        // this, which broke DB/export == full-rebuild equivalence on a partial
-        // scan that still SPAWNS the Java frontend.
+        // Global Module->Module scaffolding is NOT per-file emission. The
+        // targeted scan walks every source file (to build the class cache and
+        // package map), so the unchanged packages' module records and
+        // hierarchy edges must be present even though only pkg.b's per-file
+        // facts are re-emitted. Omitting them would break DB/export ==
+        // full-rebuild equivalence on a partial scan that still SPAWNS the
+        // Java frontend.
         check("targeted scan carries the unchanged packages' module records",
             inc.contains("module|pkg") && inc.contains("module|pkg.a") && inc.contains("module|pkg.c"),
             "targeted output was:\n" + incRaw);
@@ -307,9 +315,9 @@ public class CallGraphBuilderTest {
         Files.writeString(targets, bFile(proj) + "\n", StandardCharsets.UTF_8);
         Path cache = base.resolve("cache-warm");
         Result r1 = run(proj, "--targets", targets.toString(),
-            "--cache-dir", cache.toString(), "--cache-key", "k1");
+            "--cache-dir", cache.toString());
         Result r2 = run(proj, "--targets", targets.toString(),
-            "--cache-dir", cache.toString(), "--cache-key", "k1");
+            "--cache-dir", cache.toString());
         check("cold targeted scan compiles the unchanged packages",
             r1.err.contains("unchanged-package"), "stderr was:\n" + r1.err);
         check("warm targeted scan reuses the class cache (no recompile)",
@@ -319,26 +327,26 @@ public class CallGraphBuilderTest {
     }
 
     /**
-     * Phase-04 task-17/-32: a cold full scan invoked with the pinned
-     * --cache-dir/--cache-key hand-off persists the SAME class dir + surface the
-     * targeted path consumes, so the FIRST targeted scan after it recompiles no
-     * unchanged packages and still emits the full scan's facts. Without both
-     * flags no artifact is written (today's behaviour).
+     * The keyless per-worktree layout: a cold full scan invoked with the
+     * pinned `--cache-dir` hand-off persists the SAME
+     * `<cache-dir>/java/{classes,surface.tsv}` the targeted path consumes,
+     * so the FIRST targeted scan after it recompiles no unchanged packages and
+     * still emits the full scan's facts. Without the flag no artifact is written
+     * (there is no persistent java root to fabricate).
      */
     static void testFullScanSeedsClassCache(Path proj, Path base) throws Exception {
         String full = run(proj).out;
 
-        // A flag absent either way writes no cache artifact.
-        Path halfCache = base.resolve("cache-half");
-        run(proj, "--cache-dir", halfCache.toString());
-        check("full scan without --cache-key writes no cache artifact",
-            !Files.exists(halfCache.resolve("java")), "unexpected artifact under " + halfCache);
+        // No --cache-dir: no persistent java root, hence no cache artifact.
+        check("full scan without --cache-dir has no persistent java root",
+            ScanRunner.persistentJavaRoot(null) == null,
+            "persistentJavaRoot(null) was " + ScanRunner.persistentJavaRoot(null));
 
-        // Cold full scan WITH both flags seeds <cache-dir>/java/<cache-key>/.
+        // Cold full scan WITH --cache-dir seeds <cache-dir>/java/.
         Path cache = base.resolve("cache-seed");
-        Result seeded = run(proj, "--cache-dir", cache.toString(), "--cache-key", "k1");
-        Path javaRoot = cache.resolve("java").resolve("k1");
-        check("full scan with both flags writes the class dir + surface",
+        Result seeded = run(proj, "--cache-dir", cache.toString());
+        Path javaRoot = cache.resolve("java");
+        check("full scan with --cache-dir writes the class dir + surface",
             Files.isDirectory(javaRoot.resolve("classes")) && Files.exists(javaRoot.resolve("surface.tsv")),
             "contents of " + javaRoot + ": " + listRec(javaRoot));
         check("a seeded full scan's facts are byte-identical to a plain full scan",
@@ -348,7 +356,7 @@ public class CallGraphBuilderTest {
         Path targets = base.resolve("seed-b.targets");
         Files.writeString(targets, bFile(proj) + "\n", StandardCharsets.UTF_8);
         Result r = run(proj, "--targets", targets.toString(),
-            "--cache-dir", cache.toString(), "--cache-key", "k1");
+            "--cache-dir", cache.toString());
         check("first targeted scan after the cold full scan recompiles no unchanged package",
             !r.err.contains("unchanged-package"), "stderr was:\n" + r.err);
         Set<String> fullForTarget = filterToTarget(normalize(full), bFile(proj));
@@ -358,7 +366,72 @@ public class CallGraphBuilderTest {
     }
 
     /**
-     * Phase-04 task-31: a source javac drops from bytecode generation still
+     * The class cache's integrity surface: `surface.tsv`
+     * plus every class file it references is what makes `<cache-dir>/java`
+     * reusable. A missing marker, and a magic-invalid/truncated class file,
+     * each wipe `classes/` and reseed (the `compiling N unchanged-package
+     * file(s)` marker); an intact surface with matching per-file SHA-1 hashes
+     * reuses the cache with no reseed.
+     */
+    static void testClassCacheSurfaceMarkerWipesAndReseeds(Path proj, Path base) throws Exception {
+        String full = run(proj).out;
+        Set<String> fullForTarget = filterToTarget(normalize(full), bFile(proj));
+        Path cache = base.resolve("cache-reseed");
+        Path javaRoot = cache.resolve("java");
+        Path classes = javaRoot.resolve("classes");
+        Path surface = javaRoot.resolve("surface.tsv");
+        Path targets = base.resolve("reseed-b.targets");
+        Files.writeString(targets, bFile(proj) + "\n", StandardCharsets.UTF_8);
+
+        run(proj, "--cache-dir", cache.toString());
+        check("cold full scan seeds the class dir + surface marker",
+            Files.isDirectory(classes) && Files.exists(surface),
+            "contents of " + javaRoot + ": " + listRec(javaRoot));
+
+        // 1. A missing surface.tsv: the cache cannot be trusted, so classes/
+        //    is wiped and the unchanged packages are recompiled and reseeded.
+        Files.delete(surface);
+        Result missing = run(proj, "--targets", targets.toString(), "--cache-dir", cache.toString());
+        check("missing surface.tsv forces a reseed",
+            missing.err.contains("compiling") && missing.err.contains("unchanged-package"),
+            "stderr was:\n" + missing.err);
+        check("missing surface.tsv reseeds a fresh surface marker", Files.exists(surface),
+            "contents of " + javaRoot + ": " + listRec(javaRoot));
+        check("missing surface.tsv keeps the target package's facts equal to the full scan",
+            fullForTarget.equals(normalize(missing.out)),
+            setDiff(fullForTarget, normalize(missing.out)) + "\nSTDERR:\n" + missing.err);
+
+        // 2. A magic-invalid/truncated class file: every referenced class file
+        //    must be intact bytecode, so one corrupt file wipes and reseeds the
+        //    whole cache.
+        Path corrupt = classes.resolve("pkg/a/A.class");
+        check("the reseed wrote the referenced class file", Files.isRegularFile(corrupt),
+            "contents of " + classes + ": " + listRec(classes));
+        Files.write(corrupt, new byte[]{0, 1, 2, 3});
+        Result badMagic = run(proj, "--targets", targets.toString(), "--cache-dir", cache.toString());
+        check("a magic-invalid class file forces a reseed",
+            badMagic.err.contains("compiling") && badMagic.err.contains("unchanged-package"),
+            "stderr was:\n" + badMagic.err);
+        check("a magic-invalid class file reseeds valid bytecode",
+            Files.isRegularFile(corrupt) && Files.size(corrupt) >= 8,
+            "class file after reseed: " + (Files.exists(corrupt) ? Files.size(corrupt) + " bytes" : "absent"));
+        check("a magic-invalid class file keeps the target facts equal to the full scan",
+            fullForTarget.equals(normalize(badMagic.out)),
+            setDiff(fullForTarget, normalize(badMagic.out)) + "\nSTDERR:\n" + badMagic.err);
+
+        // 3. An intact surface with matching per-file SHA-1 hashes: reuse, no
+        //    recompile.
+        Result intact = run(proj, "--targets", targets.toString(), "--cache-dir", cache.toString());
+        check("an intact surface reuses the cache (no reseed)",
+            !intact.err.contains("compiling") && !intact.err.contains("unchanged-package"),
+            "stderr was:\n" + intact.err);
+        check("a reused cache keeps the target facts equal to the full scan",
+            fullForTarget.equals(normalize(intact.out)),
+            setDiff(fullForTarget, normalize(intact.out)) + "\nSTDERR:\n" + intact.err);
+    }
+
+    /**
+     * A source javac drops from bytecode generation still
      * contributes its declaration surface — recovered from a parse-only pass,
      * so the file is never silently absent from the surface/class context.
      */
@@ -385,17 +458,16 @@ public class CallGraphBuilderTest {
     }
 
     /**
-     * Phase-04 task-15: a TARGET-package class referenced from a re-emitted file
+     * A TARGET-package class referenced from a re-emitted file
      * resolves exactly even when (a) the sources sit under a Maven-like nested
-     * root — so the scan root is NOT a valid package root and the old
-     * `-sourcepath <scan root>` was silently ineffective — and (b) a source
-     * javac cannot compile has left the class dir empty. This FAILS pre-fix
-     * (the cross-package call is missing, a bare project-class simple name `A`
-     * and a bare method name `foo` leak as UnresolvedTargets) and PASSES
-     * post-fix (the `-sourcepath` names the ACTUAL source root
-     * `<proj>/src/main/java`).
+     * root — so the scan root is NOT a valid package root and a
+     * `-sourcepath <scan root>` is silently ineffective — and (b) a source
+     * javac cannot compile has left the class dir empty. The cross-package
+     * call must be present, never a bare project-class simple name `A` or a
+     * bare method name `foo` leaking as UnresolvedTargets, because the
+     * `-sourcepath` names the ACTUAL source root `<proj>/src/main/java`.
      *
-     * The enumerated oracle is the phase-04 task-9 one, scaled down: the whole
+     * The enumerated oracle, scaled down: the whole
      * target package's facts must equal a from-scratch full scan's facts for
      * those files (per-record set equality), with NO UnresolvedTarget carrying
      * a bare project-class simple name and none carrying a javac error symbol.
@@ -407,14 +479,14 @@ public class CallGraphBuilderTest {
         Files.writeString(targets, src.resolve("pkg/b/B.java") + "\n",
             StandardCharsets.UTF_8);
         Result incR = run(proj, "--targets", targets.toString(),
-            "--cache-dir", base.resolve("cache-incomplete").toString(), "--cache-key", "k1");
+            "--cache-dir", base.resolve("cache-incomplete").toString());
         Set<String> inc = normalize(incR.out);
 
         // The class-dir half of the context really is EMPTY: the compile batch
         // fails on Broken.java, so javac emits no bytecode at all. The exact
         // facts asserted below therefore came from the corrected SOURCEPATH,
         // not from a bytecode cache — the property this fix establishes.
-        Path classes = base.resolve("cache-incomplete").resolve("java").resolve("k1").resolve("classes");
+        Path classes = base.resolve("cache-incomplete").resolve("java").resolve("classes");
         long classFiles = 0;
         if (Files.isDirectory(classes)) {
             try (var walk = Files.walk(classes)) {
@@ -432,7 +504,7 @@ public class CallGraphBuilderTest {
         check("targeted facts equal the full scan's when the class dir is incomplete",
             fullForTarget.equals(inc), setDiff(fullForTarget, inc) + "\nSTDERR:\n" + incR.err);
 
-        // The CORRECT resolved targets must appear (the pre-fix deficit).
+        // The CORRECT resolved targets must appear (never a bare-name deficit).
         check("the re-emitted file's call into the unchanged package resolves",
             inc.contains("calls|pkg.b.B.go|pkg.a.A.foo"), "targeted output was:\n" + incR.out);
         check("the re-emitted file's calls to the TARGET-package class resolve",
@@ -443,7 +515,7 @@ public class CallGraphBuilderTest {
             inc.contains("uses|pkg.b.B.make|pkg.b.Target"), "targeted output was:\n" + incR.out);
 
         // No bare project-class simple name, no error symbol (the javac
-        // error-symbol leak note-87 measured on jgrapht).
+        // error-symbol leak).
         Set<String> projectClasses = new TreeSet<>();
         for (String line : full.split("\n")) {
             if (line.contains("\"type\":\"struct\"")) {
@@ -466,7 +538,7 @@ public class CallGraphBuilderTest {
     }
 
     /**
-     * Phase-04 task-15 residual / feedback-138: the FULL-scan leg must not lose
+     * The FULL-scan leg must not lose
      * JDK-module visibility to a named-module compilation, AND the module
      * descriptor must still be a SCANNED file — a `File` record for it, exactly
      * once, byte-identical on both legs (domain.entity.source-file: every
@@ -496,7 +568,7 @@ public class CallGraphBuilderTest {
                 && !full.contains("unresolved|setVisible|unknown"),
             "full output was:\n" + fullRaw);
 
-        // feedback-138: a descriptor is a WALKED file, so its `file` record is
+        // A descriptor is a WALKED file, so its `file` record is
         // emitted from the walked set (never from a compilation unit: no
         // descriptor ever joins a javac batch), exactly once per descriptor,
         // with parent "" and the same line count a compilation unit would report.
@@ -518,7 +590,7 @@ public class CallGraphBuilderTest {
         Files.writeString(targets, srcB.resolve("pkg/b/Demo.java") + "\n"
             + descB + "\n", StandardCharsets.UTF_8);
         Result incR = run(proj, "--targets", targets.toString(),
-            "--cache-dir", base.resolve("cache-modules").toString(), "--cache-key", "k1");
+            "--cache-dir", base.resolve("cache-modules").toString());
         Set<String> inc = normalize(incR.out);
         Set<Path> targetFiles = Set.of(
             srcB.resolve("pkg/b/Demo.java"),
@@ -544,7 +616,7 @@ public class CallGraphBuilderTest {
      * A target list naming only paths outside the walked tree (e.g. deleted
      * sources) selects no per-file facts, but it is still a SPAWNED Java
      * frontend: it must carry every walked package's global Module->Module
-     * scaffolding, exactly as a full scan does (feedback-103).
+     * scaffolding, exactly as a full scan does.
      */
     static void testNoMatchingTargetsEmitsScaffoldingOnly(Path proj, Path base) throws Exception {
         Path targets = base.resolve("missing.targets");
@@ -564,7 +636,7 @@ public class CallGraphBuilderTest {
     }
 
     // ------------------------------------------------------------------
-    // Phase-04: default-package module identity
+    // Default-package module identity
     // ------------------------------------------------------------------
 
     /**
@@ -572,7 +644,7 @@ public class CallGraphBuilderTest {
      * no javac, no filesystem): the empty (default) package yields a non-empty
      * module identity; the File parent and a top-level class parent are that
      * same identity; the class fqn has no leading dot; and packaged inputs
-     * (`pkg.b` / `B`) render exactly as they did before the extraction.
+     * (`pkg.b` / `B`) render unchanged.
      */
     static void testModuleIdentityHelpers() {
         String def = SymbolNaming.moduleIdentityFor("");
@@ -608,7 +680,7 @@ public class CallGraphBuilderTest {
     }
 
     /**
-     * Phase-04 e2e (CallGraphBuilderTest harness): a scratch DEFAULT-PACKAGE
+     * E2e (CallGraphBuilderTest harness): a scratch DEFAULT-PACKAGE
      * fixture (no `package` declaration) run through the real scanner. The
      * package-less File must hang under a non-empty default-package module and
      * the top-level class must render with a module parent — never a
@@ -662,18 +734,18 @@ public class CallGraphBuilderTest {
     }
 
     /**
-     * Phase-04 task-12 e2e (CallGraphBuilderTest harness): the
+     * E2e (CallGraphBuilderTest harness): the
      * targeted/incremental branch must carry the default package's module
-     * record exactly as a full scan does — feedback-103's invariant that a
+     * record exactly as a full scan does — the invariant that a
      * spawned frontend emits every walked package's scaffolding.
      *
      * `proj-default-mixed` pairs an UNCHANGED default-package source with a
      * target packaged source: the default package is then in neither the
      * re-emitted set (it is not a target) nor any Module->Module hierarchy edge
      * (a single-segment identity has none), so its `(default)` module record
-     * can only come from the global scaffolding. Pre-fix the scaffolding set
-     * dropped the empty package and the targeted module set was a strict subset
-     * of the full scan's; the no-match-targets branch dropped it too.
+     * can only come from the global scaffolding. The scaffolding set must keep
+     * the empty package, or the targeted module set is a strict subset of the
+     * full scan's; the no-match-targets branch must keep it too.
      */
     static void testDefaultPackageTargetedScaffolding(Path base) throws Exception {
         Path proj = base.resolve("proj-default-mixed");
@@ -703,7 +775,7 @@ public class CallGraphBuilderTest {
         Path targets = base.resolve("default-targeted.targets");
         Files.writeString(targets, bFile + "\n", StandardCharsets.UTF_8);
         Result incR = run(proj, "--targets", targets.toString(),
-            "--cache-dir", base.resolve("cache-default-targeted").toString(), "--cache-key", "k1");
+            "--cache-dir", base.resolve("cache-default-targeted").toString());
         Set<String> inc = normalize(incR.out);
         check("targeted scan with an unchanged default package emits its module record",
             inc.contains("module|" + def), "targeted output was:\n" + incR.out);
@@ -728,6 +800,154 @@ public class CallGraphBuilderTest {
         check("no-match targeted scan also emits the packaged scaffolding",
             recs.contains("module|pkg") && recs.contains("module|pkg.b"),
             "targeted output was:\n" + out);
+    }
+
+    /**
+     * `--module` selects the walked subtree, resolved against
+     * the scan root — a relative value and its absolute equivalent admit the
+     * same `.java` files, never a sibling whose name merely shares a prefix,
+     * and a real `--exclude-path` value still drops its matching file. The
+     * flagless walk (empty roots) stays the whole tree.
+     */
+    static void testModuleFlagSubtreeSelection(Path base) throws Exception {
+        Path proj = base.resolve("proj-module-flag");
+        Files.createDirectories(proj.resolve("app"));
+        Files.createDirectories(proj.resolve("lib"));
+        Files.createDirectories(proj.resolve("appx"));
+        Files.writeString(proj.resolve("app/A.java"), """
+            package app;
+            public class A {
+                public int a() { return 1; }
+            }
+            """, StandardCharsets.UTF_8);
+        Files.writeString(proj.resolve("app/B.java"), """
+            package app;
+            public class B {
+                public int b() { return 2; }
+            }
+            """, StandardCharsets.UTF_8);
+        Files.writeString(proj.resolve("lib/L.java"), """
+            package lib;
+            public class L {
+                public int l() { return 3; }
+            }
+            """, StandardCharsets.UTF_8);
+        Files.writeString(proj.resolve("appx/X.java"), """
+            package appx;
+            public class X {
+                public int x() { return 4; }
+            }
+            """, StandardCharsets.UTF_8);
+        Path appA = proj.resolve("app/A.java").toAbsolutePath().normalize();
+        Path appB = proj.resolve("app/B.java").toAbsolutePath().normalize();
+        Path libL = proj.resolve("lib/L.java").toAbsolutePath().normalize();
+        Path appxX = proj.resolve("appx/X.java").toAbsolutePath().normalize();
+
+        // A relative `--module` value resolves against the scan root (the first
+        // argv), so "app" selects `<proj>/app` and no sibling.
+        Set<String> relFiles = filePathsOf(normalize(run(proj, "--module", "app").out));
+        check("relative --module admits exactly the selected subtree's file records",
+            relFiles.equals(new TreeSet<>(Set.of(appA.toString(), appB.toString()))),
+            "selected files were: " + relFiles);
+        check("the requested subtree is present, never excluded",
+            relFiles.contains(appA.toString()) && relFiles.contains(appB.toString()),
+            "selected files were: " + relFiles);
+        check("--module app never admits a sibling that shares its prefix",
+            !relFiles.contains(appxX.toString()) && !relFiles.contains(libL.toString()),
+            "selected files were: " + relFiles);
+
+        // The absolute equivalent names the same subtree, so the file set is
+        // identical.
+        Set<String> absFiles = filePathsOf(
+            normalize(run(proj, "--module", proj.resolve("app").toString()).out));
+        check("absolute --module selects the identical file set",
+            absFiles.equals(relFiles),
+            "relative: " + relFiles + "\nabsolute: " + absFiles);
+
+        // A genuine `--exclude-path` value still drops its matching file inside
+        // the requested subtree, leaving the rest.
+        Set<String> excluded = filePathsOf(normalize(
+            run(proj, "--module", "app", "--exclude-path", appA.toString()).out));
+        check("a real --exclude-path value still drops its matching file",
+            excluded.equals(new TreeSet<>(Set.of(appB.toString()))),
+            "selected files were: " + excluded);
+
+        // Empty roots: no --module means the whole tree, every `.java` file.
+        Set<String> allFiles = filePathsOf(normalize(run(proj).out));
+        check("flagless scan still emits every .java file",
+            allFiles.equals(new TreeSet<>(Set.of(appA.toString(), appB.toString(),
+                libL.toString(), appxX.toString()))),
+            "emitted files were: " + allFiles);
+    }
+
+    /**
+     * The `--module` value is resolved to its REAL path, so
+     * a symlinked value selects the subtree the (non-following) walk emits and
+     * a `..` crossing a symlink resolves physically — not lexically. Skipped
+     * where the platform cannot create symbolic links.
+     */
+    static void testModuleFlagSymlinkSelection(Path base) throws Exception {
+        Path proj = base.resolve("proj-module-symlink");
+        Files.createDirectories(proj.resolve("app"));
+        Files.createDirectories(proj.resolve("inner"));
+        Files.createDirectories(proj.resolve("lib"));
+        Files.writeString(proj.resolve("app/A.java"), """
+            package app;
+            public class A {
+                public int a() { return 1; }
+            }
+            """, StandardCharsets.UTF_8);
+        Files.writeString(proj.resolve("app/B.java"), """
+            package app;
+            public class B {
+                public int b() { return 2; }
+            }
+            """, StandardCharsets.UTF_8);
+        Files.writeString(proj.resolve("lib/L.java"), """
+            package lib;
+            public class L {
+                public int l() { return 3; }
+            }
+            """, StandardCharsets.UTF_8);
+        Path appA = proj.resolve("app/A.java").toAbsolutePath().normalize();
+        Path appB = proj.resolve("app/B.java").toAbsolutePath().normalize();
+        Path libL = proj.resolve("lib/L.java").toAbsolutePath().normalize();
+
+        // link -> app: the symlinked value selects the link target's subtree,
+        // the identical set the real directory names.
+        try {
+            Files.createSymbolicLink(proj.resolve("link"), proj.resolve("app"));
+        } catch (UnsupportedOperationException | IOException e) {
+            System.out.println("SKIP: symbolic links unsupported on this platform — " + e);
+            return;
+        }
+        Set<String> viaReal = filePathsOf(normalize(run(proj, "--module", "app").out));
+        Set<String> viaLink = filePathsOf(normalize(run(proj, "--module", "link").out));
+        check("symlinked --module admits exactly the link target's subtree",
+            viaLink.equals(new TreeSet<>(Set.of(appA.toString(), appB.toString()))),
+            "selected files were: " + viaLink);
+        check("symlinked --module selects the identical set as the real directory",
+            viaLink.equals(viaReal),
+            "real: " + viaReal + "\nsymlink: " + viaLink);
+
+        // inner/link -> ../app, so `inner/link/..` resolves PHYSICALLY to the
+        // project root (every file) — never lexical `inner`, which holds no
+        // `.java` file and would select nothing.
+        try {
+            Files.createSymbolicLink(proj.resolve("inner/link"), Path.of("..", "app"));
+        } catch (UnsupportedOperationException | IOException e) {
+            System.out.println("SKIP: symbolic links unsupported on this platform — " + e);
+            return;
+        }
+        Set<String> crossing = filePathsOf(normalize(run(proj, "--module", "inner/link/..").out));
+        Set<String> flagless = filePathsOf(normalize(run(proj).out));
+        check("a `..` crossing a symlink resolves to the physical parent (the whole root)",
+            crossing.equals(flagless),
+            "crossing: " + crossing + "\nflagless: " + flagless);
+        check("that `..` is not read lexically as `inner` (which selects nothing)",
+            crossing.contains(appA.toString()) && crossing.contains(appB.toString())
+                && crossing.contains(libL.toString()),
+            "selected files were: " + crossing);
     }
 
     // ------------------------------------------------------------------
@@ -851,7 +1071,7 @@ public class CallGraphBuilderTest {
     }
 
     /**
-     * The records a targeted scan of `targetFile` must emit (feedback-103).
+     * The records a targeted scan of `targetFile` must emit.
      *
      * Per-file facts — the target file's `file`/`struct`/`function` records and
      * the `contains`/`calls`/`uses`/`unresolved_*` edges between its units — are
@@ -967,6 +1187,16 @@ public class CallGraphBuilderTest {
         for (String s : recs) {
             String[] p = s.split("\\|", -1);
             if (p[0].equals("module")) out.add(p[1]);
+        }
+        return out;
+    }
+
+    /** The absolute paths of the `file` records in a normalized record set. */
+    static Set<String> filePathsOf(Set<String> recs) {
+        Set<String> out = new TreeSet<>();
+        for (String s : recs) {
+            String[] p = s.split("\\|", -1);
+            if (p[0].equals("file")) out.add(p[1]);
         }
         return out;
     }

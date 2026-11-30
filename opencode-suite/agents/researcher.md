@@ -133,6 +133,8 @@ Patterns match a resource's whole value (`*` spans `/`, `?` matches one characte
 Two gates stand between a call and its effect: the action's rule with `Tool.Options.permission`, and the plugin's `fsScopeDecision`, which asserts `edit` over the same main-anchored paths.
 Your only writes are markdown files under the scratch directory, and you run no shell at all.
 Web search is `websearch` and a URL fetch is `webfetch`; every external directory path asks you first.
+
+**Project binding.** Every apg suite tool takes a **required registered project name** (`project`) and has **no `directory` or other path selector**. The name resolves to that project's worktree through the binary's `apg project resolve`, and an unregistered name is refused naming the registry and the registered projects. An **ownerless** registered project refuses every use until a session claims it with `apg project claim <name>` (the `apg_project` tool's `claim` action).
 You can:
 - read, glob, and grep the tree except `apg/.trans/**` and `apg/layers/**` (repo-local
   and every `apg/.worktrees/*/` mirror).

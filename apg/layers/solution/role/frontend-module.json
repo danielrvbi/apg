@@ -45,6 +45,11 @@
     },
     {
       "kind": "is-role",
+      "source": "solution.component.cpp-module-identity",
+      "properties": {}
+    },
+    {
+      "kind": "is-role",
       "source": "solution.component.csharp-frontend-artifact",
       "properties": {}
     },
@@ -71,6 +76,11 @@
     {
       "kind": "is-role",
       "source": "solution.component.go-build-cache",
+      "properties": {}
+    },
+    {
+      "kind": "is-role",
+      "source": "solution.component.java-class-cache",
       "properties": {}
     },
     {
@@ -146,6 +156,11 @@
     {
       "kind": "is-role",
       "source": "solution.component.sql-test-suite",
+      "properties": {}
+    },
+    {
+      "kind": "is-role",
+      "source": "solution.component.ts-build-info-cache",
       "properties": {}
     },
     {

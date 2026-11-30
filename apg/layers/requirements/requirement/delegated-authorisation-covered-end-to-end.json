@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "delegated-authorisation-covered-end-to-end",
+  "body": "The suite's boundary end-to-end run admits a delegated session's call on its navigator's project and refuses a session outside the owner's chain.",
+  "properties": {
+    "feature": "project-registry"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "requires",
+      "source": "requirements.user.navigator-agent",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "source": "domain.service.project-authorisation",
+      "properties": {}
+    }
+  ]
+}

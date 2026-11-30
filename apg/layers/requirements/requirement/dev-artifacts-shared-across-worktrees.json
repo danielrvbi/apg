@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "dev-artifacts-shared-across-worktrees",
+  "body": "A development worktree reuses the frontend and compiled artefacts built once for the checkout instead of a per-worktree rebuild, a forced rebuild replaces them, and freshness follows each frontend's sources plus the ingestor and build script.",
+  "properties": {
+    "feature": "test-speed"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.source-layout",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "source": "requirements.stakeholder.source-maintainer",
+      "properties": {}
+    }
+  ]
+}

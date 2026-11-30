@@ -2,7 +2,7 @@
   "layer": "requirements",
   "type": "constraint",
   "name": "prompt-surface-truthful",
-  "body": "Every shipped agent template states the durable-spec model, the write surface and the permission model the binary implements, so no template teaches a retired edge kind or a single-gate write rule.",
+  "body": "Every shipped agent template states the durable-spec model, the write surface and the permission model the binary implements, so no template teaches a retired edge kind, a wrong edge direction, or a single-gate write rule.",
   "properties": {},
   "out": [],
   "in": []

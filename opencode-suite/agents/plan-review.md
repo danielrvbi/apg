@@ -157,6 +157,8 @@ One ordered `{action, resource, effect}` rule list, deny-by-default, last match 
 match a resource's whole value (`*` spans `/`, `?` matches one character). A tool action is reachable
 only when granted by its rule and passes `Tool.Options.permission`; the plugin's `fsScopeDecision`
 also asserts `edit` over the same main-anchored paths — an edit needs both gates, and yours denies at gate 1.
+
+**Project binding.** Every apg suite tool takes a **required registered project name** (`project`) and has **no `directory` or other path selector**. The name resolves to that project's worktree through the binary's `apg project resolve`, and an unregistered name is refused naming the registry and the registered projects. An **ownerless** registered project refuses every use until a session claims it with `apg project claim <name>` (the `apg_project` tool's `claim` action).
 You can:
 - read/glob/grep the tree except `apg/.trans/**` and `apg/layers/**` (repo-local
   and every `apg/.worktrees/*/` mirror); `external_directory` `/tmp/**`; shell
@@ -170,8 +172,11 @@ You can:
   `apg_review_add`, `apg_review_resolve`, `apg_review_reject`.
 You cannot:
 - edit any file, node, or plan; hold no `apg_plan_add`, `apg_plan_done`/`undone`/`note`/`complete`,
-  no `apg_node`/`apg_edge`, no `apg_session`, no `apg_scan`; call `apg_review_action` (coordinator-only),
-  or any shell but `ls *`/`pwd`/`cd *`.
+  no `apg_node`/`apg_edge`, no `apg_scan`; call `apg_review_action` (coordinator-only),
+  or any shell but `ls *`/`pwd`/`cd *`. Every invocation opens the worktree database
+  read-only, and a durable write upgrades that same invocation under the **blocking**
+  worktree lock; there is no session lifecycle to start, save, end or abort — `apg_session`
+  no longer exists, and you hold neither a write tool nor any session tool.
 ## Process
 Neither side closes this cycle alone:
 ```
@@ -233,11 +238,24 @@ pair is structural — the linter reports it, the write refuses
   gate rejects it; flag it early.
 - **Assignment** — exactly one `assigned-to` Agent per task, named against the branch graph's
   Agent roster (an absent Agent is drift); the `implements` Component, when present, is real.
-  "Implement + unit-test X" is two tasks, each assigned to its owning Agent.
+  "Implement + unit-test X" is two tasks, each assigned to its owning Agent. The Agent's declared
+  `permissions:` grant (its `.opencode/agents/**` definition) must cover every operation-edge
+  target's file path: compare its worktree-rooted grant glob (`apg/.worktrees/*/<path>`) against
+  the repo-relative target path (`requirements.constraint.code-writer-scope-worktree-only`) and
+  cite the deciding permission line as evidence. Ownership follows the path glob, not the
+  language label — suite TypeScript under `opencode-suite/**` belongs to the core implementer,
+  not the TS frontend Agent; `AGENTS.md`/`scripts/**` belong to the build implementer. A grant
+  excluding any target path is a blocking finding (the assignment must change), even though the
+  binary accepts any roster Agent.
+- **Phase scale** — around 15 tasks per phase is the rough expected average, not a rule; a
+  phase running into the dozens or hundreds is a decomposition finding (too coarse a
+  deliverable, or one-task-per-file busywork) — attach to the phase and name the split, never a
+  count-only finding.
 - **Operation edges** — checked against the task's title: `creates` names a **declared planned
-  node** (never auto-created); `modifies`/`deletes` name existing branch-graph code;
-  `renames`/`moves` carry the live source plus the `target` destination; an empty set is a
-  target-less activity.
+  node** (never auto-created); `modifies` names existing branch-graph code, or a planned node
+  licensed by a `creates` of the same FQN in an earlier plan phase; `deletes` names existing
+  branch-graph code only; `renames`/`moves` carry the live source plus the `target` destination;
+  an empty set is a target-less activity.
 - **Gate ownership** — the repo gate belongs to the **gate-owning Agent**: a gate task is done
   only on that Agent's observed green run, and a red or unasserted gate is blocking.
 - **Satisfies** — every requirement Satisfied by **exactly one** phase, and the deliverable

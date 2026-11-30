@@ -1,0 +1,9 @@
+{
+  "layer": "domain",
+  "type": "constraint",
+  "name": "scaffolding-record-requires-observation",
+  "body": "A language's scaffolding record is written only by a scan that ran that language's frontend, and a scan that finds no record for the exact inputs runs the frontend rather than skipping the language.",
+  "properties": {},
+  "out": [],
+  "in": []
+}

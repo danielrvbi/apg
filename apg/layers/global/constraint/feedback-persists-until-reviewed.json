@@ -1,9 +1,0 @@
-{
-  "layer": "global",
-  "type": "constraint",
-  "name": "feedback-persists-until-reviewed",
-  "body": "A Feedback record stays in its transient review set until a reviewer resolves or rejects it, and every surface reading that set reports every record by status, whether or not its reviewed target still resolves.",
-  "properties": {},
-  "out": [],
-  "in": []
-}

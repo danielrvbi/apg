@@ -1,0 +1,63 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "feedback-follows-its-target",
+  "body": "A feedback item dies with the target it reviews, deleted by the operation that removes the target and by the whole-tree scan that records the target's source as gone.",
+  "properties": {
+    "feature": "review-integrity"
+  },
+  "out": [
+    {
+      "kind": "contains",
+      "target": "requirements.requirement.rename-prunes-feedback-on-the-old-fqn",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "target": "requirements.requirement.target-removal-deletes-its-feedback",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "target": "requirements.requirement.scan-prunes-only-a-departed-target",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "target": "requirements.requirement.restricted-scan-keeps-every-item",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "target": "requirements.requirement.plan-rm-leaves-a-clean-store",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "target": "requirements.requirement.unresolved-feedback-blocks-verify",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "target": "requirements.requirement.review-list-shows-orphaned-feedback",
+      "properties": {}
+    },
+    {
+      "kind": "contains",
+      "target": "requirements.requirement.plan-add-refuses-only-on-a-plan-record",
+      "properties": {}
+    }
+  ],
+  "in": [
+    {
+      "kind": "driven-by",
+      "source": "domain.service.feedback-lifecycle",
+      "properties": {}
+    },
+    {
+      "kind": "requires",
+      "source": "requirements.user.reviewer",
+      "properties": {}
+    }
+  ]
+}

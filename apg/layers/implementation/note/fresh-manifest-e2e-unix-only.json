@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "fresh-manifest-e2e-unix-only",
+  "body": "The fresh-manifest e2e test is `#[cfg(unix)]` because it uses a shell-script stub `bun`; add a non-unix variant if a Windows test host ever joins the gate.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.main_e2e.e2e.suite_install_writes_the_embedded_plugin_pin_into_a_fresh_manifest",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

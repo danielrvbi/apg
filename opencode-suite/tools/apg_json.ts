@@ -1,8 +1,16 @@
 import { Plugin } from "@opencode/plugin"
 import path from "node:path"
-import { runCypher, lit, findApgRoot, resolveProjectPath, csvToRows, type ToolContext } from "../lib/apg.ts"
+import {
+  runCypher,
+  lit,
+  resolveProjectPath,
+  resolveProjectWorktree,
+  sessionAncestors,
+  csvToRows,
+  type ToolContext,
+} from "../lib/apg.ts"
 
-type ApgJsonInput = { directory?: string; path: string; pointer?: string }
+type ApgJsonInput = { project: string; path: string; pointer?: string }
 
 /** The Cypher listing one JSON file's tree nodes (the structural `json`
  *  stream's Structs, the ones carrying a `pointer` property) in line order. */
@@ -60,9 +68,9 @@ export default Plugin.define({
         input: {
           type: "object",
           properties: {
-            directory: {
+            project: {
               type: "string",
-              description: "Project root directory (a worktree path to operate on). Defaults to the workspace root.",
+              description: "The registered project name (as recorded by `apg project start` / `apg init`). The tool resolves it to that project's worktree.",
             },
             path: {
               type: "string",
@@ -73,7 +81,7 @@ export default Plugin.define({
               description: "Optional RFC 6901 pointer prefix, e.g. /printer — only nodes at or beneath it are listed",
             },
           },
-          required: ["path"],
+          required: ["project", "path"],
           additionalProperties: false,
         },
         async execute(raw, context) {
@@ -84,12 +92,15 @@ export default Plugin.define({
             messageID: context.messageID,
             id: context.id,
             location: ctx.location,
+            ancestors: await sessionAncestors(ctx.session, context.sessionID),
           }
+          merged.projectName = input.project
+          merged.worktree = await resolveProjectWorktree(merged, input.project)
           if (!input.path) return { content: "Error: path is required" }
           // The graph stores repo-relative identities; convert an absolute path.
-          const root = findApgRoot(merged, input.directory)
+          const root = merged.worktree
           const stored = path.isAbsolute(input.path) && root ? resolveProjectPath(root, input.path) : input.path
-          const out = await runCypher(merged, jsonTreeQuery(stored), input.directory)
+          const out = await runCypher(merged, jsonTreeQuery(stored))
           let rows: string[][]
           try {
             rows = csvToRows(out)

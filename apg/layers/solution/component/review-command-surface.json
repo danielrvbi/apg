@@ -2,7 +2,7 @@
   "layer": "solution",
   "type": "component",
   "name": "review-command-surface",
-  "body": "The review command surface: it appends review items, updates their status, and reports a project's full review set with each item's status, disposition, and reviewed-target identity.",
+  "body": "The review command surface: it appends review items, updates their status, and reports a project's record set with each item's status, disposition, and reviewed-target identity, marking an item absent from the model.",
   "properties": {},
   "out": [
     {

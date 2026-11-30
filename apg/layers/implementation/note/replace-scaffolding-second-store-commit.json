@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "replace-scaffolding-second-store-commit",
+  "body": "`replace_scaffolding` writes a fresh store transaction before `record` opens its own, so a non-warm full scan takes and commits the store lock twice instead of once; the two commits are sequential and each is bounded, and the order is required (helper first, so `record`'s `is_none()` guard keeps the healed row). Upgrade to one transaction only if scan-time store-lock latency becomes measurable.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.incremental.record.replace_scaffolding",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

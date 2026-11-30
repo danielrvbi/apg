@@ -1,0 +1,15 @@
+{
+  "layer": "implementation",
+  "type": "note",
+  "name": "manifest-rebase-root-dead-code",
+  "body": "Manifest::rebase_root has no caller — the manifest is re-based by assigning Manifest.root and by manifest.worktree_id, not through this accessor. Upgrade — Remove the accessor.",
+  "properties": {},
+  "out": [
+    {
+      "kind": "details",
+      "target": "rust.apg.cache.manifest.Manifest.rebase_root",
+      "properties": {}
+    }
+  ],
+  "in": []
+}

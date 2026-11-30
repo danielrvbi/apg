@@ -14,7 +14,7 @@ use super::validate::{check_edge_pairing, eval_constraint};
 use super::validate_assembled_rules;
 
 // ---------------------------------------------------------------------------
-// SPEC §4.1 — tree ingestion (phase-3 task-15)
+// SPEC §4.1 — tree ingestion
 // ---------------------------------------------------------------------------
 
 /// Ingest the durable `apg/layers/` tree into the new-model graph records
@@ -26,7 +26,7 @@ use super::validate_assembled_rules;
 /// Validation (all ERRORs, never silent):
 /// - [`check_edge_pairing`] over every node file — an in/out edge in one file
 ///   without the matching out/in edge (same source, kind, target, AND
-///   properties) in the other endpoint's file is refused (R16 AC).
+///   properties) in the other endpoint's file is refused.
 /// - [`validate_assembled_rules`] over the assembled set — `contains` trees
 ///   acyclic ([`validate_trees_acyclic`]) and `publishes`/`subscribes`
 ///   targets are `Entity (kind: event)` ([`validate_event_targets`]) (SPEC §4
@@ -122,7 +122,7 @@ pub fn ingest_nodes(
         .map(|n| (fqn(layer_of(&n.layer), &n.node_type, &n.name), n))
         .collect();
 
-    // 1. Pairwise in/out symmetry across ALL node files (R16 AC).
+    // 1. Pairwise in/out symmetry across ALL node files.
     check_edge_pairing(&nodes)?;
 
     // 2. Property-aware §4 rules over the assembled set: `contains` trees
@@ -173,10 +173,10 @@ pub fn ingest_nodes(
 /// validate_change_over`), and a subset's edges may legitimately have their
 /// counterpart outside the supplied set.
 ///
-/// This is not an authoring-mutation-specific path: it is reused by the
-/// session's admission path and by future core-scan-into-session work, both of
-/// which build only the delta they changed rather than re-projecting the whole
-/// node set. [`ingest_nodes`] calls it after its full-set validation, so the
+/// This is not an authoring-mutation-specific path: the write-through
+/// projection builds only the delta it changed rather than re-projecting the
+/// whole node set, and future core-scan-into-database work can reuse it the same
+/// way. [`ingest_nodes`] calls it after its full-set validation, so the
 /// full path's record output stays byte-identical.
 pub fn records_for_nodes(nodes: &[NodeFile]) -> anyhow::Result<Vec<Record>> {
     // Deterministic record order (one file per node, so paths are unique). A

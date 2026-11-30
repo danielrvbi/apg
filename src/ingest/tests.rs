@@ -40,7 +40,6 @@ fn fqns(decls: &[FuncDecl]) -> HashMap<String, String> {
     render_function_fqns(decls).into_iter().collect()
 }
 
-/// unit tier -- pure in-memory: no filesystem, database, git or process.
 mod unit {
     use super::*;
 
@@ -84,7 +83,7 @@ mod unit {
         assert_eq!(m["n2"], "pkg.C.foo(int)");
     }
 
-    /// Phase-08 task-15: Python duplicate-name disambiguation. Two
+    /// Python duplicate-name disambiguation. Two
     /// identically-annotated `@overload` stubs of one name (their erased
     /// param lists collide) and a same-scope conditional redefinition (the
     /// empty param list) each render a DISTINCT FQN in the FULL form
@@ -127,7 +126,7 @@ mod unit {
         assert_eq!(seen.len(), decls.len());
     }
 
-    /// Phase-09 task-2 / task-40: `root_module_fqn` roots a frontend's
+    /// `root_module_fqn` roots a frontend's
     /// verbatim dotted identity under the `lang_switch` language id, for
     /// every language — Rust's dotted module path, Python's package chain,
     /// TypeScript's npm-package + dot-path identity, Markdown's absolute
@@ -135,7 +134,7 @@ mod unit {
     /// makes two languages that both define a module identity `apg` distinct
     /// (`rust.apg` vs `py.apg`).
     ///
-    /// fix-module-identity task-12: the identity is rendered repo-relative
+    /// The identity is rendered repo-relative
     /// against the base first. A Markdown identity is an absolute directory
     /// path, so `/repo/docs` under base `/repo` renders `md.docs`; every
     /// other frontend identity is already relative and passes through.
@@ -167,7 +166,7 @@ mod unit {
         );
     }
 
-    /// cobol-frontend task-31: a COBOL program in a root-level file has an
+    /// A COBOL program in a root-level file has an
     /// empty parent, which roots to `cobol.` so its name renders `cobol..PROG`;
     /// no other language roots an empty parent. A root-level edge endpoint
     /// roots under the empty root module, while a `src/cobol` prefix keeps its
@@ -201,7 +200,7 @@ mod unit {
         assert_eq!(root_edge_endpoint("rust", "PROG", &modules, base), "PROG");
     }
 
-    /// csharp-projects task-19: a csharp global-namespace canonical FQN edge
+    /// A csharp global-namespace canonical FQN edge
     /// endpoint roots at the bare `csharp` id, declared ids and module-prefixed
     /// endpoints keep root_edge_endpoint's rendering, and other languages are
     /// untouched by the csharp rule.
@@ -251,7 +250,7 @@ mod unit {
         );
     }
 
-    /// cobol-frontend task-34: with `""` a known COBOL identity, a root-level
+    /// With `""` a known COBOL identity, a root-level
     /// scope parent (`PROG`, `ACCT`, `PROG.SEC`) roots under the empty root
     /// module (`cobol..PROG`), while a subdirectory scope with a known module
     /// prefix (`geo.POINT`) and an empty parent keep their rendering. Without a
@@ -288,7 +287,7 @@ mod unit {
         assert_eq!(rooted_scope("go", "", &rust_go, base), "");
     }
 
-    /// csharp-projects phase-06 task-17: a C# global-namespace type has an
+    /// A C# global-namespace type has an
     /// empty parent, which roots at the bare `csharp` Language id (never `""`
     /// and never `csharp.`), so `Alpha` renders `csharp.Alpha`, not
     /// `csharp..Alpha`. Non-empty C# scopes root as every language does, and
@@ -319,7 +318,7 @@ mod unit {
         assert_eq!(rooted_scope("cobol", "", &none, base), "cobol.");
     }
 
-    /// powershell-frontend phase-07 (a): a unique-form script scope renders
+    /// A unique-form script scope renders
     /// `ps.` + key verbatim — its `//` is never collapsed.
     #[test]
     fn ps_unique_form_script_scope_renders_verbatim() {
@@ -331,7 +330,7 @@ mod unit {
         assert_ne!(f, "ps.a/b.ps1/a/b.ps1.F");
     }
 
-    /// powershell-frontend phase-07 (b): a disambiguated class scope keeps its
+    /// A disambiguated class scope keeps its
     /// `Name//path:ordinal` parent for its methods.
     #[test]
     fn ps_disambiguated_class_scope_keeps_ordinal_parent() {
@@ -341,7 +340,7 @@ mod unit {
         assert_eq!(format!("{scope}.M"), "ps.m/s.ps1.C//m/s.ps1:2.M");
     }
 
-    /// powershell-frontend phase-07 (c): a function in a `..\..\` member of a
+    /// A function in a `..\..\` member of a
     /// nested manifest keeps its `../` segments (no `..` pop).
     #[test]
     fn ps_nested_manifest_member_keeps_dotdot_segments() {
@@ -351,7 +350,7 @@ mod unit {
         assert_eq!(format!("{scope}.F"), "ps.m/n/N.psd1/../../x.ps1.F");
     }
 
-    /// powershell-frontend phase-07 (d): a disambiguated `--targets` endpoint
+    /// A disambiguated `--targets` endpoint
     /// renders `ps.` + endpoint whether or not ps identities are recorded.
     #[test]
     fn ps_disambiguated_targets_endpoint_renders_verbatim() {
@@ -368,7 +367,7 @@ mod unit {
         }
     }
 
-    /// powershell-frontend phase-07 (e): a root `build.ps1` beside a directory
+    /// A root `build.ps1` beside a directory
     /// module `build` is never re-rooted under `ps.build`.
     #[test]
     fn ps_root_build_script_beside_build_dir_is_not_rerooted() {
@@ -386,7 +385,7 @@ mod unit {
         assert!(!ep.starts_with("ps.build"), "{ep}");
     }
 
-    /// powershell-frontend phase-07 (f): the repo-root module/File parent is
+    /// The repo-root module/File parent is
     /// `ps.`, the root script Struct `ps..build.ps1`, its root-level scope and
     /// `--targets` endpoint `ps..build.ps1.F`, and a Module identity `sub`
     /// renders `ps.sub` as a contains endpoint.
@@ -412,7 +411,7 @@ mod unit {
         assert_eq!(root_module_endpoint("ps", "sub", &ids, base), "ps.sub");
     }
 
-    /// powershell-frontend phase-07 (g): ps opaque ids (`ps<digits>`,
+    /// Ps opaque ids (`ps<digits>`,
     /// `n<digits>`) are never rooted, even when repo-root directory modules
     /// `ps1`/`n7` exist; `ps`, `psx1` and `ps1.F` are not opaque ids.
     #[test]
@@ -440,7 +439,6 @@ mod unit {
         assert_eq!(root_module_fqn("ps", "ps1", base), "ps.ps1");
     }
 
-    /// fix-module-identity task-2 / apg-0.17.0 phase-03 task-12:
     /// `repo_relative_identity` renders a scanner path relative to the
     /// git-toplevel base (the scan root is the non-git fallback),
     /// `/`-separated, with no leading `/` and no `..` segment. An
@@ -490,7 +488,136 @@ mod unit {
         );
     }
 
-    /// Phase-09 task-9 / task-40: a declaration whose parent is a module
+    /// The C++ frontend fuses a
+    /// namespace chain onto its module directory's ABSOLUTE path, so the `.`
+    /// after the base is a NAME boundary, not a path component. Such a
+    /// base-fused parent strips to its bare tail — `/x/base.Ns.Sub` renders
+    /// `Ns.Sub`, `/x/base.Name` renders `Name` — never the `file_name(base)`
+    /// fallback (`base.Ns.Sub`). An under-base path keeps the ordinary
+    /// path-component strip, a path that merely shares a string prefix with no
+    /// `.` boundary (`/x/basement`) still falls back to its file name, and
+    /// rooting the same identities under `cpp` re-joins a fused tail with the
+    /// empty base module.
+    #[test]
+    fn cpp_declaration_parent_strips_at_a_name_boundary() {
+        let base = Path::new("/x/base");
+        // The base-fused namespace boundary strips to its bare tail.
+        assert_eq!(repo_relative_identity(base, "/x/base.Ns.Sub"), "Ns.Sub");
+        assert_eq!(repo_relative_identity(base, "/x/base.Name"), "Name");
+        // An under-base path keeps the path-component strip.
+        assert_eq!(
+            repo_relative_identity(base, "/x/base/src/cpplib.Ns.Name"),
+            "src/cpplib.Ns.Name"
+        );
+        // A shared string prefix with no `.` boundary is not a fused base:
+        // the outside-base file-name fallback is preserved.
+        assert_eq!(repo_relative_identity(base, "/x/basement"), "basement");
+        // Rooting re-joins a fused tail with the empty `cpp.` base module,
+        // while a nested-module identity keeps its path component.
+        assert_eq!(
+            root_module_fqn("cpp", "/x/base.Ns.Sub", base),
+            "cpp..Ns.Sub"
+        );
+        assert_eq!(
+            root_module_fqn("cpp", "/x/base/src/cpplib.Ns.Name", base),
+            "cpp.src/cpplib.Ns.Name"
+        );
+    }
+
+    /// A C++ source directory IS the base
+    /// itself, so its module record, its base-level declaration parent, its
+    /// base-fused namespace parent and its root-level File parent all root at
+    /// the bare `cpp.` root module — never the `file_name(base)` checkout
+    /// basename (`cpp.base`) and never a module-dotted phantom ancestor
+    /// (`cpp.Ns.Sub`). A base-level declaration therefore composes to
+    /// `cpp..Name`, a namespaced one to `cpp..Ns.Sub.Type`.
+    #[test]
+    fn cpp_base_module_renders_as_the_cpp_root() {
+        let base = Path::new("/x/base");
+        let ids: HashMap<String, HashSet<String>> = HashMap::from([(
+            "cpp".to_string(),
+            HashSet::from(["/x/base".to_string(), "/x/base.Ns".to_string()]),
+        )]);
+        // The base module record roots at the empty `cpp.` root, whether it
+        // arrives empty or as the base's own absolute path.
+        let base_module = root_module_fqn("cpp", "/x/base", base);
+        assert_eq!(base_module, "cpp.");
+        assert_eq!(root_module_fqn("cpp", "", base), "cpp.");
+        // A base-level top-level declaration's parent is that same root module.
+        let top = rooted_scope("cpp", "/x/base", &ids, base);
+        assert_eq!(top, "cpp.");
+        assert_eq!(format!("{top}.Name"), "cpp..Name");
+        // A base-level namespaced declaration strips the fused base and roots
+        // under the same empty root module.
+        let ns = rooted_scope("cpp", "/x/base.Ns.Sub", &ids, base);
+        assert_eq!(ns, "cpp..Ns.Sub");
+        assert_eq!(format!("{ns}.Type"), "cpp..Ns.Sub.Type");
+        // The empty-suffix cases: the namespace `Module→Module` contains edge
+        // and the root-level File parent agree with the module record.
+        let ns_module = root_module_endpoint("cpp", "/x/base.Ns", &ids, base);
+        assert_eq!(ns_module, "cpp..Ns");
+        let file_parent = rooted_scope("cpp", "/x/base", &ids, base);
+        assert_eq!(file_parent, "cpp.");
+        // No rendering embeds the checkout basename or the module-dotted
+        // phantom ancestor the name-boundary strip exists to remove.
+        for rendered in [
+            base_module.as_str(),
+            top.as_str(),
+            ns.as_str(),
+            ns_module.as_str(),
+            file_parent.as_str(),
+        ] {
+            assert!(!rendered.contains("base"), "no basename: {rendered}");
+            assert!(
+                rendered == "cpp." || rendered.starts_with("cpp.."),
+                "no module-dotted phantom ancestor: {rendered}"
+            );
+        }
+    }
+
+    /// A `--targets` canonical edge
+    /// endpoint and the declaration parent render the SAME rooted C++ FQN at
+    /// both boundaries — a base-level endpoint (`/x/base.Name`,
+    /// `/x/base.Ns.Type`) roots through `root_edge_endpoint` to `cpp..Name` /
+    /// `cpp..Ns.Type`, agreeing with `rooted_scope` on the corresponding
+    /// parent, while a nested-module endpoint keeps the existing
+    /// path-component strip (`/x/base/src/cpplib.Ns.Name` →
+    /// `cpp.src/cpplib.Ns.Name`).
+    #[test]
+    fn cpp_targeted_endpoint_agrees_with_the_declaration_parent() {
+        let base = Path::new("/x/base");
+        let ids: HashMap<String, HashSet<String>> = HashMap::from([(
+            "cpp".to_string(),
+            HashSet::from([
+                "/x/base".to_string(),
+                "/x/base.Ns".to_string(),
+                "/x/base/src/cpplib".to_string(),
+            ]),
+        )]);
+        // Base level: the endpoint composes the `cpp.` root module with the
+        // name, exactly as the `/x/base` declaration parent does.
+        let base_endpoint = root_edge_endpoint("cpp", "/x/base.Name", &ids, base);
+        assert_eq!(base_endpoint, "cpp..Name");
+        assert_eq!(
+            base_endpoint,
+            format!("{}.Name", rooted_scope("cpp", "/x/base", &ids, base))
+        );
+        // Base-fused namespace: the endpoint strips the fused base and roots
+        // the tail under the same empty root module as the parent.
+        let ns_endpoint = root_edge_endpoint("cpp", "/x/base.Ns.Type", &ids, base);
+        assert_eq!(ns_endpoint, "cpp..Ns.Type");
+        assert_eq!(
+            ns_endpoint,
+            format!("{}.Type", rooted_scope("cpp", "/x/base.Ns", &ids, base))
+        );
+        // A nested module keeps the ordinary path-component strip.
+        assert_eq!(
+            root_edge_endpoint("cpp", "/x/base/src/cpplib.Ns.Name", &ids, base),
+            "cpp.src/cpplib.Ns.Name"
+        );
+    }
+
+    /// A declaration whose parent is a module
     /// inherits the rooted module FQN through `parent.name` (the renderer
     /// only concatenates, so rooting the parent at record time roots the
     /// symbol). The shape rules — singleton, overload suffix, Go
@@ -514,20 +641,49 @@ mod unit {
         assert_eq!(mi["n4"], "go.pkg.init#b.go");
     }
 
-    /// Phase-09 task-40: language rooting removes only the CROSS-language
-    /// collision. A same-kind collision WITHIN one language still fails
-    /// loudly in `claim` — the rooted FQNs are no different: two
-    /// declarations rendering the same rooted FQN panic rather than silently
-    /// overwriting.
+    /// Language rooting removes only the CROSS-language
+    /// collision. A same-kind collision WITHIN one language from two different
+    /// sources still fails loudly in `claim` — the rooted FQNs are no
+    /// different: two declarations rendering the same rooted FQN panic rather
+    /// than silently overwriting, and the report names both contributing
+    /// source paths. A repeat from the SAME source is instead admitted once
+    /// (pinned by `same_source_repeated_identity_is_admitted_once`).
     #[test]
-    #[should_panic(expected = "FQN collision")]
+    #[should_panic(
+        expected = "FQN collision: `rust.pkg.F` claimed by both `src/one.rs` and `src/two.rs`"
+    )]
     fn same_kind_claim_still_panics_under_rooting() {
         let mut seen: HashMap<String, (String, NodeKind)> = HashMap::new();
-        claim(&mut seen, "n1", "rust.pkg.F", NodeKind::Function);
-        claim(&mut seen, "n2", "rust.pkg.F", NodeKind::Function);
+        claim(&mut seen, "src/one.rs", "rust.pkg.F", NodeKind::Function);
+        claim(&mut seen, "src/two.rs", "rust.pkg.F", NodeKind::Function);
     }
 
-    /// apg-0.17.0 phase-01 task-20: the claim guard accepts the structural
+    /// A repeated identity from the SAME source path is one declaration
+    /// streamed twice (a frontend re-emission): `claim` admits it once and
+    /// does not panic, while a cross-source collision still does (pinned by
+    /// `same_kind_claim_still_panics_under_rooting`).
+    #[test]
+    fn same_source_repeated_identity_is_admitted_once() {
+        let mut seen: HashMap<String, (String, NodeKind)> = HashMap::new();
+        claim(&mut seen, "src/a.rs", "rust.pkg.F", NodeKind::Function);
+        claim(&mut seen, "src/a.rs", "rust.pkg.F", NodeKind::Function);
+        assert_eq!(seen.len(), 1);
+    }
+
+    /// Claiming the same FQN from two DIFFERENT source paths is a genuine
+    /// cross-source collision: `claim` panics and names both contributing
+    /// source paths, keeping the `FQN collision:` prefix.
+    #[test]
+    #[should_panic(
+        expected = "FQN collision: `rust.pkg.F` claimed by both `src/a.rs` and `src/b.rs`"
+    )]
+    fn cross_source_duplicate_identity_names_both_sources() {
+        let mut seen: HashMap<String, (String, NodeKind)> = HashMap::new();
+        claim(&mut seen, "src/a.rs", "rust.pkg.F", NodeKind::Function);
+        claim(&mut seen, "src/b.rs", "rust.pkg.F", NodeKind::Function);
+    }
+
+    /// The claim guard accepts the structural
     /// scanner's language-rooted identities — the bare per-format roots
     /// (`md.`/`sh.`/…/`misc.`), rooted submodules, and file-rooted
     /// declarations — without a false same-FQN collision. A re-claim by the
@@ -562,10 +718,8 @@ mod unit {
         assert_eq!(seen.len(), 13);
     }
 
-    /// The edge spool round-trips through an IN-MEMORY `Vec<u8>`/`Cursor`, not a
-    /// file: the evidence listed it as "writes and re-reads a spool file", but
-    /// its body performs no filesystem I/O, so by the law it is unit (the body
-    /// wins over the evidence).
+    /// The edge spool round-trips through an in-memory `Vec<u8>`/`Cursor`, never
+    /// touching a file.
     #[test]
     fn edge_spool_roundtrip() {
         let mut edges = vec![
@@ -735,7 +889,7 @@ mod unit {
         assert_eq!(out, edges);
     }
 
-    /// exclude-apg-layout phase-03 task-2: the tool-owned top-level `apg/`
+    /// The tool-owned top-level `apg/`
     /// layout is dropped config-independently (no config, no git base) — for a
     /// path-less structural module identity (`misc.apg` / `misc.apg/...`), for
     /// a path-carrying record, and for a stale/cached transient record — while
@@ -792,7 +946,7 @@ mod unit {
         assert!(!is_blacklisted("misc.src/apg", None, "misc", &opts));
     }
 
-    /// schema-alignment phase-03 task-8: the agent node builder renders the
+    /// The agent node builder renders the
     /// tier-4 identity from the record alone — the FQN `agent.<file-stem>` from
     /// the record's stem, and the Location from the definition file's
     /// repo-relative path plus its 1-based line span (no byte span).
@@ -817,7 +971,7 @@ mod unit {
         assert_eq!((location.start, location.end), (0, 0));
     }
 
-    /// phase-01 task-10: [`finalize_delta_graph`] re-resolves a delta-emitted
+    /// [`finalize_delta_graph`] re-resolves a delta-emitted
     /// `unresolved_call`/`unresolved_use` against the full universe. A target
     /// that is a real `Function`/`Struct` in the delta graph or recorded in
     /// `previous.scanned` becomes the `calls`/`uses` edge a full scan produces
@@ -826,8 +980,8 @@ mod unit {
     /// (`previous.planned` or a delta `status: planned` placeholder) and a
     /// target absent from both universes stay unresolved, and only the
     /// `UnresolvedTarget` rows no surviving unresolved edge names are GC'd.
-    /// Pure in-memory: the graph and the previous-scan snapshot are built by
-    /// hand, and the finalizer is the one unit under test.
+    /// The graph and the previous-scan snapshot are built by hand, and the
+    /// finalizer is the one unit under test.
     #[test]
     fn finalize_delta_graph_converts_universe_references() {
         let caller = "rust.apg.caller";
@@ -974,7 +1128,7 @@ mod unit {
         );
     }
 
-    /// phase-01 task-12: [`finalize_delta_graph`] keeps the code-targeted
+    /// [`finalize_delta_graph`] keeps the code-targeted
     /// authored edges — a Note's `details`, a Feedback's `reviews` and a
     /// Component's `spec_implemented_by` — when their far endpoint has no node
     /// in the delta graph but lives in the pre-scan universe (`previous.scanned`
@@ -982,8 +1136,8 @@ mod unit {
     /// [`PreviousScan::kinds`]; an edge whose target is in neither universe is
     /// still dropped.
     ///
-    /// Pure in-memory: the graph and the previous-scan snapshot are built by
-    /// hand, and the finalizer is the one unit under test.
+    /// The graph and the previous-scan snapshot are built by hand, and the
+    /// finalizer is the one unit under test.
     #[test]
     fn finalize_delta_graph_retains_seed_only_authored_code_edges() {
         let note = "implementation.note.seed-details";
@@ -1102,7 +1256,7 @@ mod unit {
         );
     }
 
-    /// phase-04 task-2: [`resolve_unresolved_edges`] partitions the unresolved
+    /// [`resolve_unresolved_edges`] partitions the unresolved
     /// edge sets in one pass against the assembled graph's real `Function`/
     /// `Struct` FQNs. Only the endpoint-kind pairs a full scan can produce flip
     /// — a `Function`-sourced call onto a real `Function` becomes `calls`, a
@@ -1111,8 +1265,8 @@ mod unit {
     /// target stay unresolved (the planned call keeps its `target_type`), a
     /// call onto a real `Struct` and a use onto a real `Function` never flip
     /// (wrong endpoint kind), and only the `UnresolvedTarget` rows no surviving
-    /// unresolved edge names are GC'd. Pure in-memory: the assembled graph is
-    /// built by hand and the partition is the one unit under test.
+    /// unresolved edge names are GC'd. The assembled graph is built by hand and
+    /// the partition is the one unit under test.
     #[test]
     fn resolve_unresolved_edges_partition_is_linear() {
         let caller = "rust.apg.caller";
@@ -1291,7 +1445,7 @@ mod unit {
         assert_eq!(graph.nodes[real_struct].kind, NodeKind::Struct);
     }
 
-    /// csharp-projects phase-04 task-23: a namespace-less projectless C# file
+    /// A namespace-less projectless C# file
     /// hangs straight off its Language root, so Language ⊃ File is admitted
     /// beside Language ⊃ Module, while the reverse and a skipped tier are not.
     #[test]
@@ -1301,23 +1455,159 @@ mod unit {
         assert!(!valid_contains_pair(&NodeKind::File, &NodeKind::Language));
         assert!(!valid_contains_pair(&NodeKind::Language, &NodeKind::Struct));
     }
+
+    /// [`finalize_graph`] closes the graph over one live-FQN
+    /// set. An edge whose target FQN names no node at all is dropped — never
+    /// recycled into a fabricated `UnresolvedTarget` — while an
+    /// `unresolved_call`/`unresolved_use` whose target **is** a live
+    /// `UnresolvedTarget` placeholder survives, because that placeholder's FQN
+    /// is in the live set. The graph is built by hand and the finalizer is the
+    /// one unit under test.
+    #[test]
+    fn finalize_graph_drops_vanished_targets_and_keeps_live_unresolved_edges() {
+        let caller_fn = "rust.apg.caller";
+        let caller_struct = "rust.apg.caller_struct";
+        let live_fn = "rust.apg.live_fn";
+        let live_struct = "rust.apg.live_struct";
+        let vanished_fn = "rust.apg.vanished_fn";
+        let vanished_struct = "rust.apg.vanished_struct";
+        let live_call_target = "external.LiveCall";
+        let live_use_target = "external.LiveUse";
+        let vanished_call_target = "external.VanishedCall";
+        let vanished_use_target = "external.VanishedUse";
+        let real = |kind| Node {
+            kind,
+            ..Node::default()
+        };
+
+        let mut graph = Graph::default();
+        for (fqn, kind) in [
+            (caller_fn, NodeKind::Function),
+            (caller_struct, NodeKind::Struct),
+            (live_fn, NodeKind::Function),
+            (live_struct, NodeKind::Struct),
+            // Live unresolved-target placeholders: their FQNs are graph nodes,
+            // so their edges stay part of the closed graph.
+            (live_call_target, NodeKind::UnresolvedTarget),
+            (live_use_target, NodeKind::UnresolvedTarget),
+        ] {
+            graph.nodes.insert(fqn.to_string(), real(kind));
+        }
+
+        // Resolved edges: one to a live declaration, one to a vanished FQN.
+        graph
+            .calls
+            .insert((caller_fn.to_string(), live_fn.to_string()));
+        graph
+            .calls
+            .insert((caller_fn.to_string(), vanished_fn.to_string()));
+        graph
+            .uses
+            .insert((caller_struct.to_string(), live_struct.to_string()));
+        graph
+            .uses
+            .insert((caller_struct.to_string(), vanished_struct.to_string()));
+        // Unresolved edges: one to a live placeholder, one to a vanished FQN.
+        graph.unresolved_calls.insert((
+            caller_fn.to_string(),
+            live_call_target.to_string(),
+            String::new(),
+        ));
+        graph.unresolved_calls.insert((
+            caller_fn.to_string(),
+            vanished_call_target.to_string(),
+            String::new(),
+        ));
+        graph
+            .unresolved_uses
+            .insert((caller_struct.to_string(), live_use_target.to_string()));
+        graph
+            .unresolved_uses
+            .insert((caller_struct.to_string(), vanished_use_target.to_string()));
+        // A containment row whose parent vanished drops too.
+        graph
+            .contains
+            .insert((vanished_fn.to_string(), caller_fn.to_string()));
+
+        let fqns_before: HashSet<String> = graph.nodes.keys().cloned().collect();
+
+        finalize_graph(&mut graph);
+
+        // (a) Every edge to a vanished target is dropped, in both the resolved
+        // and the unresolved tables.
+        assert!(
+            !graph
+                .calls
+                .contains(&(caller_fn.to_string(), vanished_fn.to_string()))
+        );
+        assert!(
+            !graph
+                .uses
+                .contains(&(caller_struct.to_string(), vanished_struct.to_string()))
+        );
+        assert!(
+            !graph
+                .unresolved_calls
+                .iter()
+                .any(|(_, to, _)| to == vanished_call_target)
+        );
+        assert!(
+            !graph
+                .unresolved_uses
+                .contains(&(caller_struct.to_string(), vanished_use_target.to_string(),))
+        );
+        assert!(
+            !graph
+                .contains
+                .contains(&(vanished_fn.to_string(), caller_fn.to_string()))
+        );
+
+        // Live declaration edges survive.
+        assert!(
+            graph
+                .calls
+                .contains(&(caller_fn.to_string(), live_fn.to_string()))
+        );
+        assert!(
+            graph
+                .uses
+                .contains(&(caller_struct.to_string(), live_struct.to_string()))
+        );
+
+        // (b) An edge to a live `UnresolvedTarget` placeholder survives.
+        assert!(graph.unresolved_calls.contains(&(
+            caller_fn.to_string(),
+            live_call_target.to_string(),
+            String::new(),
+        )));
+        assert!(
+            graph
+                .unresolved_uses
+                .contains(&(caller_struct.to_string(), live_use_target.to_string()))
+        );
+
+        // (c) No node — `UnresolvedTarget` or otherwise — is fabricated for a
+        // vanished target: the node set is unchanged by the finalize pass.
+        let fqns_after: HashSet<String> = graph.nodes.keys().cloned().collect();
+        assert_eq!(fqns_before, fqns_after);
+        assert!(!graph.nodes.contains_key(vanished_fn));
+        assert!(!graph.nodes.contains_key(vanished_call_target));
+        assert!(!graph.nodes.contains_key(vanished_use_target));
+    }
 }
 
-/// int tier -- two or more units wired together, pure in-memory (no
-/// filesystem, database, git or process): the identity renderer chain.
 mod int {
     use super::*;
 
-    /// fix-module-identity task-16: the single identity base flows through
+    /// The single identity base flows through
     /// the whole ingest-side render chain in memory —
     /// [`repo_relative_identity`] → [`root_module_fqn`] → [`rooted_scope`] →
     /// `parent.name` ([`render_function_fqns`]) — so a scanner record set
     /// renders checkout-independent module/File/symbol identities end to end.
     ///
     /// The spooling `ingest`/`ingest_records` entry point is e2e (it opens a
-    /// `std::env::temp_dir()` spool file), so the assembly contract this
-    /// task owns is exercised here on the pure renderer units it is built
-    /// from.
+    /// `std::env::temp_dir()` spool file), so the assembly contract is
+    /// exercised here on the pure renderer units it is built from.
     #[test]
     fn repo_relative_identity_flows_through_the_render_chain() {
         let base = Path::new("/repo");
@@ -1353,7 +1643,7 @@ mod int {
         assert_eq!(rooted_scope("go", "", &HashMap::new(), base), "");
     }
 
-    /// powershell-frontend phase-07: the ps scopes of cases (a), (b) and (f)
+    /// The ps scopes of cases (a), (b) and (f)
     /// flow through [`rooted_scope`] → [`render_function_fqns`] verbatim.
     #[test]
     fn ps_identities_flow_through_the_render_chain() {
@@ -1381,14 +1671,14 @@ mod int {
         assert_eq!(m["n3"], "ps..build.ps1.F");
     }
 
-    /// apg-0.17.0 phase-03 task-9: the structural streams' identity chain
+    /// The structural streams' identity chain
     /// wires [`classify_code_type`] + [`root_module_fqn`] +
     /// [`render_function_fqns`] over every structural stream id — a
     /// structural module roots under its stream id (`md.`/`sh.`/`yaml.` at
     /// the repo root; `yaml.sub/dir` for a subdirectory), a declaration
     /// renders `parent.name` off the rooted parent, the code_type is
     /// `config` (`md` keeps `docs`), and an empty repo-root identity renders
-    /// the bare `md.` root. Pure in-memory: two-plus units wired, no I/O.
+    /// the bare `md.` root.
     #[test]
     fn structural_streams_root_render_and_classify() {
         let base = Path::new("/repo");
@@ -1463,6 +1753,7 @@ mod int {
             default: "src".to_string(),
             types: Vec::new(),
             structural: Some(crate::classify::StructuralScope::default()),
+            cache: None,
         };
         assert_eq!(
             crate::classify::classify_code_type("ci.yml", "yaml.ci.yml", "yaml", Some(&cfg)),
@@ -1474,11 +1765,11 @@ mod int {
         );
     }
 
-    /// phase-02 task-7: [`insert_node`] streams exactly one progress symbol and
+    /// [`insert_node`] streams exactly one progress symbol and
     /// one summary tally per admitted code node, and nothing for a non-code
-    /// kind or a `None` emitter. Pure in-memory: the emitter writes to a
-    /// `Vec<u8>`, and `insert_node` is wired directly (the spooling
-    /// `ingest`/`ingest_records` entry points would make this e2e).
+    /// kind or a `None` emitter. The emitter writes to a `Vec<u8>`, and
+    /// `insert_node` is wired directly (the spooling `ingest`/`ingest_records`
+    /// entry points spool through a real file).
     #[test]
     fn insert_node_streams_one_symbol_and_tally_per_code_kind() {
         let mut graph = Graph::default();
@@ -1551,7 +1842,7 @@ mod int {
         );
     }
 
-    /// phase-02 task-7: a `planned` record admitted at a fresh FQN streams
+    /// A `planned` record admitted at a fresh FQN streams
     /// exactly once (its kind); a scanner-replace over that in-graph
     /// placeholder streams exactly once, for the real node; a planned record
     /// colliding with real code is superseded and streams nothing.
@@ -1698,7 +1989,7 @@ mod int {
         );
     }
 
-    /// phase-05 task-1: the kind a `planned_node` record declares is what
+    /// The kind a `planned_node` record declares is what
     /// carries the kind-paired task operation edge through the finalize prune
     /// ([`filter_task_ops`]). The record arm in [`ingest_records`] maps the
     /// record's `kind` string to a [`NodeKind`] and admits the placeholder
@@ -1771,7 +2062,7 @@ mod int {
         );
     }
 
-    /// phase-01 task-11: [`finalize_delta_graph`] and the universe-aware
+    /// [`finalize_delta_graph`] and the universe-aware
     /// [`crate::cleanup::cleanup`], wired in sequence over one in-memory graph,
     /// keep every code edge and every `contains` row whose far endpoint lives
     /// only in the pre-scan universe (`previous.scanned` ∪
@@ -1783,8 +2074,7 @@ mod int {
     /// still removes it and drops its edges), and a genuinely dangling endpoint
     /// (in neither the graph nor the universe) is still pruned.
     ///
-    /// Two real units under test, pure in-memory: the graph and the snapshot
-    /// are built by hand.
+    /// Two real units under test: the graph and the snapshot are built by hand.
     #[test]
     fn finalize_delta_graph_keeps_universe_endpoints() {
         use std::collections::BTreeSet;

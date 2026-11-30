@@ -2,7 +2,7 @@
   "layer": "domain",
   "type": "value",
   "name": "target-identity",
-  "body": "The recorded identity of the thing a review item reviews, retained regardless of whether a node or code carries it.",
+  "body": "The identity a review item records for its target, deleted with the item when the target leaves the model.",
   "properties": {},
   "out": [],
   "in": [

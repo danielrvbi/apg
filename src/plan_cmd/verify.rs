@@ -68,26 +68,153 @@ pub(crate) fn realization_candidates(fqn: &str) -> Vec<String> {
     out
 }
 
+/// Licensing gaps for a `modifies` of a planned Implementation node. Pure — no
+/// I/O: the caller supplies the transient plan records (requirement
+/// `planned-node-modifies-is-licensed-by-an-earlier-creates`).
+///
+/// A `modifies` may name a still-planned node only when another task `creates`
+/// the same FQN in a strictly earlier plan phase: the modifying task builds on
+/// code an earlier phase already introduces. A `modifies` whose target is not a
+/// declared planned node is left to the ordinary operation gates and ignored
+/// here. Each gap names the planned target and both phases; the output is
+/// sorted and deduplicated so the verdict is stable.
+pub(crate) fn planned_modify_licensing_gaps(records: &[Record]) -> Vec<String> {
+    // The plan's own numbering: phase FQN → phase number.
+    let phase_numbers: BTreeMap<&str, u32> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::PlanPhase { fqn, number, .. } => Some((fqn.as_str(), *number)),
+            _ => None,
+        })
+        .collect();
+    // Each declared task's phase, from its `<project>/plan.phase-<n>.task-<k>`
+    // FQN: the phase FQN is the prefix before `.task-`, numbered above.
+    let task_phase: BTreeMap<&str, u32> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Task { fqn, .. } => fqn
+                .rsplit_once(".task-")
+                .and_then(|(phase_fqn, _)| phase_numbers.get(phase_fqn).copied())
+                .map(|n| (fqn.as_str(), n)),
+            _ => None,
+        })
+        .collect();
+
+    // The earliest phase creating each target FQN.
+    let mut creates: BTreeMap<&str, u32> = BTreeMap::new();
+    for r in records {
+        let (from, to) = match r {
+            Record::ModuleCreate { from, to }
+            | Record::FileCreate { from, to }
+            | Record::StructCreate { from, to }
+            | Record::FunctionCreate { from, to } => (from, to),
+            _ => continue,
+        };
+        let Some(&phase) = task_phase.get(from.as_str()) else {
+            continue;
+        };
+        creates
+            .entry(to.as_str())
+            .and_modify(|earliest| *earliest = (*earliest).min(phase))
+            .or_insert(phase);
+    }
+
+    let planned: BTreeSet<&str> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::PlannedNode { fqn, .. } => Some(fqn.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let mut gaps: Vec<String> = Vec::new();
+    for r in records {
+        let (from, to) = match r {
+            Record::ModuleModify { from, to }
+            | Record::FileModify { from, to }
+            | Record::StructModify { from, to }
+            | Record::FunctionModify { from, to } => (from, to),
+            _ => continue,
+        };
+        if !planned.contains(to.as_str()) {
+            continue;
+        }
+        let Some(&modify_phase) = task_phase.get(from.as_str()) else {
+            continue;
+        };
+        match creates.get(to.as_str()) {
+            None => gaps.push(format!(
+                "planned node `{to}` is `modifies`d by `{from}` (phase {modify_phase}) but no plan task `creates` it"
+            )),
+            Some(&create_phase) if create_phase >= modify_phase => gaps.push(format!(
+                "planned node `{to}` is `modifies`d by `{from}` (phase {modify_phase}) but its earliest `creates` is in phase {create_phase} — the creator must be in a strictly earlier phase"
+            )),
+            Some(_) => {}
+        }
+    }
+    gaps.sort();
+    gaps.dedup();
+    gaps
+}
+
 /// Core of `plan verify` — the coherence gate. Returns the merge handoff
 /// message on green, or errors listing every blocker (unrealized planned
-/// nodes, unresolved feedback, and the change-set delta's coverage gaps —
-/// uncovered `implemented-by` claims and `Satisfies`-less added-or-changed
-/// requirements). Guarded: refuses outside the project context and against a
-/// stale branch DB (a verdict is only meaningful against the branch's graph —
-/// R5).
+/// nodes, unresolved feedback, unlicensed planned-node modifies, and the
+/// change-set delta's coverage gaps — uncovered `implemented-by` claims and
+/// `Satisfies`-less added-or-changed requirements). Guarded: refuses outside
+/// the project context and, from one freshness snapshot, against a stale branch
+/// DB (a verdict is only meaningful against the branch's graph — R5) or a
+/// branch-database read failure: a retried transient lock/busy read is named
+/// contention with its waited/budget pair, a terminal first read names the
+/// database and cause with no contention claim, and neither is the stale-graph
+/// case, so a stale-graph `apg scan` is not the fix.
+/// The coherence handle is opened in the read-only class — a verdict never takes
+/// the exclusive read-write class a concurrent reader or writer needs.
 pub fn plan_verify_at(apg_root: &Path, project: &str) -> anyhow::Result<()> {
     crate::git::require_membership(apg_root, project)?;
     // Take the extended lock BEFORE judging staleness: `apg scan` holds the same
     // blocking flock for its whole rebuild, so a verify overlapping a scan waits
     // for it and judges the finished branch database instead of a transient one.
+    // Readers never take this flock.
     let _lock = artifacts::acquire_spec_lock(apg_root)?;
-    if crate::git::is_stale(apg_root) {
-        anyhow::bail!(
-            "cannot verify `{project}`: the branch graph is stale — run `apg scan` inside the project worktree first (a verdict is only meaningful against a fresh branch graph)"
-        );
+    // One snapshot decides the gate and names every differing input: a `Stale`
+    // verdict always carries a non-empty `differing`, a database read failure is
+    // contention only when a transient lock/busy read retried (named with its
+    // waited/budget pair), while a terminal first read names the database and
+    // cause with no contention claim. Neither is staleness — a stale-graph `apg
+    // scan` is not the fix — and `Fresh`/`NotApplicable` (no DB or no git repo)
+    // proceed as before.
+    match crate::git::freshness_snapshot(apg_root) {
+        crate::git::FreshnessSnapshot::Stale { differing, .. } => {
+            anyhow::bail!(
+                "cannot verify `{project}`: the branch graph is stale (differing: {}) — run `apg scan` inside the project worktree first (a verdict is only meaningful against a fresh branch graph)",
+                differing.join(", ")
+            );
+        }
+        crate::git::FreshnessSnapshot::Contended {
+            database,
+            waited,
+            budget,
+            cause,
+            ..
+        } => {
+            // A terminal first read never retried, so a wait/budget contention claim would misstate it.
+            if waited.is_zero() {
+                anyhow::bail!(
+                    "cannot verify `{project}`: the branch database at `{}` is unreadable: {cause}",
+                    database.display()
+                );
+            }
+            anyhow::bail!(
+                "cannot verify `{project}`: the branch database at `{}` is unreadable — waited {waited:?} of a {budget:?} budget for the contention to clear; retry once the other process finishes (a stale-graph `apg scan` is not the fix)",
+                database.display()
+            );
+        }
+        crate::git::FreshnessSnapshot::Fresh { .. }
+        | crate::git::FreshnessSnapshot::NotApplicable { .. } => {}
     }
     let records = load_plan(apg_root, project)?;
-    let db = artifacts::ArtifactDb::open(apg_root)?;
+    let db = artifacts::ArtifactDb::open_read_only(apg_root)?;
 
     // 1. Every planned Implementation node in the branch is realized: a scan
     // found real (present) code at its FQN and replaced the placeholder. A
@@ -149,6 +276,18 @@ pub fn plan_verify_at(apg_root: &Path, project: &str) -> anyhow::Result<()> {
         ));
     }
 
+    // 2b. A `modifies` of a still-planned Implementation node is licensed only
+    // by another task's `creates` of the same FQN in a strictly earlier phase
+    // (requirement `planned-node-modifies-is-licensed-by-an-earlier-creates`):
+    // name every unlicensed planned-node modify.
+    let licensing = planned_modify_licensing_gaps(&records);
+    if !licensing.is_empty() {
+        problems.push(format!(
+            "unlicensed planned-node modifies: {} — a `modifies` of a planned FQN requires another task's `creates` of the same FQN in an earlier phase",
+            licensing.join("; ")
+        ));
+    }
+
     // 3. Change-set durable-spec delta coverage (SPEC §5, requirement
     // plan-coverage-scoped-to-change-set-delta): the MERGE-BASE delta against
     // the default branch scopes the coverage decision. Every `implemented-by`
@@ -159,8 +298,8 @@ pub fn plan_verify_at(apg_root: &Path, project: &str) -> anyhow::Result<()> {
     // pure — a pre-existing unchanged claim is exempt, and the
     // Requirement ←driven-by— Service ←realises— Component —implemented-by→ code
     // spine is never walked. Task targets
-    // come from the transient plan records (note-26: the DB's Task table is
-    // static — the plan JSONL is the source of truth). The suggestion names the
+    // come from the transient plan records — the DB's Task table is static, the plan
+    // JSONL is the source of truth. The suggestion names the
     // verb the uncovered FQN's status calls for: a `modifies` over code that
     // already resolves, a `creates` over a planned or still-absent FQN.
     let delta = change_set_spec_delta(apg_root)?;
@@ -494,7 +633,7 @@ pub fn change_set_spec_delta(apg_root: &Path) -> anyhow::Result<SpecDelta> {
 
 /// Change-set delta coverage (SPEC §5, requirement
 /// plan-coverage-scoped-to-change-set-delta). Pure — no I/O: the caller
-/// supplies the transient plan records (note-26: the
+/// supplies the transient plan records (the
 /// `.trans/plans/<project>.jsonl`, not the DB's static Task table, is the task
 /// source of truth) and the merge-base durable-spec [`SpecDelta`].
 ///

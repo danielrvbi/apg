@@ -1,0 +1,22 @@
+{
+  "layer": "requirements",
+  "type": "requirement",
+  "name": "init-registry-recovery-covered-end-to-end",
+  "body": "An end-to-end scenario on a scratch repository proves the registry fallout fix: init completes over an undecodable `main` row, and an init failing before its registry row leaves the layout version unchanged.",
+  "properties": {
+    "feature": "init-upgrade"
+  },
+  "out": [],
+  "in": [
+    {
+      "kind": "requires",
+      "source": "requirements.user.apg-upgrader",
+      "properties": {}
+    },
+    {
+      "kind": "driven-by",
+      "source": "domain.service.project-registry",
+      "properties": {}
+    }
+  ]
+}
