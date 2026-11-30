@@ -40,6 +40,7 @@ fn sample_frag_node() -> FragNode {
         params: vec!["u32".into()],
         category: None,
         status: None,
+        properties: Default::default(),
     }
 }
 
